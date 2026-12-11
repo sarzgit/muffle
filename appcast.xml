@@ -6,6 +6,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <link>https://raw.githubusercontent.com/sarzgit/muffle/main/appcast.xml</link>
         <language>en</language>
         <item>
+            <title>Muffle 0.1.1</title>
+            <pubDate>Fri, 11 Dec 2026 04:18:00 GMT</pubDate>
+            <sparkle:version>2</sparkle:version>
+            <sparkle:shortVersionString>0.1.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description>&lt;ul&gt;&lt;li&gt;Replaced the fixed menu bar popover with a single draggable panel toggled by the menu bar headphone icon, so two Muffle panels never appear at once.&lt;/li&gt;&lt;li&gt;Reopening the panel from the menu bar icon after dragging and closing it always returns it to its original position under the icon.&lt;/li&gt;&lt;li&gt;Added standard `⌘W` (close) and `⌘Q` (quit) shortcuts when the panel is focused.&lt;/li&gt;&lt;li&gt;Faster Bluetooth I/O and control responses: switched RFCOMM writes to non-blocking `writeAsync` so the UI thread never stalls on Bluetooth sends, and pipelined setter writes with their readback confirmation with zero async hop.&lt;/li&gt;&lt;li&gt;Faster cold connect and reconnect: caches static per-headset EQ metadata and firmware so repeat launches skip the two largest Bluetooth reads before showing controls (refreshing them in the background right after), tries reconnecting at 0.4 seconds when headphones power on, and defers refresh work until after warm-open first paint.&lt;/li&gt;&lt;/ul&gt;</description>
+            <sparkle:fullReleaseNotesLink>https://github.com/sarzgit/muffle/releases/tag/v0.1.1</sparkle:fullReleaseNotesLink>
+            <enclosure url="https://github.com/sarzgit/muffle/releases/download/v0.1.1/Muffle-0.1.1.dmg" type="application/octet-stream" sparkle:edSignature="dcboXogyYH6GBsIGsxUW1WBM5PEd3tm2RbRriFqCpv+IkQ7A17So7T981pi/tCdkJpZ+DZvTzRV+mo/ekQXYDA==" length="3528955"></enclosure>
+        </item>
+        <item>
             <title>Muffle 0.1.0</title>
             <pubDate>Fri, 11 Dec 2026 03:15:28 GMT</pubDate>
             <sparkle:version>1</sparkle:version>
@@ -17,6 +27,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: Zno9WxqyCwIcDlIAq/3H2hkEO/vR3pXEukCW2gldKAoS8mJYnKCeyZ+m47U6W/T9W79uQqp6Gw41Y5mA63SrCg==
-length: 2865
+edSignature: nEsytfJBhrF35E7q4SLSrcXln5GYkjoQzokAiWBUE9mlXUcjq7dWltql07wTQeObfuYVO+JZEMY5dW24xjJNBw==
+length: 4693
 -->
