@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>Muffle</title>
+        <link>https://raw.githubusercontent.com/sarzgit/muffle/main/appcast.xml</link>
+        <language>en</language>
+        <item>
+            <title>Muffle 0.1.0</title>
+            <pubDate>Fri, 11 Dec 2026 03:15:28 GMT</pubDate>
+            <sparkle:version>1</sparkle:version>
+            <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description>&lt;ul&gt;&lt;li&gt;Native macOS menu bar app (macOS 14+, Apple Silicon and Intel) with battery level (including left, right, and case on earbuds), active Bluetooth codec, and firmware version.&lt;/li&gt;&lt;li&gt;Noise control for Off, Noise Cancelling, and Ambient Sound (levels 1–20 plus Focus on Voice). On the WH-1000XM6, changing noise control from Muffle turns Auto Ambient Sound off and sets adaptive sensitivity to Standard.&lt;/li&gt;&lt;li&gt;Equalizer presets and a draggable curve (10 bands on the WH-1000XM6; Clear Bass + 5 bands on the WH-1000XM5 and WF-1000XM5) with VoiceOver band labels.&lt;/li&gt;&lt;li&gt;DSEE Extreme toggle and read-only Speak-to-Chat status in the `muffle` CLI.&lt;/li&gt;&lt;li&gt;Automatic model discovery by Bluetooth control service and reported model name: verified on WH-1000XM6, built in as untested for WH-1000XM5 and WF-1000XM5, and detection-only for other Sony models (never opening a control channel to older XM4/XM3 protocol headphones).&lt;/li&gt;&lt;li&gt;Three-layer safety gate checking every outgoing command against a permanent deny list, allow list, and exact per-model shape rules.&lt;/li&gt;&lt;li&gt;Bundled `muffle` command-line tool (`status`, `noise`, `eq`, `dsee`, and read-only `probe`).&lt;/li&gt;&lt;li&gt;Signed and notarized universal DMG with optional Move to Applications, Open at login, and automatic updates via Sparkle with signed update feeds.&lt;/li&gt;&lt;li&gt;Opt-in raw Bluetooth traffic logging for troubleshooting.&lt;/li&gt;&lt;/ul&gt;</description>
+            <sparkle:fullReleaseNotesLink>https://github.com/sarzgit/muffle/releases/tag/v0.1.0</sparkle:fullReleaseNotesLink>
+            <enclosure url="https://github.com/sarzgit/muffle/releases/download/v0.1.0/Muffle-0.1.0.dmg" type="application/octet-stream" sparkle:edSignature="Rfp3hrdmSJGju3eKq5nzrbg6fcXNRAZR62xedQoVe6fSihWSxvGnG34rknCTglQlggbb2SakfzcHeHlazFlbDg==" length="3470587"></enclosure>
+        </item>
+    </channel>
+</rss><!-- sparkle-signatures:
+edSignature: Zno9WxqyCwIcDlIAq/3H2hkEO/vR3pXEukCW2gldKAoS8mJYnKCeyZ+m47U6W/T9W79uQqp6Gw41Y5mA63SrCg==
+length: 2865
+-->
