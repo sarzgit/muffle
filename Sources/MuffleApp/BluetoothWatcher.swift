@@ -23,8 +23,12 @@ final class BluetoothWatcher: NSObject {
     }
 
     @objc private func deviceConnected(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
-        // Audio comes up a moment before the control service is ready.
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: false) { [weak self] _ in
+        // Try quickly once audio comes up, with a 2-second follow-up in case the control service
+        // finishes registering a moment later (connect is a no-op if already connected).
+        Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.onConnect?() }
+        }
+        Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.onConnect?() }
         }
     }

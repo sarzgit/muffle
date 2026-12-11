@@ -9,6 +9,8 @@ All notable changes to Muffle, newest first.
 - Replaced the fixed menu bar popover with a single draggable panel toggled by the menu bar headphone icon, so two Muffle panels never appear at once.
 - Reopening the panel from the menu bar icon after dragging and closing it always returns it to its original position under the icon.
 - Added standard `⌘W` (close) and `⌘Q` (quit) shortcuts when the panel is focused.
+- Faster Bluetooth I/O and control responses: switched RFCOMM writes to non-blocking `writeAsync` so the UI thread never stalls on Bluetooth sends, and pipelined setter writes with their readback confirmation with zero async hop.
+- Faster cold connect and reconnect: caches static per-headset EQ metadata and firmware so repeat launches skip the two largest Bluetooth reads before showing controls (refreshing them in the background right after), tries reconnecting at 0.4 seconds when headphones power on, and defers refresh work until after warm-open first paint.
 
 ## 0.1.0 (2026-12-11)
 

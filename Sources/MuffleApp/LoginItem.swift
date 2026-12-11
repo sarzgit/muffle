@@ -10,10 +10,16 @@ final class LoginItem {
     private(set) var needsApproval = false
     private(set) var error: String?
 
-    init() { reload() }
+    private var lastReloaded: ContinuousClock.Instant?
+    private static let minReloadInterval: Duration = .seconds(2)
+
+    init() { reload(force: true) }
 
     /// Queries macOS login-item status off the main thread so cold and warm opens never stall on IPC.
-    func reload() {
+    func reload(force: Bool = false) {
+        let now = ContinuousClock.now
+        if !force, let lastReloaded, now - lastReloaded < Self.minReloadInterval { return }
+        lastReloaded = now
         Task { @MainActor [weak self] in
             let status = await Task.detached(priority: .utility) { SMAppService.mainApp.status }.value
             self?.apply(status)

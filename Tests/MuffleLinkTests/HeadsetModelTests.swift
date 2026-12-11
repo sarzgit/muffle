@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import MuffleLink
 import MuffleWire
@@ -399,5 +400,35 @@ struct HeadsetModelTests {
         model.refresh(force: true)
         await settle()
         #expect(fake.refreshLiveCalls == 1)
+    }
+
+    @Test("Static headset cache round-trips valid metadata and rejects mismatched profiles")
+    func staticHeadsetCache() throws {
+        let suite = "dev.sarzgit.muffle.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var state = HeadsetState()
+        state.firmware = "3.1.5"
+        state.equalizerCapability = EqualizerCapability(
+            bandCount: 10, levelSteps: 13, presets: [EqualizerPreset(code: 0x00), EqualizerPreset(code: 0xA1)])
+        state.bandFrequencies = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+
+        StaticHeadsetCache.save(state: state, address: "aa-bb-cc-dd-ee-ff", profile: .wh1000xm6, defaults: defaults)
+
+        let loaded = StaticHeadsetCache.load(
+            address: "aa-bb-cc-dd-ee-ff", profile: .wh1000xm6, needsFrequencies: true, defaults: defaults)
+        #expect(loaded?.equalizerCapability == state.equalizerCapability)
+        #expect(loaded?.bandFrequencies == state.bandFrequencies)
+        #expect(loaded?.firmware == "3.1.5")
+
+        // Missing band frequencies fails when the profile requires them.
+        var noFreq = state
+        noFreq.bandFrequencies = nil
+        StaticHeadsetCache.save(state: noFreq, address: "11-22-33-44-55-66", profile: .wh1000xm6, defaults: defaults)
+        #expect(StaticHeadsetCache.load(
+            address: "11-22-33-44-55-66", profile: .wh1000xm6, needsFrequencies: true, defaults: defaults) == nil)
+        #expect(StaticHeadsetCache.load(
+            address: "11-22-33-44-55-66", profile: .wh1000xm6, needsFrequencies: false, defaults: defaults) != nil)
     }
 }

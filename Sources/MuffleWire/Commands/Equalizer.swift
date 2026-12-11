@@ -55,7 +55,7 @@ public enum Equalizer {
     }
 }
 
-public struct EqualizerPreset: Hashable, Sendable, Identifiable {
+public struct EqualizerPreset: Hashable, Sendable, Identifiable, Codable {
     public var code: UInt8
     public var name: String
     public var id: UInt8 { code }
@@ -97,7 +97,7 @@ public struct EqualizerPreset: Hashable, Sendable, Identifiable {
     public var isCustom: Bool { code >= 0xA0 }
 }
 
-public struct EqualizerCapability: Equatable, Sendable {
+public struct EqualizerCapability: Equatable, Sendable, Codable {
     public var bandCount: Int
     public var levelSteps: Int
     public var presets: [EqualizerPreset]

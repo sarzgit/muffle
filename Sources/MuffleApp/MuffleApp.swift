@@ -185,15 +185,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if resetPosition {
             positionWindow(panel)
         }
-        NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
-        DispatchQueue.main.async { panel.makeFirstResponder(nil) }
-        Self.watcher.start(
-            onConnect: { Self.model.connect(background: true) },
-            onFallback: { Self.model.retryInBackground() }
-        )
-        Self.model.refresh()
-        Self.loginItem.reload()
+        NSApp.activate(ignoringOtherApps: true)
+        // Paint the window on frame 1 before clearing initial focus or kicking off background refreshes.
+        DispatchQueue.main.async {
+            panel.makeFirstResponder(nil)
+            Self.model.refresh()
+            Self.loginItem.reload()
+        }
     }
 
     private func positionWindow(_ panel: NSWindow) {

@@ -338,22 +338,70 @@ public final class HeadsetSession: NSObject {
         }
     }
 
+    /// Enqueues a setter and its confirmation read together so the read leaves synchronously
+    /// inside the setter's ACK callback (strictly one request in flight, zero async hop).
+    private func performWriteAndRead(_ writeBody: [UInt8], confirm readBody: [UInt8]) async throws -> Packet? {
+        if closed { throw HeadsetError.disconnected }
+        return try await withCheckedThrowingContinuation { continuation in
+            var settled = false
+            let (writeID, writeEvents) = conversation.enqueue(.write(writeBody), now: Self.clock())
+            waiting[writeID] = { result in
+                if settled { return }
+                if case .failure(let error) = result {
+                    settled = true
+                    continuation.resume(throwing: error)
+                }
+            }
+            run(writeEvents)
+            if closed || settled { return }
+            let (readID, readEvents) = conversation.enqueue(.read(readBody), now: Self.clock())
+            waiting[readID] = { result in
+                if settled { return }
+                settled = true
+                continuation.resume(with: result)
+            }
+            run(readEvents)
+        }
+    }
+
     /// Re-reads everything the profile covers.
     public func refresh() async throws {
         try await performBatch(profile.refreshReads)
     }
 
-    /// Fast initial refresh for the menu bar panel: reads everything visible on screen first,
-    /// skips CLI-only Speak-to-Chat, and fetches the hover-only firmware string right after.
+    /// Fast initial refresh for the menu bar panel: uses cached static EQ metadata when available
+    /// so only the live state reads block first paint, then refreshes static metadata and firmware
+    /// in the background right after the panel appears.
     private func refreshForPanel() async throws {
-        let primary = profile.refreshReads.filter {
-            $0.body != Firmware.query && $0.body != SpeakToChat.query
+        let needsFrequencies = profile.refreshReads.contains { $0.body == Equalizer.frequencyQuery }
+        let cached = StaticHeadsetCache.load(address: address, profile: profile, needsFrequencies: needsFrequencies)
+        if let cached {
+            state.equalizerCapability = cached.equalizerCapability
+            state.bandFrequencies = cached.bandFrequencies
+            state.firmware = cached.firmware
         }
+
+        let staticQueries: Set<[UInt8]> = cached != nil
+            ? [Firmware.query, SpeakToChat.query, Equalizer.describeQuery, Equalizer.frequencyQuery]
+            : [Firmware.query, SpeakToChat.query]
+        let primary = profile.refreshReads.filter { !staticQueries.contains($0.body) }
         try await performBatch(primary)
-        if let firmwareRead = profile.refreshReads.first(where: { $0.body == Firmware.query }) {
+
+        if cached == nil {
+            StaticHeadsetCache.save(state: state, address: address, profile: profile)
+        }
+
+        let deferredQueries: [[UInt8]] = cached != nil
+            ? [Equalizer.describeQuery, Equalizer.frequencyQuery, Firmware.query]
+            : [Firmware.query]
+        let deferred = profile.refreshReads.filter { deferredQueries.contains($0.body) }
+        if !deferred.isEmpty {
             Task { @MainActor [weak self] in
                 guard let self, !self.closed else { return }
-                _ = try? await self.perform(firmwareRead)
+                try? await self.performBatch(deferred)
+                if !self.closed {
+                    StaticHeadsetCache.save(state: self.state, address: self.address, profile: self.profile)
+                }
             }
         }
     }
@@ -368,8 +416,7 @@ public final class HeadsetSession: NSObject {
 
     public func setNoise(_ target: NoiseControl) async throws {
         guard let subType = profile.noiseSubType else { throw HeadsetError.refused(.malformedCommand(0x68)) }
-        try await perform(.write(target.command(subType: subType)))
-        let reply = try await perform(.read([0x66, subType]))
+        let reply = try await performWriteAndRead(target.command(subType: subType), confirm: [0x66, subType])
         // The reply must decode; then compare `state`, which holds the newest frame on the wire.
         guard let reply, NoiseControl(body: reply.body, subType: subType) != nil,
               let now = state.noise, Self.matches(now, target)
@@ -380,8 +427,7 @@ public final class HeadsetSession: NSObject {
         guard state.equalizerCapability?.presets.contains(where: { $0.code == code }) ?? true else {
             throw HeadsetError.refused(.malformedCommand(0x58))
         }
-        try await perform(.write(Equalizer.selectPreset(code)))
-        let reply = try await perform(.read(Equalizer.query))
+        let reply = try await performWriteAndRead(Equalizer.selectPreset(code), confirm: Equalizer.query)
         guard let reply, EqualizerSetting(body: reply.body, center: center) != nil,
               state.equalizer?.preset == code
         else { throw HeadsetError.notConfirmed }
@@ -392,8 +438,7 @@ public final class HeadsetSession: NSObject {
         guard let layout = profile.equalizer, let command = Equalizer.manualCurve(decibels, layout: layout) else {
             throw HeadsetError.refused(.malformedCommand(0x58))
         }
-        try await perform(.write(command))
-        let reply = try await perform(.read(Equalizer.query))
+        let reply = try await performWriteAndRead(command, confirm: Equalizer.query)
         let expected = decibels.map { min(max($0, -center), center) }
         guard let reply, EqualizerSetting(body: reply.body, center: center) != nil,
               let now = state.equalizer, now.preset == Equalizer.manualPreset, now.bands == expected
@@ -401,8 +446,7 @@ public final class HeadsetSession: NSObject {
     }
 
     public func setDSEE(_ enabled: Bool) async throws {
-        try await perform(.write(DSEE.command(enabled: enabled)))
-        let reply = try await perform(.read(DSEE.query))
+        let reply = try await performWriteAndRead(DSEE.command(enabled: enabled), confirm: DSEE.query)
         guard let reply, DSEE.isEnabled(body: reply.body) != nil, state.dsee == enabled else {
             throw HeadsetError.notConfirmed
         }
@@ -471,8 +515,9 @@ public final class HeadsetSession: NSObject {
         guard let channel = resources.channel, !closed else { return }
         if logTraffic { traffic.notice("out \(hexString(bytes), privacy: .public)") }
         var buffer = bytes
+        // Non-blocking write so sending commands and ACKs never stalls the main thread on RFCOMM I/O.
         let result = buffer.withUnsafeMutableBytes { raw in
-            channel.writeSync(raw.baseAddress, length: UInt16(raw.count))
+            channel.writeAsync(raw.baseAddress, length: UInt16(raw.count), refcon: nil)
         }
         if result != kIOReturnSuccess {
             traffic.error("write failed: \(String(format: "0x%08X", result), privacy: .public)")
@@ -521,6 +566,52 @@ extension HeadsetSession: IOBluetoothRFCOMMChannelDelegate {
             if self.drainingOpen { return self.finishDraining() }
             self.opened(.completed(kIOReturnNotOpen))
             self.finish(.disconnected)
+        }
+    }
+
+    nonisolated public func rfcommChannelWriteComplete(
+        _ rfcommChannel: IOBluetoothRFCOMMChannel!, refcon: UnsafeMutableRawPointer!, status error: IOReturn
+    ) {
+        guard error != kIOReturnSuccess else { return }
+        MainActor.assumeIsolated {
+            traffic.error("async write failed: \(String(format: "0x%08X", error), privacy: .public)")
+            self.finish(.disconnected)
+        }
+    }
+}
+
+/// Caches static per-headset metadata (EQ preset table, band frequencies, firmware) so repeat panel
+/// opens skip the largest Bluetooth reads before showing controls, then refresh them in the background.
+struct StaticHeadsetCache: Codable, Equatable {
+    var equalizerCapability: EqualizerCapability?
+    var bandFrequencies: [Int]?
+    var firmware: String?
+
+    private static func key(address: String, profileID: String) -> String {
+        "StaticHeadsetCache.v1.\(address).\(profileID)"
+    }
+
+    static func load(
+        address: String, profile: DeviceProfile, needsFrequencies: Bool, defaults: UserDefaults = .standard
+    ) -> StaticHeadsetCache? {
+        guard !address.isEmpty, let layout = profile.equalizer else { return nil }
+        guard let data = defaults.data(forKey: key(address: address, profileID: profile.id)),
+              let cached = try? JSONDecoder().decode(StaticHeadsetCache.self, from: data)
+        else { return nil }
+        guard let capability = cached.equalizerCapability, capability.bandCount == layout.bandCount else { return nil }
+        if needsFrequencies, cached.bandFrequencies?.count != layout.bandCount { return nil }
+        return cached
+    }
+
+    static func save(state: HeadsetState, address: String, profile: DeviceProfile, defaults: UserDefaults = .standard) {
+        guard !address.isEmpty, let capability = state.equalizerCapability else { return }
+        let entry = StaticHeadsetCache(
+            equalizerCapability: capability,
+            bandFrequencies: state.bandFrequencies,
+            firmware: state.firmware
+        )
+        if let data = try? JSONEncoder().encode(entry) {
+            defaults.set(data, forKey: key(address: address, profileID: profile.id))
         }
     }
 }
