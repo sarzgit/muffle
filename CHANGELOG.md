@@ -4,6 +4,12 @@ All notable changes to Muffle, newest first.
 
 ## Unreleased
 
+## 0.1.1 (2026-12-11)
+
+- Replaced the fixed menu bar popover with a single draggable panel toggled by the menu bar headphone icon, so two Muffle panels never appear at once.
+- Reopening the panel from the menu bar icon after dragging and closing it always returns it to its original position under the icon.
+- Added standard `⌘W` (close) and `⌘Q` (quit) shortcuts when the panel is focused.
+
 ## 0.1.0 (2026-12-11)
 
 First public release, verified on the WH-1000XM6.

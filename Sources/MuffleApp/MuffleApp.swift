@@ -4,43 +4,20 @@ import MuffleLink
 import SwiftUI
 
 @main
-struct MuffleApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    private var model: HeadsetModel { AppDelegate.model }
-    private var watcher: BluetoothWatcher { AppDelegate.watcher }
-
-    init() {
+@MainActor
+enum MuffleMain {
+    static func main() {
+        let app = NSApplication.shared
         // The bundle sets LSUIElement; this also keeps a bare `swift run` out of the Dock.
-        NSApplication.shared.setActivationPolicy(.accessory)
+        app.setActivationPolicy(.accessory)
         // A menu bar app has no windows most of the time; macOS must not tidy it away as idle.
         ProcessInfo.processInfo.disableAutomaticTermination("Muffle lives in the menu bar")
         Snapshot.runIfRequested()
-    }
-
-    var body: some Scene {
-        MenuBarExtra {
-            PanelView(model: model, loginItem: AppDelegate.loginItem, updates: AppDelegate.updates)
-                .onAppear {
-                    watcher.start(
-                        onConnect: { model.connect(background: true) },
-                        onFallback: { model.retryInBackground() }
-                    )
-                    model.refresh()
-                    AppDelegate.loginItem.reload()
-                }
-        } label: {
-            Image(systemName: Symbols.headphones(connected: model.isConnected))
-                .accessibilityLabel(model.isConnected ? "Muffle, connected" : "Muffle, not connected")
-                .task {
-                    // Connect at launch, before the panel is ever opened.
-                    watcher.start(
-                        onConnect: { model.connect(background: true) },
-                        onFallback: { model.retryInBackground() }
-                    )
-                    model.connect()
-                }
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) {
+            app.run()
         }
-        .menuBarExtraStyle(.window)
     }
 }
 
@@ -59,10 +36,25 @@ private final class PanelWindow: NSWindow {
     override func cancelOperation(_ sender: Any?) {
         close()
     }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "w":
+                close()
+                return true
+            case "q":
+                NSApp.terminate(nil)
+                return true
+            default:
+                break
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
-/// Opens the panel as a small draggable window when Muffle is launched directly or when a notched
-/// Mac hides the menu bar icon under the camera housing.
+/// Owns the menu bar status item and Muffle's single draggable panel window.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static let model = HeadsetModel()
@@ -71,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// SUPublicEDKey. Sparkle asks on the second launch whether to check automatically.
     static let updates = UpdateController()
     static let watcher = BluetoothWatcher()
+    private var statusItem: NSStatusItem?
     private var window: NSWindow?
     /// Read before launch finishes, while the launch event is still current.
     private var launchedAtLogin = false
@@ -84,7 +77,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Opened from Downloads or a disk image: offer to install into Applications first.
         if AppMover.offerIfNeeded() { return }
-        // Start connecting immediately rather than waiting for SwiftUI's menu bar label task.
+        setupStatusItem()
+        // Start connecting immediately.
         Self.watcher.start(
             onConnect: { Self.model.connect(background: true) },
             onFallback: { Self.model.retryInBackground() }
@@ -92,16 +86,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Self.model.connect()
 
         if !launchedAtLogin {
-            // Opened by hand: show the panel right away at top-right, no launch delay.
-            showWindow()
+            // Opened by hand: show the panel right away under the menu bar icon.
+            showWindow(resetPosition: true)
         } else {
             // At login, stay quietly in the menu bar unless the notch hides the icon.
             Task { @MainActor in
                 for _ in 0..<15 {
-                    if Self.statusItemIsVisible() { return }
+                    if self.statusItemIsVisible() { return }
                     try? await Task.sleep(for: .milliseconds(100))
                 }
-                if !Self.statusItemIsVisible() { self.showWindow() }
+                if !self.statusItemIsVisible() { self.showWindow(resetPosition: true) }
             }
         }
 
@@ -114,11 +108,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Opening Muffle again (Spotlight, Finder, Launchpad) brings the panel window to the front.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showWindow()
+        showWindow(resetPosition: !(window?.isVisible ?? false))
         return false
     }
 
-    func showWindow() {
+    private func setupStatusItem() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            button.target = self
+            button.action = #selector(toggleWindow)
+        }
+        statusItem = item
+        observeConnectionState()
+    }
+
+    private func observeConnectionState() {
+        withObservationTracking {
+            updateStatusIcon()
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                self?.observeConnectionState()
+            }
+        }
+    }
+
+    private func updateStatusIcon() {
+        guard let button = statusItem?.button else { return }
+        let connected = Self.model.isConnected
+        let label = connected ? "Muffle, connected" : "Muffle, not connected"
+        let symbol = Symbols.headphones(connected: connected)
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+        image?.isTemplate = true
+        button.image = image
+        button.setAccessibilityLabel(label)
+    }
+
+    @objc private func toggleWindow() {
+        if let window, window.isVisible {
+            window.close()
+        } else {
+            showWindow(resetPosition: true)
+        }
+    }
+
+    func showWindow(resetPosition: Bool = true) {
         let panel: NSWindow
         if let existing = window {
             panel = existing
@@ -146,12 +179,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             created.backgroundColor = NSColor(srgbRed: 0.090, green: 0.094, blue: 0.102, alpha: 1)
             created.isReleasedWhenClosed = false
             created.appearance = NSAppearance(named: .darkAqua)
-            positionWindow(created)
             window = created
             panel = created
         }
+        if resetPosition {
+            positionWindow(panel)
+        }
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.async { panel.makeFirstResponder(nil) }
+        Self.watcher.start(
+            onConnect: { Self.model.connect(background: true) },
+            onFallback: { Self.model.retryInBackground() }
+        )
         Self.model.refresh()
         Self.loginItem.reload()
     }
@@ -160,7 +200,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.layoutIfNeeded()
         let width = max(panel.frame.width, 320)
         let margin: CGFloat = 12
-        if let screen = NSScreen.main {
+        if let (iconFrame, screen) = statusItemOnScreen() {
+            let area = screen.visibleFrame
+            let idealX = iconFrame.midX - width / 2
+            let x = min(max(idealX, area.minX + margin), area.maxX - width - margin)
+            panel.setFrameTopLeftPoint(NSPoint(x: x, y: area.maxY - 8))
+        } else if let screen = NSScreen.main {
             let area = screen.visibleFrame
             panel.setFrameTopLeftPoint(NSPoint(x: area.maxX - width - margin, y: area.maxY - 8))
         } else {
@@ -169,12 +214,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// On-screen frame and display of the status item when not hidden under the notch.
-    static func statusItemOnScreen() -> (frame: NSRect, screen: NSScreen)? {
-        // An app can have several status bar windows; only one is on screen (the others sit at y = -34).
-        let onScreen = NSApp.windows
-            .filter { String(describing: type(of: $0)).contains("StatusBar") }
-            .compactMap { window in NSScreen.screens.first { $0.frame.intersects(window.frame) }.map { (window.frame, $0) } }
-        guard let (frame, screen) = onScreen.first else { return nil }
+    private func statusItemOnScreen() -> (frame: NSRect, screen: NSScreen)? {
+        guard let buttonWindow = statusItem?.button?.window else { return nil }
+        let frame = buttonWindow.frame
+        // Before WindowServer lays out a newly created status item, its frame can sit at (0, 0, 0, 0).
+        guard frame.width > 0, frame.height > 0, frame.minY > 0 else { return nil }
+        guard let screen = NSScreen.screens.first(where: { $0.frame.intersects(frame) }) else { return nil }
         guard let right = screen.auxiliaryTopRightArea, let left = screen.auxiliaryTopLeftArea else {
             return (frame, screen)  // no notch
         }
@@ -184,7 +229,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// False when the status item sits under the notch (outside the areas beside it) or off screen.
-    static func statusItemIsVisible() -> Bool {
+    private func statusItemIsVisible() -> Bool {
         statusItemOnScreen() != nil
     }
 }
