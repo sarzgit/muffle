@@ -1,0 +1,103 @@
+import AppKit
+import MuffleLink
+import MuffleWire
+import SwiftUI
+
+/// `MuffleApp --snapshot <file.png> [ambient|disconnected|xm5|wfxm5|unsupported]` renders the real panel with sample data
+/// and exits. Used for the README image and for checking the layout without headphones.
+@MainActor
+enum Snapshot {
+    static func runIfRequested() {
+        let args = CommandLine.arguments
+        guard let flag = args.firstIndex(of: "--snapshot"), flag + 1 < args.count else { return }
+        let path = args[flag + 1]
+        let variant = flag + 2 < args.count ? args[flag + 2] : "default"
+
+        let sample = SampleHeadset(variant: variant)
+        let model = HeadsetModel(opener: {
+            if variant == "disconnected" { throw HeadsetError.openFailed(0) }
+            if variant == "unsupported" { throw HeadsetError.notSupported("WH-1000XM4") }
+            return sample
+        })
+        model.connect()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+
+        let host = NSHostingView(rootView: PanelView(model: model, loginItem: LoginItem(), showUpdatesButton: true))
+        host.frame.size = host.fittingSize
+        let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { exit(1) }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else { exit(1) }
+        do {
+            try png.write(to: URL(fileURLWithPath: path))
+            exit(0)
+        } catch {
+            FileHandle.standardError.write(Data("snapshot: \(error)\n".utf8))
+            exit(1)
+        }
+    }
+}
+
+/// The captured XM6 state offline, or sample states for the six-band models.
+@MainActor
+private final class SampleHeadset: HeadsetControl {
+    var state = HeadsetState()
+    let deviceName: String
+    let profile: DeviceProfile
+    var onStateChange: ((HeadsetState) -> Void)?
+    var onClose: ((HeadsetError) -> Void)?
+    let isClosed = false
+
+    init(variant: String) {
+        switch variant {
+        case "xm5": profile = .wh1000xm5
+        case "wfxm5": profile = .wf1000xm5
+        default: profile = .wh1000xm6
+        }
+        deviceName = profile.id
+        state.model = profile.id
+        if profile.equalizer == .clearBassSixBand {
+            state.codec = .ldac
+            state.firmware = "2.5.1"
+            state.noise = NoiseControl(mode: .noiseCancelling, ambientLevel: 15)
+            state.equalizerCapability = EqualizerCapability(
+                bandCount: 6, levelSteps: 21,
+                presets: [0x00, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0xA0].map { EqualizerPreset(code: $0) })
+            state.equalizer = EqualizerSetting(preset: 0x16, bands: [5, 3, 0, 0, 1, 2])
+            state.dsee = true
+            if case .earbuds = profile.battery {
+                state.earbuds = EarbudBattery(
+                    left: Battery(percent: 80, charging: false), right: Battery(percent: 76, charging: false),
+                    chargingCase: Battery(percent: 40, charging: true))
+            } else {
+                state.battery = Battery(percent: 64, charging: false)
+            }
+            return
+        }
+        state.battery = Battery(percent: 50, charging: false)
+        state.codec = .aac
+        state.firmware = "3.1.5"
+        state.noise = variant == "ambient"
+            ? NoiseControl(mode: .ambient, focusOnVoice: true, ambientLevel: 13)
+            : NoiseControl(mode: .noiseCancelling, ambientLevel: 20)
+        state.equalizerCapability = EqualizerCapability(
+            bandCount: 10, levelSteps: 13,
+            presets: [0x00, 0x30, 0x31, 0x32, 0x33, 0x20, 0xA0, 0xA1, 0xA2].map { EqualizerPreset(code: $0) })
+        state.bandFrequencies = [31, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+        state.equalizer = EqualizerSetting(preset: 0xA1, bands: [6, 6, 6, 4, 0, -4, -3, -2, -1, -2])
+        state.dsee = false
+        state.speakToChat = false
+    }
+
+    func refreshLive() async throws {}
+    func setNoise(_ target: NoiseControl) async throws { state.noise = target }
+    func selectPreset(_ code: UInt8) async throws { state.equalizer?.preset = code }
+    func setManualCurve(_ decibels: [Int]) async throws { state.equalizer = EqualizerSetting(preset: 0xA0, bands: decibels) }
+    func setDSEE(_ enabled: Bool) async throws { state.dsee = enabled }
+    func close() {}
+}

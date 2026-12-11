@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Cancel superseded runs on pull requests, but let every commit on main finish CI.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-and-build:
+    # Apple Silicon runners are often short of capacity, so the Intel image runs too.
+    # Either one passing shows the code builds and the tests pass with GitHub's default Xcode.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Unit tests
+        run: swift test
+
+      - name: Build the release disk image (universal Muffle.app)
+        run: scripts/package-release.sh
+        env:
+          MUFFLE_ADHOC: "1"
+
+      - name: Check the bundle
+        run: |
+          plist=build/Muffle.app/Contents/Info.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$plist")" = "true"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" = "14.0"
+          /usr/libexec/PlistBuddy -c 'Print :NSBluetoothAlwaysUsageDescription' "$plist"
+          test -x build/Muffle.app/Contents/MacOS/MuffleApp
+          test -x build/Muffle.app/Contents/MacOS/muffle
+          codesign --verify --strict --verbose=2 build/Muffle.app
+          # Built for macOS 14 or later.
+          vtool -show-build build/Muffle.app/Contents/MacOS/MuffleApp | grep -E 'minos 14\.0'
+
+      - name: Render the panel offline
+        run: |
+          build/Muffle.app/Contents/MacOS/MuffleApp --snapshot panel.png
+          test -s panel.png

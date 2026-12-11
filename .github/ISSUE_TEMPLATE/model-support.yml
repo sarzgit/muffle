@@ -1,0 +1,55 @@
+name: Support my headphones
+description: Report how Muffle works with your Sony headphones or help add a new model.
+title: "Model support: "
+labels: ["model support"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Muffle is currently verified on the **WH-1000XM6**, with **WH-1000XM5** and **WF-1000XM5** built in as untested.
+
+        Other Sony models use different Bluetooth commands — and on some older models, a harmless read command from a newer headset can power the headphones off. Because of that, Muffle only identifies unsupported models until each one has its own tested command profile.
+
+        - **Own a WH-1000XM5 or WF-1000XM5?** Tell us which controls work (noise control, EQ, DSEE, and battery).
+        - **Own another Sony model?** Share your model and firmware below, and let us know if you can run a safe test build.
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: Model name as shown in Muffle or macOS Bluetooth settings.
+      placeholder: WH-1000XM5
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware version
+      description: Found in Sound Connect (or Headphones Connect) > Settings > System, or by hovering over the model name in Muffle.
+      placeholder: "2.3.0"
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac
+      placeholder: macOS 15.4, MacBook Air M2
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: What happened when you opened Muffle (optional)
+      description: Did Muffle detect your model? If you have a WH-1000XM5 or WF-1000XM5, which controls worked or failed?
+  - type: checkboxes
+    id: features
+    attributes:
+      label: Features your headphones have in Sound Connect
+      options:
+        - label: Noise Cancelling / Ambient Sound
+        - label: Equalizer
+        - label: DSEE or DSEE Extreme
+        - label: Speak-to-Chat
+  - type: checkboxes
+    id: ready
+    attributes:
+      label: Testing
+      options:
+        - label: I can run a test build and report what works.

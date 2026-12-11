@@ -1,0 +1,548 @@
+import Foundation
+@preconcurrency import IOBluetooth
+import MuffleWire
+import os
+
+/// Raw bytes in and out, for diagnosing headset behaviour. Off by default: it records headset settings.
+/// Turn on with `defaults write dev.sarzgit.muffle LogTraffic -bool true`, then read with
+/// `log show --predicate 'subsystem == "dev.sarzgit.muffle"'`.
+private let traffic = Logger(subsystem: "dev.sarzgit.muffle", category: "traffic")
+private let logTraffic = UserDefaults.standard.bool(forKey: "LogTraffic")
+
+private func hexString(_ bytes: [UInt8]) -> String {
+    bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
+}
+
+public enum HeadsetError: Error, Equatable, Sendable, CustomStringConvertible {
+    case noHeadphones
+    case bluetoothDenied
+    case busy
+    case openFailed(Int32)
+    /// The system reported success but returned no channel.
+    case channelMissing
+    case handshakeFailed
+    /// Sony headphones Muffle can't control yet. The name is the model when the headphones reported
+    /// it, otherwise the Bluetooth name. Older-protocol models are never opened.
+    case notSupported(String)
+    case timedOut
+    case disconnected
+    case refused(WireError)
+    case notConfirmed
+
+    public var description: String {
+        switch self {
+        case .noHeadphones: return "No connected headphones with the control service. Connect them for audio first."
+        case .bluetoothDenied:
+            return "Bluetooth access is off for Muffle. Turn it on in System Settings > Privacy & Security > Bluetooth."
+        case .busy: return "Another Muffle process (app or CLI) is already talking to the headphones."
+        case .openFailed(let code):
+            return String(format: "Couldn't open the control channel (0x%08X). Close other headphone apps "
+                + "(including Sound Connect on your phone), "
+                + "and check Bluetooth permission in System Settings > Privacy & Security.", UInt32(bitPattern: code))
+        case .channelMissing: return "macOS reported the control channel open but returned no channel."
+        case .handshakeFailed: return "The headphones didn't answer the handshake as expected."
+        case .notSupported(let model): return "\(model) isn't supported yet. At the moment, support is verified for the WH-1000XM6."
+        case .timedOut: return "The headphones stopped answering."
+        case .disconnected: return "The control channel closed."
+        case .refused(let error): return "Refused by the safety gate: \(error)"
+        case .notConfirmed: return "The headphones didn't confirm the change."
+        }
+    }
+}
+
+/// One open control channel: RFCOMM bytes in and out, driven by a `Conversation`.
+///
+/// Everything runs on the main actor. IOBluetooth calls the delegate on the run loop of the thread
+/// that opened the channel, which is the main thread here, so callbacks, timers and requests are
+/// naturally serialized. Callback bytes are copied before the callback returns.
+@MainActor
+public final class HeadsetSession: NSObject {
+    public private(set) var state = HeadsetState()
+    public let deviceName: String
+    public let address: String
+    /// The model's command profile. `discovery` until the headphones have identified themselves.
+    public var profile: DeviceProfile { conversation.profile }
+
+    /// Called whenever `state` changes, from replies or notifications.
+    public var onStateChange: ((HeadsetState) -> Void)?
+    /// Called once when the channel closes or breaks. The session is finished after this.
+    public var onClose: ((HeadsetError) -> Void)?
+
+    private let device: IOBluetoothDevice
+    private let channelID: BluetoothRFCOMMChannelID
+    /// Channel, timer and lock. Released together by `finish`, or by the holder's deinit if the
+    /// session is dropped without being closed.
+    private let resources = ChannelResources()
+    private var conversation = Conversation()
+    private var waiting: [Conversation.RequestID: (Result<Packet?, Error>) -> Void] = [:]
+    private var opening: CheckedContinuation<OpenOutcome, Never>?
+    private var closed = false
+    /// After a timed-out open the system may still connect. Until it confirms the channel is closed,
+    /// the session keeps the channel, its delegate role and the lock, and holds itself alive here,
+    /// then closes any late success.
+    private var drainingOpen = false
+    private var openInProgress = false
+    private enum OpenOutcome {
+        /// A definite status returned by `openRFCOMMChannelAsync` or `rfcommChannelOpenComplete`.
+        case completed(IOReturn)
+        /// Our own open timer fired before the system answered; the channel may still connect late.
+        case timedOut
+        /// The open call reported success but handed back no channel handle.
+        case missingChannel
+    }
+    private static var draining: [ObjectIdentifier: HeadsetSession] = [:]
+    /// Longest Muffle waits for that confirmation before letting go anyway.
+    static let drainTimeout: Duration = .seconds(20)
+    /// After the system itself reported a failed open, a late connection is unlikely but not ruled
+    /// out (an "is not open" channel may still be opening), so the channel is still drained, briefly.
+    static let failedOpenDrainTimeout: Duration = .seconds(3)
+
+    /// How long to wait for the headphones to accept the channel.
+    static let openTimeout: Duration = .seconds(10)
+
+    private init(device: IOBluetoothDevice, channel: BluetoothRFCOMMChannelID) {
+        self.device = device
+        self.channelID = channel
+        self.deviceName = device.name ?? "Headphones"
+        self.address = device.addressString ?? ""
+        super.init()
+    }
+
+    /// Finds the connected headphones, opens the control channel, identifies the model and reads
+    /// everything its profile allows.
+    ///
+    /// Nothing but the hello, model and firmware reads is sent until the headphones have proved they
+    /// speak the v2 protocol (an exact eight-byte hello reply) and named a model Muffle has a profile for.
+    public static func open(device: IOBluetoothDevice? = nil, forPanel: Bool = false) async throws -> HeadsetSession {
+        // Permission first: without it macOS may hide the headphones, which would read as "not connected".
+        guard await BluetoothPermission.ensure() == .allowed else { throw HeadsetError.bluetoothDenied }
+        let candidates: [(device: IOBluetoothDevice, family: HeadphoneFinder.Family)]
+        if let device {
+            candidates = device.isConnected() ? [(device, await HeadphoneFinder.resolve(device))] : []
+        } else {
+            candidates = await HeadphoneFinder.connected()
+        }
+        // Try each v2 headset in turn, so an unsupported or unreachable one doesn't hide a working one.
+        // Older-protocol headsets are only reported, never opened. If none works, report the first
+        // real failure, or else that the headphones aren't supported.
+        var firstUnsupported: HeadsetError?
+        var firstFailure: Error?
+        for candidate in candidates {
+            let name = candidate.device.name ?? "These headphones"
+            guard case .v2(let channel) = candidate.family else {
+                if candidate.family == .legacy { firstUnsupported = firstUnsupported ?? .notSupported(name) }
+                continue
+            }
+            // A failed open earlier in this process may still hold the lock while its channel
+            // drains (a few seconds, or up to the drain limit after a timeout). Wait for it, so this
+            // headset isn't skipped as "busy" because of Muffle's own cleanup.
+            if !Self.draining.isEmpty { await Self.waitForDrains() }
+            let session = HeadsetSession(device: candidate.device, channel: channel)
+            do {
+                try await session.openChannel()
+                try await session.identify(bluetoothName: name)
+                if forPanel {
+                    try await session.refreshForPanel()
+                } else {
+                    try await session.refresh()
+                }
+                return session
+            } catch HeadsetError.notSupported(let model) {
+                session.close()
+                firstUnsupported = firstUnsupported ?? .notSupported(model)
+            } catch HeadsetError.busy {
+                // Drains were waited for above, so this is another Muffle process: the same for
+                // every headset.
+                session.close()
+                throw HeadsetError.busy
+            } catch {
+                // This headset failed (refused, timed out, closed). A timed-out open keeps the lock
+                // until its channel drains; definite open failures release it immediately.
+                session.close()
+                firstFailure = firstFailure ?? error
+            }
+        }
+        if let firstFailure { throw firstFailure }
+        throw firstUnsupported ?? HeadsetError.noHeadphones
+    }
+
+    /// Hello and model; then switches the gate to the model's profile. Firmware is the first read of
+    /// the profile's refresh, so it's read once, as before.
+    private func identify(bluetoothName: String) async throws {
+        let (helloQuery, modelQuery) = (DeviceProfile.identifySequence[0], DeviceProfile.identifySequence[1])
+        let hello = try await perform(.read(helloQuery))
+        guard let hello, Handshake.isV2Reply(hello.body) else { throw HeadsetError.handshakeFailed }
+        let reply = try await perform(.read(modelQuery))
+        guard let reply, let model = ModelName.parse(body: reply.body) else { throw HeadsetError.handshakeFailed }
+        guard let profile = DeviceProfile.profile(forModel: model) else { throw HeadsetError.notSupported(model) }
+        conversation.profile = profile
+    }
+
+    /// Opens the control channel asynchronously and waits for the headphones to accept it.
+    ///
+    /// Not `openRFCOMMChannelSync`: on macOS 27 it returns "timed out" within a millisecond when called
+    /// from Swift concurrency on the main actor, while the system goes on to connect anyway. That
+    /// channel then has no owner and blocks the headphones' only control slot until their link drops.
+    /// With the async call Muffle always holds the channel object, so a failure can close it.
+    private func openChannel() async throws {
+        guard resources.lock.acquire() else { throw HeadsetError.busy }
+        // While the open is in flight, `finish` must not release the lock: the channel handle only
+        // arrives when the call returns, and it has to be closed before anyone else may open.
+        openInProgress = true
+        defer { openInProgress = false }
+
+        let timeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.openTimeout)
+            self?.opened(.timedOut)
+        }
+        // The waiter is installed before the open starts, so callbacks delivered during the call
+        // (open complete, or closed) are never lost.
+        let outcome = await withCheckedContinuation { continuation in
+            opening = continuation
+            var handle: IOBluetoothRFCOMMChannel?
+            let started = device.openRFCOMMChannelAsync(&handle, withChannelID: channelID, delegate: self)
+            if let handle { resources.channel = handle }
+            if started != kIOReturnSuccess {
+                opened(.completed(started))
+            } else if resources.channel == nil {
+                opened(.missingChannel)
+            } else if resources.channel?.isOpen() == true {
+                opened(.completed(kIOReturnSuccess))  // already open: no further notification comes
+            }
+        }
+        timeout.cancel()
+
+        if closed {
+            // Closed during the open: close the handle, then release the lock.
+            resources.tearDown()
+            throw HeadsetError.disconnected
+        }
+        switch outcome {
+        case .missingChannel:
+            resources.tearDown()
+            throw HeadsetError.channelMissing
+        case .timedOut:
+            if resources.channel == nil {
+                resources.tearDown()
+            } else {
+                abandonOpen(.openFailed(kIOReturnTimeout))
+            }
+            throw HeadsetError.openFailed(kIOReturnTimeout)
+        case .completed(let status) where status != kIOReturnSuccess:
+            if resources.channel == nil {
+                // No channel was ever created, so nothing can connect later: release the lock now.
+                resources.tearDown()
+            } else {
+                // The system reported a failure, but a channel object exists and could in principle
+                // still finish opening. Keep owning it, but only briefly, so "Try again" works soon.
+                abandonOpen(.openFailed(status), drainFor: Self.failedOpenDrainTimeout)
+            }
+            throw HeadsetError.openFailed(status)
+        case .completed:
+            break
+        }
+
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        resources.timer = timer
+    }
+
+    private func opened(_ outcome: OpenOutcome) {
+        opening?.resume(returning: outcome)
+        opening = nil
+    }
+
+    /// The open timed out or failed with a channel object in hand. Ask the channel to close but keep
+    /// owning it (and the lock) until the system confirms or `drainFor` passes, so a connection that
+    /// completes late is closed instead of stranding the slot.
+    private func abandonOpen(_ reason: HeadsetError, drainFor: Duration = drainTimeout) {
+        guard !closed else { return }
+        closed = true
+        drainingOpen = true
+        Self.draining[ObjectIdentifier(self)] = self
+        resources.timer?.invalidate()
+        resources.timer = nil
+        resources.channel?.close()
+        onClose?(reason)
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: drainFor)
+            self?.finishDraining()
+        }
+    }
+
+    /// Waits, at most `drainTimeout`, until every abandoned open has been closed. A process that is
+    /// about to exit calls this so a connection completing late is closed rather than left behind.
+    public static func waitForDrains() async {
+        let deadline = ContinuousClock.now + drainTimeout + .seconds(1)
+        while !draining.isEmpty, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    private func finishDraining() {
+        guard drainingOpen else { return }
+        drainingOpen = false
+        resources.tearDown()
+        Self.draining[ObjectIdentifier(self)] = nil
+    }
+
+    // MARK: - Requests
+
+    /// Sends one request through the queue and waits for its ACK or reply.
+    @discardableResult
+    public func perform(_ request: Request) async throws -> Packet? {
+        if closed { throw HeadsetError.disconnected }
+        return try await withCheckedThrowingContinuation { continuation in
+            let (id, events) = conversation.enqueue(request, now: Self.clock())
+            waiting[id] = { continuation.resume(with: $0) }
+            run(events)
+        }
+    }
+
+    /// Enqueues every request into `Conversation` up front so the next frame leaves the Mac
+    /// synchronously inside the previous reply's RFCOMM callback (strictly one request in flight,
+    /// zero async hop delay between reads).
+    private func performBatch(_ requests: [Request]) async throws {
+        guard !requests.isEmpty else { return }
+        if closed { throw HeadsetError.disconnected }
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            var remaining = requests.count
+            var settled = false
+            for request in requests {
+                if closed || settled {
+                    if !settled {
+                        settled = true
+                        continuation.resume(throwing: HeadsetError.disconnected)
+                    }
+                    return
+                }
+                let (id, events) = conversation.enqueue(request, now: Self.clock())
+                waiting[id] = { result in
+                    if settled { return }
+                    switch result {
+                    case .success:
+                        remaining -= 1
+                        if remaining == 0 {
+                            settled = true
+                            continuation.resume()
+                        }
+                    case .failure(let error):
+                        settled = true
+                        continuation.resume(throwing: error)
+                    }
+                }
+                run(events)
+            }
+        }
+    }
+
+    /// Re-reads everything the profile covers.
+    public func refresh() async throws {
+        try await performBatch(profile.refreshReads)
+    }
+
+    /// Fast initial refresh for the menu bar panel: reads everything visible on screen first,
+    /// skips CLI-only Speak-to-Chat, and fetches the hover-only firmware string right after.
+    private func refreshForPanel() async throws {
+        let primary = profile.refreshReads.filter {
+            $0.body != Firmware.query && $0.body != SpeakToChat.query
+        }
+        try await performBatch(primary)
+        if let firmwareRead = profile.refreshReads.first(where: { $0.body == Firmware.query }) {
+            Task { @MainActor [weak self] in
+                guard let self, !self.closed else { return }
+                _ = try? await self.perform(firmwareRead)
+            }
+        }
+    }
+
+    /// Re-reads battery and codec, which change on their own.
+    public func refreshLive() async throws {
+        let live = profile.refreshReads.filter { [0x22, 0x12].contains($0.body[0]) }
+        try await performBatch(live)
+    }
+
+    // MARK: - Setters. Each writes, then confirms with a fresh read.
+
+    public func setNoise(_ target: NoiseControl) async throws {
+        guard let subType = profile.noiseSubType else { throw HeadsetError.refused(.malformedCommand(0x68)) }
+        try await perform(.write(target.command(subType: subType)))
+        let reply = try await perform(.read([0x66, subType]))
+        // The reply must decode; then compare `state`, which holds the newest frame on the wire.
+        guard let reply, NoiseControl(body: reply.body, subType: subType) != nil,
+              let now = state.noise, Self.matches(now, target)
+        else { throw HeadsetError.notConfirmed }
+    }
+
+    public func selectPreset(_ code: UInt8) async throws {
+        guard state.equalizerCapability?.presets.contains(where: { $0.code == code }) ?? true else {
+            throw HeadsetError.refused(.malformedCommand(0x58))
+        }
+        try await perform(.write(Equalizer.selectPreset(code)))
+        let reply = try await perform(.read(Equalizer.query))
+        guard let reply, EqualizerSetting(body: reply.body, center: center) != nil,
+              state.equalizer?.preset == code
+        else { throw HeadsetError.notConfirmed }
+    }
+
+    /// Writes a manual curve (preset A0) in dB.
+    public func setManualCurve(_ decibels: [Int]) async throws {
+        guard let layout = profile.equalizer, let command = Equalizer.manualCurve(decibels, layout: layout) else {
+            throw HeadsetError.refused(.malformedCommand(0x58))
+        }
+        try await perform(.write(command))
+        let reply = try await perform(.read(Equalizer.query))
+        let expected = decibels.map { min(max($0, -center), center) }
+        guard let reply, EqualizerSetting(body: reply.body, center: center) != nil,
+              let now = state.equalizer, now.preset == Equalizer.manualPreset, now.bands == expected
+        else { throw HeadsetError.notConfirmed }
+    }
+
+    public func setDSEE(_ enabled: Bool) async throws {
+        try await perform(.write(DSEE.command(enabled: enabled)))
+        let reply = try await perform(.read(DSEE.query))
+        guard let reply, DSEE.isEnabled(body: reply.body) != nil, state.dsee == enabled else {
+            throw HeadsetError.notConfirmed
+        }
+    }
+
+    public func close() {
+        finish(.disconnected)
+    }
+
+    /// True once the channel has closed, for whatever reason. A closed session never reopens.
+    public var isClosed: Bool { closed }
+
+    // MARK: - Internals
+
+    private var center: Int { state.equalizerCapability?.center ?? profile.equalizer.map { Int($0.maxLevel) / 2 } ?? 6 }
+
+    /// Off and Noise Cancelling don't use the ambient level or Focus on Voice; confirm on mode alone.
+    static func matches(_ actual: NoiseControl, _ target: NoiseControl) -> Bool {
+        guard actual.mode == target.mode else { return false }
+        switch target.mode {
+        case .off, .noiseCancelling: return true
+        case .ambient: return actual.ambientLevel == target.ambientLevel && actual.focusOnVoice == target.focusOnVoice
+        }
+    }
+
+    private static func clock() -> Double { ProcessInfo.processInfo.systemUptime }
+
+    private func tick() {
+        run(conversation.tick(now: Self.clock()))
+    }
+
+    private func received(_ bytes: [UInt8]) {
+        // Raw, before decoding: ACKs, duplicates and frames the decoder drops all show up.
+        if logTraffic { traffic.notice("in  \(hexString(bytes), privacy: .public)") }
+        run(conversation.receive(bytes, now: Self.clock()))
+    }
+
+    private func run(_ events: [Conversation.Event]) {
+        for event in events {
+            // A callback below may close the session; nothing after that point may run.
+            if closed { return }
+            switch event {
+            case .write(let bytes):
+                write(bytes)
+            case .finished(let id, let result):
+                guard let completion = waiting.removeValue(forKey: id) else { continue }
+                switch result {
+                case .success(let packet): completion(.success(packet))
+                case .failure(.refused(let error)): completion(.failure(HeadsetError.refused(error)))
+                case .failure(.timedOut): completion(.failure(HeadsetError.timedOut))
+                case .failure(.disconnected): completion(.failure(HeadsetError.disconnected))
+                }
+            case .received(let packet):
+                absorb(packet)
+            case .broken:
+                finish(.timedOut)
+            }
+        }
+    }
+
+    private func absorb(_ packet: Packet) {
+        if state.apply(packet, profile: profile) { onStateChange?(state) }
+    }
+
+    private func write(_ bytes: [UInt8]) {
+        guard let channel = resources.channel, !closed else { return }
+        if logTraffic { traffic.notice("out \(hexString(bytes), privacy: .public)") }
+        var buffer = bytes
+        let result = buffer.withUnsafeMutableBytes { raw in
+            channel.writeSync(raw.baseAddress, length: UInt16(raw.count))
+        }
+        if result != kIOReturnSuccess {
+            traffic.error("write failed: \(String(format: "0x%08X", result), privacy: .public)")
+            finish(.disconnected)
+        }
+    }
+
+    private func finish(_ reason: HeadsetError) {
+        guard !closed else { return }
+        closed = true
+        opened(.completed(kIOReturnAborted))
+        let pending = conversation.disconnect()
+        if !openInProgress { resources.tearDown() }  // otherwise openChannel tears down after the call returns
+        // Fail anything still waiting with the real reason.
+        for event in pending {
+            if case .finished(let id, _) = event { waiting.removeValue(forKey: id)?(.failure(reason)) }
+        }
+        for completion in waiting.values { completion(.failure(reason)) }
+        waiting.removeAll()
+        onClose?(reason)
+    }
+}
+
+extension HeadsetSession: IOBluetoothRFCOMMChannelDelegate {
+    nonisolated public func rfcommChannelData(
+        _ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int
+    ) {
+        guard let dataPointer, dataLength > 0 else { return }
+        let bytes = Array(UnsafeRawBufferPointer(start: dataPointer, count: dataLength))
+        MainActor.assumeIsolated { self.received(bytes) }
+    }
+
+    nonisolated public func rfcommChannelOpenComplete(_ rfcommChannel: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
+        MainActor.assumeIsolated {
+            if self.drainingOpen {
+                // Connected after Muffle gave up: close it now; `rfcommChannelClosed` finishes the drain.
+                if error == kIOReturnSuccess { self.resources.channel?.close() } else { self.finishDraining() }
+                return
+            }
+            self.opened(.completed(error))
+        }
+    }
+
+    nonisolated public func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
+        MainActor.assumeIsolated {
+            if self.drainingOpen { return self.finishDraining() }
+            self.opened(.completed(kIOReturnNotOpen))
+            self.finish(.disconnected)
+        }
+    }
+}
+
+/// What an open session holds outside Swift's memory management: the RFCOMM channel, the tick timer
+/// and the cross-process lock. `tearDown` is idempotent; `deinit` calls it so a session dropped without
+/// `close()` still closes the channel and releases the lock, in that order.
+final class ChannelResources {
+    let lock = ChannelLock()
+    var channel: IOBluetoothRFCOMMChannel?
+    var timer: Timer?
+
+    func tearDown() {
+        timer?.invalidate()
+        timer = nil
+        if let channel {
+            channel.setDelegate(nil)
+            channel.close()
+        }
+        channel = nil
+        lock.release()
+    }
+
+    deinit { tearDown() }
+}

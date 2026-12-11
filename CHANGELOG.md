@@ -1,0 +1,19 @@
+# Changelog
+
+All notable changes to Muffle, newest first.
+
+## Unreleased
+
+## 0.1.0 (2026-12-11)
+
+First public release, verified on the WH-1000XM6.
+
+- Native macOS menu bar app (macOS 14+, Apple Silicon and Intel) with battery level (including left, right, and case on earbuds), active Bluetooth codec, and firmware version.
+- Noise control for Off, Noise Cancelling, and Ambient Sound (levels 1–20 plus Focus on Voice). On the WH-1000XM6, changing noise control from Muffle turns Auto Ambient Sound off and sets adaptive sensitivity to Standard.
+- Equalizer presets and a draggable curve (10 bands on the WH-1000XM6; Clear Bass + 5 bands on the WH-1000XM5 and WF-1000XM5) with VoiceOver band labels.
+- DSEE Extreme toggle and read-only Speak-to-Chat status in the `muffle` CLI.
+- Automatic model discovery by Bluetooth control service and reported model name: verified on WH-1000XM6, built in as untested for WH-1000XM5 and WF-1000XM5, and detection-only for other Sony models (never opening a control channel to older XM4/XM3 protocol headphones).
+- Three-layer safety gate checking every outgoing command against a permanent deny list, allow list, and exact per-model shape rules.
+- Bundled `muffle` command-line tool (`status`, `noise`, `eq`, `dsee`, and read-only `probe`).
+- Signed and notarized universal DMG with optional Move to Applications, Open at login, and automatic updates via Sparkle with signed update feeds.
+- Opt-in raw Bluetooth traffic logging for troubleshooting.

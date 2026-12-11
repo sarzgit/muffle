@@ -1,0 +1,30 @@
+name: Bug report
+description: Report something that isn't working in Muffle.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: Describe what you did, what you expected to happen, and what Muffle or your headphones did instead.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Muffle version (hover over "Updates…" in the footer), headphone model and firmware (hover over the model name in the header), and macOS version.
+      placeholder: Muffle 0.1.0, WH-1000XM6 (firmware 3.1.5), macOS 15.4
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Raw traffic log (optional)
+      description: |
+        Very helpful for headphone-side issues. Run `defaults write dev.sarzgit.muffle LogTraffic -bool true`,
+        relaunch Muffle, reproduce the issue, then paste the output of
+        `log show --last 10m --predicate 'subsystem == "dev.sarzgit.muffle"'`.
+        Turn logging back off afterward with `defaults delete dev.sarzgit.muffle LogTraffic`.
+        The log only records your headphone settings.
+      render: text

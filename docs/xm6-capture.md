@@ -1,0 +1,49 @@
+# WH-1000XM6 Protocol Capture
+
+Recorded on 2026-12-09 (with `F6 0C` added from a second session the same day) using a Sony WH-1000XM6 on firmware 3.1.5 connected to macOS over AAC.
+
+Each row shows the request body Muffle sent and the unescaped reply body returned by the headphones. These replies are used directly as test fixtures in [Capture.swift](../Tests/MuffleWireTests/Capture.swift).
+
+## Read captures
+
+| Request | Reply | Meaning |
+| --- | --- | --- |
+| `00 00` | `01 00 03 00 30 32 00 00` | Handshake / protocol info |
+| `04 02` | `05 02 05 33 2E 31 2E 35` | Firmware `"3.1.5"` (length-prefixed ASCII) |
+| `04 00` | ACK only | — |
+| `22 00` | `23 00 32 00` | Battery 50%, not charging |
+| `22 01` | `23 01 00 00 50 51` | Left/right earbud battery layout (unused on over-ear headphones) |
+| `12 02` | `13 02 02` | Active codec: AAC |
+| `12 00` | `13 00 {"type":"CS",...}` | JSON diagnostics (Muffle never requests this) |
+| `A6 01` | `A7 01 01 00 01 00 01 00 01 00` | Unknown (unused by Muffle) |
+| `E6 01` | `E7 01 00` | DSEE Extreme off |
+| `66 19` | `67 19 01 01 00 00 14 00 00` | Noise Cancelling, stored ambient level 20 |
+| `50 00 01` | `51 04 0A 0D 09 00 00 30 00 31 00 32 00 33 00 20 00 A0 00 A1 00 A2 00` | 10 bands, 13 steps, 9 unnamed presets (Sound Connect labels: Off, Heavy, Clear, Hard, Soft, Game, Manual, Custom 1, Custom 2) |
+| `5A 00` | `5B 00 0A 01 00 1F ... 01 3E 80` | Band centers from 31 Hz to 16 kHz (`16000` = `0x3E80`, escaped on the wire) |
+| `56 00` | `57 00 A1 0A 0C 0C 0C 0A 06 02 03 04 05 04` | Custom 1: `+6 +6 +6 +4 0 -4 -3 -2 -1 -2` dB |
+| `F6 05` | `F7 05 01` | Voice-assistant wake word setting (not Speak-to-Chat; unused by Muffle) |
+| `F6 0C` | `F7 0C 01 01` | Speak-to-Chat off (confirmed in Sound Connect), followed by preview flag (`00` = on) |
+
+## Link behavior
+
+- Every request was acknowledged with the sequence bit flipped, and every reply arrived after its ACK.
+- The headphones reject a second control connection (`openRFCOMMChannelSync` returns `0xE00002BC`) while Sound Connect on a phone holds the channel.
+
+## Confirmed writes
+
+- **CLI (2026-12-09):** `muffle noise nc`, `muffle dsee off`, and `muffle eq preset "Custom 1"` were each confirmed by readback.
+- **Menu bar app (2026-12-09):** Ambient Sound, level slider, Focus on Voice, manual EQ curves, and preset changes were each confirmed by the headphones.
+- **Minimum ambient level:** Sending ambient level `0` (`68 19 01 01 01 00 00`) stored level `1`, confirming `1` is the minimum valid level.
+- **Observed lockup:** During early testing, noise control once stopped responding to both Muffle and the headphones' physical button (while other settings kept working) until the headphones were restarted; the root cause is unknown.
+
+## Noise-control 9-byte setter (2026-12-10)
+
+The WH-1000XM6 noise-control setter is 9 bytes:
+
+```text
+68 19 01 <on> <ambient> <voice> <level> <autoAmbient> <sensitivity>
+```
+
+Earlier development builds sent only the first 7 bytes. On 2026-12-10, a 7-byte Ambient set was echoed in a `69 19` notification, but the immediate `67 19` readback came back as Off (`67 19 01 00 01 00 14 00 00`).
+
+Muffle sends all 9 bytes with the final two bytes set to `00 00` (Auto Ambient Sound off, adaptive sensitivity Standard). On the same WH-1000XM6, Off, Noise Cancelling, Ambient Sound, and ambient levels 1, 12, 16, and 20 all read back in both `69 19` and `67 19` exactly as sent.
