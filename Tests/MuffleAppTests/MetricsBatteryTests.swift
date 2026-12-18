@@ -393,4 +393,184 @@ struct MetricsBatteryTests {
         metrics.connect(address: nil)
         #expect(!metrics.isBatteryPollTimerScheduled)
     }
+
+    @Test("Sleep and wake invalidate live battery freshness until a new valid reading arrives, including delayed and failed refreshes")
+    func sleepWakeInvalidatesLiveBatteryFreshness() throws {
+        let dir = try makeTempMetricsDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let clock = FakeMetricsClock()
+        var config = BatteryForecastConfig.default
+        config.calibration = makeValidatedCalibration()
+
+        // Seed 3 valid discharge groups so a fresh reading publishes a forecast.
+        let seedStore = MetricsStore(baseDirectory: dir)
+        let deviceID = try seedStore.deviceID(forRawAddress: "AA:BB:CC:44:55:66")
+        let base = clock.now
+        let device = MetricsDeviceRecord(
+            id: deviceID,
+            alias: "WH-1000XM6",
+            historyEnabled: false,
+            historyPaused: false,
+            batteryEnabled: true,
+            batteryPaused: false,
+            createdAt: base.addingTimeInterval(-5 * 86_400),
+            lastSeenAt: base
+        )
+        try seedStore.saveIndex(MetricsIndexFile(schemaVersion: 1, nextAliasNumber: 2, devices: [device]))
+        try seedStore.saveBattery(BatteryStoreFile(
+            segments: [
+                DischargeSegment(recordedAt: base.addingTimeInterval(-3 * 86_400), durationSeconds: 2.0 * 3600, dropPercent: 10),
+                DischargeSegment(recordedAt: base.addingTimeInterval(-2 * 86_400), durationSeconds: 2.2 * 3600, dropPercent: 10),
+                DischargeSegment(recordedAt: base.addingTimeInterval(-1 * 86_400), durationSeconds: 2.1 * 3600, dropPercent: 10),
+            ],
+            lastReading: nil
+        ), deviceID: deviceID)
+
+        var refreshRequests = 0
+        let metrics = ListeningMetrics(
+            store: MetricsStore(baseDirectory: dir),
+            clock: clock,
+            audioBackend: FakeCoreAudioBackend(),
+            batteryConfig: config,
+            saveDebounceDelay: .zero
+        )
+        metrics.onRefreshBattery = { refreshRequests += 1 }
+        defer { metrics.stop() }
+
+        metrics.connect(address: "AA:BB:CC:44:55:66")
+        metrics.sampleBattery(Battery(percent: 60, charging: false))
+
+        // Before sleep: fresh reading with active forecast.
+        #expect(metrics.lastBatteryEvaluation.isFresh)
+        #expect(metrics.lastBatteryEvaluation.rangeHours != nil)
+        #expect(metrics.batteryLabel != nil)
+
+        // 1. Sleep immediately invalidates live freshness and suppresses the forecast.
+        clock.advanceBoth(seconds: 2 * 60)
+        metrics.handleWillSleep()
+        #expect(!metrics.lastBatteryEvaluation.isFresh)
+        #expect(metrics.lastBatteryEvaluation.suppressionReason == .staleReading)
+        #expect(metrics.lastBatteryEvaluation.rangeHours == nil)
+        #expect(metrics.batteryLabel == nil)
+        #expect(metrics.batteryDetail?.contains("Reading stale") == true)
+
+        // Simulate 8 hours asleep: wall clock advances 8h while CLOCK_UPTIME_RAW stays paused.
+        clock.advanceWallOnly(seconds: 8 * 3600)
+
+        // A late battery notification while asleep is ignored and never restores freshness.
+        metrics.sampleBattery(Battery(percent: 58, charging: false))
+        #expect(!metrics.lastBatteryEvaluation.isFresh)
+        #expect(metrics.lastBatteryEvaluation.lastPercent == 60)
+        #expect(metrics.batteryLabel == nil)
+
+        // 2. Wake requests a refresh, but while refresh is delayed, reading stays stale even though monotonic time < 15m.
+        let beforeWakeRefreshes = refreshRequests
+        metrics.handleDidWake()
+        #expect(refreshRequests == beforeWakeRefreshes + 1)
+        #expect(!metrics.lastBatteryEvaluation.isFresh)
+        #expect(metrics.lastBatteryEvaluation.suppressionReason == .staleReading)
+        #expect(metrics.lastBatteryEvaluation.rangeHours == nil)
+        #expect(metrics.batteryLabel == nil)
+        #expect(metrics.batteryDetail?.contains("Updated 8h ago") == true)
+        #expect(metrics.batteryDetail?.contains("Reading stale") == true)
+
+        // Even after 2 minutes awake waiting on a delayed refresh, freshness must remain invalidated.
+        clock.advanceBoth(seconds: 2 * 60)
+        metrics.refreshDisplayState()
+        #expect(!metrics.lastBatteryEvaluation.isFresh)
+        #expect(metrics.lastBatteryEvaluation.suppressionReason == .staleReading)
+        #expect(metrics.batteryLabel == nil)
+
+        // 3. Failed refresh (invalid flags, out-of-range reading, or explicit invalidation) keeps state stale.
+        metrics.recordBatteryObservation(BatteryObservation(percent: 55, charging: false, validFlags: false))
+        #expect(!metrics.lastBatteryEvaluation.isFresh)
+        #expect(metrics.lastBatteryEvaluation.lastPercent == 60)
+        #expect(metrics.batteryLabel == nil)
+
+        metrics.invalidateBatterySample()
+        #expect(!metrics.lastBatteryEvaluation.isFresh)
+        #expect(metrics.lastBatteryEvaluation.suppressionReason == .staleReading)
+        #expect(metrics.batteryLabel == nil)
+
+        // 4. A new valid reading after wake (even unchanged percentage) restores freshness and forecast without bridging sleep.
+        metrics.sampleBattery(Battery(percent: 60, charging: false))
+        #expect(metrics.lastBatteryEvaluation.isFresh)
+        #expect(metrics.lastBatteryEvaluation.rangeHours != nil)
+        #expect(metrics.batteryLabel != nil)
+        #expect(metrics.batteryDetail?.contains("Updated just now") == true)
+
+        // Subsequent post-wake drop records only post-wake awake duration (10m), never the 8h sleep gap.
+        clock.advanceBoth(seconds: 10 * 60)
+        metrics.sampleBattery(Battery(percent: 59, charging: false))
+        metrics.stop()
+        let persisted = try MetricsStore(baseDirectory: dir).loadBattery(deviceID: deviceID)
+        let lastSeg = try #require(persisted.segments.last)
+        #expect(abs(lastSeg.durationSeconds - 600) < 0.01)
+        #expect(lastSeg.dropPercent == 1)
+    }
+
+    @Test("Wake without prior willSleep still invalidates live battery freshness until a new valid reading arrives")
+    func wakeAloneInvalidatesLiveBatteryFreshness() throws {
+        let dir = try makeTempMetricsDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let clock = FakeMetricsClock()
+        let metrics = ListeningMetrics(
+            store: MetricsStore(baseDirectory: dir),
+            clock: clock,
+            audioBackend: FakeCoreAudioBackend(),
+            saveDebounceDelay: .zero
+        )
+        defer { metrics.stop() }
+
+        metrics.connect(address: "AA:BB:CC:77:88:99")
+        let deviceID = try #require(metrics.devices.first?.id)
+        metrics.setBatteryEnabled(true, for: deviceID)
+        metrics.sampleBattery(Battery(percent: 72, charging: false))
+        #expect(metrics.lastBatteryEvaluation.isFresh)
+        #expect(metrics.batteryLabel == "Learning")
+
+        // Wake directly without handleWillSleep and with no reply from onRefreshBattery.
+        clock.advanceWallOnly(seconds: 3 * 3600)
+        metrics.handleDidWake()
+        #expect(!metrics.lastBatteryEvaluation.isFresh)
+        #expect(metrics.lastBatteryEvaluation.suppressionReason == .staleReading)
+        #expect(metrics.batteryLabel == nil)
+
+        // Restores only when a new valid post-wake reading arrives.
+        metrics.sampleBattery(Battery(percent: 71, charging: false))
+        #expect(metrics.lastBatteryEvaluation.isFresh)
+        #expect(metrics.batteryLabel == "Learning")
+    }
+
+    @Test("BatteryLearner drops expired lastReading (>30 days) on load, pruneExpired, and evaluate")
+    func batteryLearnerExpiresLastReading() {
+        let clock = FakeMetricsClock()
+        let base = clock.now
+
+        // 1. Loading a file with an already-expired lastReading clears it immediately.
+        let expiredFile = BatteryStoreFile(
+            segments: [],
+            lastReading: BatteryReadingRecord(percent: 55, charging: false, recordedAt: base.addingTimeInterval(-31 * 86_400))
+        )
+        let loaded = BatteryLearner(clock: clock, config: .default, initialFile: expiredFile, treatInitialReadingAsFresh: true)
+        #expect(loaded.lastReading == nil)
+        #expect(!loaded.hasUnexpiredData)
+        #expect(loaded.evaluate(enabled: true, paused: false, connected: true).lastPercent == nil)
+
+        // 2. Advancing clock past 30 days hides and prunes a previously recorded lastReading.
+        let live = BatteryLearner(clock: clock, config: .default)
+        live.record(BatteryObservation(percent: 82, charging: false))
+        #expect(live.lastReading?.percent == 82)
+        clock.advanceBoth(seconds: 31 * 86_400)
+
+        let evalBeforePrune = live.evaluate(enabled: true, paused: false, connected: false)
+        #expect(evalBeforePrune.lastPercent == nil)
+        #expect(!live.hasUnexpiredData)
+
+        #expect(live.pruneExpired())
+        #expect(live.lastReading == nil)
+        #expect(live.exportFile().lastReading == nil)
+    }
 }

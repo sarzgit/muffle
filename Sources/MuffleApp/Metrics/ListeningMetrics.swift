@@ -61,6 +61,7 @@ final class ListeningMetrics {
     @ObservationIgnored private let audioMonitor: CoreAudioOutputMonitor
     @ObservationIgnored private let checkpointInterval: Duration
     @ObservationIgnored private let saveDebounceDelay: Duration
+    @ObservationIgnored private let retentionSweepInterval: Duration
     @ObservationIgnored private var indexFile = MetricsIndexFile()
 
     /// Raw Bluetooth address of the currently connected headset. Kept ONLY in memory; never persisted.
@@ -74,6 +75,9 @@ final class ListeningMetrics {
     @ObservationIgnored private var checkpointTask: Task<Void, Never>?
     @ObservationIgnored private var batteryPollTask: Task<Void, Never>?
     @ObservationIgnored private var batteryFreshnessTask: Task<Void, Never>?
+    @ObservationIgnored private var retentionLoopTask: Task<Void, Never>?
+    @ObservationIgnored private var activeRetentionSweepTask: Task<Void, Never>?
+    @ObservationIgnored private var retentionSweepQueued = false
     @ObservationIgnored private let sleepObserverBag = WorkspaceObserverBag()
     @ObservationIgnored private var stopped = false
     /// Files that failed to decode or used a newer schema; never overwritten automatically.
@@ -113,7 +117,8 @@ final class ListeningMetrics {
         batteryConfig: BatteryForecastConfig = .default,
         checkpointInterval: Duration = .seconds(60),
         saveDebounceDelay: Duration = .milliseconds(250),
-        subscribeToWorkspaceNotifications: Bool = false
+        subscribeToWorkspaceNotifications: Bool = false,
+        retentionSweepInterval: Duration = .seconds(3600)
     ) {
         self.isSampleMode = sample
         self.store = sample ? nil : store
@@ -122,6 +127,7 @@ final class ListeningMetrics {
         self.batteryConfig = batteryConfig
         self.checkpointInterval = checkpointInterval
         self.saveDebounceDelay = saveDebounceDelay
+        self.retentionSweepInterval = retentionSweepInterval
 
         self.historySupport = sample ? .supported : audioMonitor.supportStatus
 
@@ -140,6 +146,10 @@ final class ListeningMetrics {
         }
 
         recomputePublishedState()
+
+        if !sample && self.store != nil {
+            startRetentionScheduler()
+        }
     }
 
     // MARK: - Connection & Battery Input API
@@ -166,11 +176,14 @@ final class ListeningMetrics {
         }
 
         // Ignore redundant reconnect to the exact same connected raw address.
-        if let currentRaw = connectedRawAddress,
-           DeviceIdentity.normalizeBluetoothAddress(currentRaw) == DeviceIdentity.normalizeBluetoothAddress(rawAddress),
-           connectedDeviceID != nil
-        {
-            return
+        if let currentRaw = connectedRawAddress, connectedDeviceID != nil {
+            let currentCanonical = DeviceIdentity.normalizeBluetoothAddress(currentRaw)
+                ?? currentRaw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let incomingCanonical = DeviceIdentity.normalizeBluetoothAddress(rawAddress)
+                ?? rawAddress.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if currentCanonical == incomingCanonical {
+                return
+            }
         }
 
         // Tear down any previous connection cleanly first.
@@ -277,7 +290,9 @@ final class ListeningMetrics {
         audioMonitor.stop()
         cancelCheckpointTimer()
         cancelBatteryTimers()
+        cancelRetentionTasks()
         store?.flushPendingSaves()
+        store?.drainIO()
         removeSleepWakeObservers()
         recomputePublishedState()
     }
@@ -288,18 +303,19 @@ final class ListeningMetrics {
         guard !stopped else { return }
         isSleeping = true
 
-        if let deviceID = connectedDeviceID,
-           let tracker = historyTrackers[deviceID],
-           tracker.endActiveInterval()
-        {
-            saveHistoryNow(deviceID: deviceID)
+        if let deviceID = connectedDeviceID {
+            if let tracker = historyTrackers[deviceID], tracker.endActiveInterval() {
+                saveHistoryNow(deviceID: deviceID)
+            }
+            store?.flushPendingSaves(forDeviceID: deviceID)
         }
         isAudioOutputActive = false
         audioMonitor.stop()
         cancelCheckpointTimer()
 
-        if let deviceID = connectedDeviceID {
-            batteryLearners[deviceID]?.splitRun(clearLiveFreshness: false)
+        // Sleep suspends CLOCK_UPTIME_RAW, so pre-sleep live battery freshness must be invalidated immediately.
+        for learner in batteryLearners.values {
+            learner.splitRun(clearLiveFreshness: true)
         }
         cancelBatteryTimers()
         recomputePublishedState()
@@ -309,8 +325,9 @@ final class ListeningMetrics {
         guard !stopped else { return }
         isSleeping = false
 
-        if let deviceID = connectedDeviceID {
-            batteryLearners[deviceID]?.splitRun(clearLiveFreshness: false)
+        // Keep live battery freshness invalidated at wake until a new valid post-wake reading arrives.
+        for learner in batteryLearners.values {
+            learner.splitRun(clearLiveFreshness: true)
         }
 
         updateAudioMonitoring()
@@ -324,6 +341,7 @@ final class ListeningMetrics {
         {
             onRefreshBattery?()
         }
+        triggerRetentionSweep()
         recomputePublishedState()
     }
 
@@ -430,22 +448,24 @@ final class ListeningMetrics {
 
     func hasBatteryData(for deviceID: String) -> Bool {
         ensureLoaded(deviceID: deviceID)
-        guard let learner = batteryLearners[deviceID] else { return false }
-        return !learner.segments.isEmpty || learner.lastReading != nil
+        return batteryLearners[deviceID]?.hasUnexpiredData ?? false
     }
 
     /// Cancels pending history saves and clears listening history only for `deviceID`.
     /// Preserves battery data, device opt-in settings, and Scenes.
     func clearHistory(for deviceID: String) {
         let wasActive = (deviceID == connectedDeviceID) && (historyTrackers[deviceID]?.isTrackingActiveInterval ?? false)
+        let kind = MetricsDataKind.history(deviceID: deviceID)
         historyTrackers[deviceID]?.clear()
-        protectedFromOverwrite.remove(.history(deviceID: deviceID))
         if let store, !isSampleMode {
             do {
                 try store.clearHistory(deviceID: deviceID)
+                protectedFromOverwrite.remove(kind)
             } catch {
                 storageError = store.lastError ?? error.localizedDescription
             }
+        } else {
+            protectedFromOverwrite.remove(kind)
         }
         if wasActive {
             // Re-anchor active interval from now if still actively playing, with zero backfilled time.
@@ -457,14 +477,17 @@ final class ListeningMetrics {
     /// Cancels pending battery saves and clears battery samples only for `deviceID`.
     /// Preserves listening history, device opt-in settings, and Scenes.
     func clearBattery(for deviceID: String) {
+        let kind = MetricsDataKind.battery(deviceID: deviceID)
         batteryLearners[deviceID]?.clear()
-        protectedFromOverwrite.remove(.battery(deviceID: deviceID))
         if let store, !isSampleMode {
             do {
                 try store.clearBattery(deviceID: deviceID)
+                protectedFromOverwrite.remove(kind)
             } catch {
                 storageError = store.lastError ?? error.localizedDescription
             }
+        } else {
+            protectedFromOverwrite.remove(kind)
         }
         recomputePublishedState()
     }
@@ -523,6 +546,17 @@ final class ListeningMetrics {
         recomputePublishedState()
     }
 
+    /// Enforces 12-month history and 30-day battery (including lastReading) retention on disk
+    /// across all devices (loaded, unloaded, offline, paused, opted-out, and unselected) off MainActor.
+    func enforceRetentionNow() async {
+        triggerRetentionSweep()
+        await waitForRetentionSweep()
+    }
+
+    func waitForRetentionSweep() async {
+        await activeRetentionSweepTask?.value
+    }
+
     /// Flushes any active listening checkpoint immediately (also useful in tests).
     @discardableResult
     func checkpointActiveHistory() -> Double {
@@ -566,6 +600,7 @@ final class ListeningMetrics {
                 saveHistoryNow(deviceID: deviceID)
             }
             batteryLearners[deviceID]?.splitRun(clearLiveFreshness: true)
+            store?.flushPendingSaves(forDeviceID: deviceID)
         }
         connectedDeviceID = nil
         connectedRawAddress = nil
@@ -822,14 +857,20 @@ final class ListeningMetrics {
     }
 
     private func ensureLoaded(deviceID: String) {
+        var needsDeferredDiskPrune = false
         if historyTrackers[deviceID] == nil {
-            if let store, !isSampleMode {
+            let kind = MetricsDataKind.history(deviceID: deviceID)
+            if let store, !isSampleMode, !protectedFromOverwrite.contains(kind) {
                 do {
                     let file = try store.loadHistory(deviceID: deviceID)
-                    let pruned = MetricsStore.pruneHistoryBuckets(file.buckets, relativeTo: clock.now)
-                    historyTrackers[deviceID] = HistoryTracker(clock: clock, initialBuckets: pruned)
+                    let calendar = HistoryAggregator.gregorianCalendar(timeZone: clock.timeZone)
+                    let (prunedFile, didPrune) = MetricsStore.pruneHistoryFile(file, relativeTo: clock.now, calendar: calendar)
+                    if didPrune {
+                        needsDeferredDiskPrune = true
+                    }
+                    historyTrackers[deviceID] = HistoryTracker(clock: clock, initialBuckets: prunedFile.buckets)
                 } catch {
-                    protectedFromOverwrite.insert(.history(deviceID: deviceID))
+                    protectedFromOverwrite.insert(kind)
                     storageError = store.lastError ?? error.localizedDescription
                     historyTrackers[deviceID] = HistoryTracker(clock: clock)
                 }
@@ -838,23 +879,35 @@ final class ListeningMetrics {
             }
         }
         if batteryLearners[deviceID] == nil {
-            if let store, !isSampleMode {
+            let kind = MetricsDataKind.battery(deviceID: deviceID)
+            if let store, !isSampleMode, !protectedFromOverwrite.contains(kind) {
                 do {
                     let file = try store.loadBattery(deviceID: deviceID)
+                    let (prunedFile, didPrune) = MetricsStore.pruneBatteryFile(
+                        file,
+                        retentionDays: batteryConfig.sampleRetentionDays,
+                        relativeTo: clock.now
+                    )
+                    if didPrune {
+                        needsDeferredDiskPrune = true
+                    }
                     batteryLearners[deviceID] = BatteryLearner(
                         clock: clock,
                         config: batteryConfig,
-                        initialFile: file,
+                        initialFile: prunedFile,
                         treatInitialReadingAsFresh: false
                     )
                 } catch {
-                    protectedFromOverwrite.insert(.battery(deviceID: deviceID))
+                    protectedFromOverwrite.insert(kind)
                     storageError = store.lastError ?? error.localizedDescription
                     batteryLearners[deviceID] = BatteryLearner(clock: clock, config: batteryConfig)
                 }
             } else {
                 batteryLearners[deviceID] = BatteryLearner(clock: clock, config: batteryConfig)
             }
+        }
+        if needsDeferredDiskPrune && retentionLoopTask != nil {
+            triggerRetentionSweep()
         }
     }
 
@@ -866,6 +919,69 @@ final class ListeningMetrics {
     private func batteryLearner(for deviceID: String) -> BatteryLearner {
         ensureLoaded(deviceID: deviceID)
         return batteryLearners[deviceID]!
+    }
+
+    private func startRetentionScheduler() {
+        guard !stopped, !isSampleMode, store != nil else { return }
+        triggerRetentionSweep()
+        let interval = retentionSweepInterval
+        guard interval > .zero else { return }
+        retentionLoopTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: interval) } catch { return }
+                guard let self, !self.stopped else { return }
+                await self.enforceRetentionNow()
+            }
+        }
+    }
+
+    private func triggerRetentionSweep() {
+        guard !stopped, !isSampleMode, let store else { return }
+        if activeRetentionSweepTask != nil {
+            retentionSweepQueued = true
+            return
+        }
+        // The worker drains requests and clears its own handle before any waiter resumes.
+        activeRetentionSweepTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.activeRetentionSweepTask = nil }
+            repeat {
+                self.retentionSweepQueued = false
+                await self.runRetentionSweepInternal(store: store)
+            } while self.retentionSweepQueued && !self.stopped && !Task.isCancelled
+        }
+    }
+
+    private func cancelRetentionTasks() {
+        retentionSweepQueued = false
+        retentionLoopTask?.cancel()
+        retentionLoopTask = nil
+        activeRetentionSweepTask?.cancel()
+        activeRetentionSweepTask = nil
+    }
+
+    private func runRetentionSweepInternal(store: MetricsStore) async {
+        guard !stopped else { return }
+        var changed = false
+        for (id, tracker) in historyTrackers where tracker.pruneExpired() {
+            changed = true
+            store.flushPendingSave(for: .history(deviceID: id))
+        }
+        for (id, learner) in batteryLearners where learner.pruneExpired() {
+            changed = true
+            store.flushPendingSave(for: .battery(deviceID: id))
+        }
+        if changed { recomputePublishedState() }
+
+        // Read, prune and persist each existing file in one operation on the same
+        // serial queue as normal writes and clears. Never write a stale memory snapshot.
+        let result = await store.pruneFilesOnDisk(
+            relativeTo: clock.now,
+            calendar: HistoryAggregator.gregorianCalendar(timeZone: clock.timeZone),
+            batteryRetentionDays: batteryConfig.sampleRetentionDays
+        )
+        guard !stopped else { return }
+        if let error = result.errors.first { storageError = error }
     }
 
     private func persistIndex() {
@@ -880,13 +996,15 @@ final class ListeningMetrics {
     private func saveHistoryNow(deviceID: String) {
         let kind = MetricsDataKind.history(deviceID: deviceID)
         guard let store, !isSampleMode, !protectedFromOverwrite.contains(kind), let tracker = historyTrackers[deviceID] else { return }
-        let gen = store.currentGeneration(for: kind)
+        store.cancelPendingSave(for: kind)
+        let gen = store.bumpGeneration(for: kind)
+        let calendar = HistoryAggregator.gregorianCalendar(timeZone: clock.timeZone)
         let file = HistoryStoreFile(
             schemaVersion: HistoryStoreFile.currentSchemaVersion,
-            buckets: MetricsStore.pruneHistoryBuckets(tracker.buckets, relativeTo: clock.now)
+            buckets: MetricsStore.pruneHistoryBuckets(tracker.buckets, relativeTo: clock.now, calendar: calendar)
         )
         do {
-            try store.saveHistory(file, deviceID: deviceID, generation: gen)
+            try store.persistHistorySync(file, deviceID: deviceID, generation: gen, removeIfEmpty: file.buckets.isEmpty)
         } catch {
             storageError = store.lastError ?? error.localizedDescription
         }
@@ -895,32 +1013,61 @@ final class ListeningMetrics {
     private func scheduleHistorySave(deviceID: String) {
         let kind = MetricsDataKind.history(deviceID: deviceID)
         guard let store, !isSampleMode, !protectedFromOverwrite.contains(kind) else { return }
-        store.scheduleSave(kind: kind, delay: saveDebounceDelay) { [weak self] generation in
-            guard let self, !self.protectedFromOverwrite.contains(kind), let tracker = self.historyTrackers[deviceID] else { return }
-            let file = HistoryStoreFile(
-                schemaVersion: HistoryStoreFile.currentSchemaVersion,
-                buckets: MetricsStore.pruneHistoryBuckets(tracker.buckets, relativeTo: self.clock.now)
-            )
-            do {
-                try store.saveHistory(file, deviceID: deviceID, generation: generation)
-            } catch {
-                self.storageError = store.lastError ?? error.localizedDescription
+        store.scheduleSave(
+            kind: kind,
+            delay: saveDebounceDelay,
+            asyncWrite: { [weak self] generation in
+                guard let self, !self.protectedFromOverwrite.contains(kind), let tracker = self.historyTrackers[deviceID] else { return }
+                let calendar = HistoryAggregator.gregorianCalendar(timeZone: self.clock.timeZone)
+                let file = HistoryStoreFile(
+                    schemaVersion: HistoryStoreFile.currentSchemaVersion,
+                    buckets: MetricsStore.pruneHistoryBuckets(tracker.buckets, relativeTo: self.clock.now, calendar: calendar)
+                )
+                if let error = await store.persistHistoryAsync(file, deviceID: deviceID, generation: generation, removeIfEmpty: file.buckets.isEmpty) {
+                    self.storageError = error.localizedDescription
+                }
+            },
+            syncFlush: { [weak self] generation in
+                guard let self, !self.protectedFromOverwrite.contains(kind), let tracker = self.historyTrackers[deviceID] else { return }
+                let calendar = HistoryAggregator.gregorianCalendar(timeZone: self.clock.timeZone)
+                let file = HistoryStoreFile(
+                    schemaVersion: HistoryStoreFile.currentSchemaVersion,
+                    buckets: MetricsStore.pruneHistoryBuckets(tracker.buckets, relativeTo: self.clock.now, calendar: calendar)
+                )
+                do {
+                    try store.persistHistorySync(file, deviceID: deviceID, generation: generation, removeIfEmpty: file.buckets.isEmpty)
+                } catch {
+                    self.storageError = store.lastError ?? error.localizedDescription
+                }
             }
-        }
+        )
     }
 
     private func scheduleBatterySave(deviceID: String) {
         let kind = MetricsDataKind.battery(deviceID: deviceID)
         guard let store, !isSampleMode, !protectedFromOverwrite.contains(kind) else { return }
-        store.scheduleSave(kind: kind, delay: saveDebounceDelay) { [weak self] generation in
-            guard let self, !self.protectedFromOverwrite.contains(kind), let learner = self.batteryLearners[deviceID] else { return }
-            let file = learner.exportFile()
-            do {
-                try store.saveBattery(file, deviceID: deviceID, generation: generation)
-            } catch {
-                self.storageError = store.lastError ?? error.localizedDescription
+        store.scheduleSave(
+            kind: kind,
+            delay: saveDebounceDelay,
+            asyncWrite: { [weak self] generation in
+                guard let self, !self.protectedFromOverwrite.contains(kind), let learner = self.batteryLearners[deviceID] else { return }
+                let file = learner.exportFile()
+                let isEmpty = file.segments.isEmpty && file.lastReading == nil
+                if let error = await store.persistBatteryAsync(file, deviceID: deviceID, generation: generation, removeIfEmpty: isEmpty) {
+                    self.storageError = error.localizedDescription
+                }
+            },
+            syncFlush: { [weak self] generation in
+                guard let self, !self.protectedFromOverwrite.contains(kind), let learner = self.batteryLearners[deviceID] else { return }
+                let file = learner.exportFile()
+                let isEmpty = file.segments.isEmpty && file.lastReading == nil
+                do {
+                    try store.persistBatterySync(file, deviceID: deviceID, generation: generation, removeIfEmpty: isEmpty)
+                } catch {
+                    self.storageError = store.lastError ?? error.localizedDescription
+                }
             }
-        }
+        )
     }
 
     private func installSleepWakeObservers() {

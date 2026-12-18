@@ -89,7 +89,8 @@ final class HistoryTracker {
     @discardableResult
     func pruneExpired() -> Bool {
         let before = bucketMap.count
-        let kept = MetricsStore.pruneHistoryBuckets(buckets, relativeTo: clock.now)
+        let calendar = HistoryAggregator.gregorianCalendar(timeZone: clock.timeZone)
+        let kept = MetricsStore.pruneHistoryBuckets(buckets, relativeTo: clock.now, calendar: calendar)
         if kept.count == before { return false }
         bucketMap = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.seconds) })
         return true
@@ -108,11 +109,14 @@ final class HistoryTracker {
 
     /// Produces a read-only bucket list including the live unflushed active slice without mutating state.
     func snapshotBucketsIncludingActive() -> [HourBucket] {
+        let calendar = HistoryAggregator.gregorianCalendar(timeZone: clock.timeZone)
         guard let startUptime = activeStartUptime else {
-            return buckets
+            return MetricsStore.pruneHistoryBuckets(buckets, relativeTo: clock.now, calendar: calendar)
         }
         let delta = max(0, clock.monotonicSeconds - startUptime)
-        guard delta > 0 else { return buckets }
+        guard delta > 0 else {
+            return MetricsStore.pruneHistoryBuckets(buckets, relativeTo: clock.now, calendar: calendar)
+        }
         var tempMap = bucketMap
         Self.accumulate(
             duration: delta,
@@ -120,10 +124,11 @@ final class HistoryTracker {
             timeZone: clock.timeZone,
             into: &tempMap
         )
-        return tempMap
+        let combined = tempMap
             .filter { $0.value > 0 }
             .map { HourBucket(key: $0.key, seconds: min($0.value, HourBucket.maxSecondsPerHour)) }
             .sorted { $0.key < $1.key }
+        return MetricsStore.pruneHistoryBuckets(combined, relativeTo: clock.now, calendar: calendar)
     }
 
     private func recordMonotonicDuration(_ duration: Double, endingAt wallEnd: Date, timeZone: TimeZone) {

@@ -45,13 +45,14 @@ final class BatteryLearner {
 
     func load(file: BatteryStoreFile, treatReadingAsFresh: Bool = false) {
         activeAnchor = nil
-        segments = MetricsStore.pruneBatterySegments(
-            file.segments,
+        let (pruned, _) = MetricsStore.pruneBatteryFile(
+            file,
             retentionDays: config.sampleRetentionDays,
             relativeTo: clock.now
         )
-        lastReading = file.lastReading
-        lastReadingUptime = (treatReadingAsFresh && file.lastReading != nil) ? clock.monotonicSeconds : nil
+        segments = pruned.segments
+        lastReading = pruned.lastReading
+        lastReadingUptime = (treatReadingAsFresh && lastReading != nil) ? clock.monotonicSeconds : nil
     }
 
     func exportFile() -> BatteryStoreFile {
@@ -78,18 +79,37 @@ final class BatteryLearner {
         }
     }
 
-    /// Removes observations older than `sampleRetentionDays` (30 days).
+    /// Removes observations (both segments and lastReading) older than `sampleRetentionDays` (30 days).
     /// Because groups are rebuilt strictly from unexpired chronological segments, any group
     /// whose observations expired is automatically reset rather than retaining expired data.
     @discardableResult
     func pruneExpired() -> Bool {
-        let before = segments.count
+        let beforeCount = segments.count
+        let beforeReading = lastReading
+        let now = clock.now
         segments = MetricsStore.pruneBatterySegments(
             segments,
             retentionDays: config.sampleRetentionDays,
-            relativeTo: clock.now
+            relativeTo: now
         )
-        return segments.count != before
+        lastReading = MetricsStore.pruneBatteryReading(
+            lastReading,
+            retentionDays: config.sampleRetentionDays,
+            relativeTo: now
+        )
+        if lastReading == nil {
+            lastReadingUptime = nil
+            activeAnchor = nil
+        }
+        return segments.count != beforeCount || lastReading != beforeReading
+    }
+
+    var hasUnexpiredData: Bool {
+        let now = clock.now
+        if MetricsStore.pruneBatteryReading(lastReading, retentionDays: config.sampleRetentionDays, relativeTo: now) != nil {
+            return true
+        }
+        return !MetricsStore.pruneBatterySegments(segments, retentionDays: config.sampleRetentionDays, relativeTo: now).isEmpty
     }
 
     /// Records a battery observation while connected, awake, opted in, and unpaused.
@@ -195,7 +215,13 @@ final class BatteryLearner {
     /// Time remaining until the current live reading becomes stale, if fresh.
     func secondsUntilStale() -> TimeInterval? {
         guard let uptime = lastReadingUptime else { return nil }
-        let elapsed = max(0, clock.monotonicSeconds - uptime)
+        guard MetricsStore.pruneBatteryReading(
+            lastReading,
+            retentionDays: config.sampleRetentionDays,
+            relativeTo: clock.now
+        ) != nil else { return nil }
+        let elapsed = clock.monotonicSeconds - uptime
+        guard elapsed >= 0 else { return nil }
         let remaining = config.displayFreshnessLimit - elapsed
         return remaining > 0 ? remaining : nil
     }
@@ -203,7 +229,11 @@ final class BatteryLearner {
     /// Evaluates the current display label, detail, and forecast state.
     func evaluate(enabled: Bool, paused: Bool, connected: Bool) -> BatteryForecastEvaluation {
         let now = clock.now
-        let reading = lastReading
+        let reading = MetricsStore.pruneBatteryReading(
+            lastReading,
+            retentionDays: config.sampleRetentionDays,
+            relativeTo: now
+        )
 
         let isFresh: Bool = {
             guard connected, let uptime = lastReadingUptime, reading != nil else { return false }

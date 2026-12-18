@@ -25,6 +25,17 @@ enum MetricsDataKind: Hashable, Sendable {
     case index
     case history(deviceID: String)
     case battery(deviceID: String)
+
+    var deviceID: String? {
+        switch self {
+        case .index: return nil
+        case .history(let id), .battery(let id): return id
+        }
+    }
+}
+
+struct RetentionDiskSweepResult: Sendable {
+    var errors: [String] = []
 }
 
 // MARK: - Local Versioned Atomic Store
@@ -35,20 +46,17 @@ enum MetricsDataKind: Hashable, Sendable {
 /// - Directories are created with `0o700` permissions; files are written atomically with `0o600`.
 /// - Raw Bluetooth addresses are never stored; a local `0o600` salt hashes addresses via HMAC-SHA256.
 /// - Corrupt or newer-schema files are never overwritten or reset; errors are surfaced to the caller.
-/// - Pending saves are tracked by generation and cancelled immediately on clear.
+/// - Pending saves and background retention sweeps are tracked by generation and serialized on a dedicated
+///   utility I/O queue so stale writes can never resurrect cleared or expired data and heavy I/O stays off MainActor.
 @MainActor
 final class MetricsStore {
     let baseDirectory: URL
-    private let fileManager: FileManager
-    private let encoder: JSONEncoder
-    private let decoder: JSONDecoder
+    private let io: StoreIO
 
-    /// Per-resource generation counter used to reject stale saves after clears.
-    private var saveGenerations: [MetricsDataKind: UInt64] = [:]
     private struct PendingSave {
         let task: Task<Void, Never>
         let generation: UInt64
-        let write: @MainActor (UInt64) -> Void
+        let flushNow: @MainActor (UInt64) -> Void
     }
     private var pendingSaveTasks: [MetricsDataKind: PendingSave] = [:]
     private var cachedSalt: Data?
@@ -57,44 +65,31 @@ final class MetricsStore {
     private(set) var lastError: String?
 
     init(baseDirectory: URL? = nil, fileManager: FileManager = .default) {
+        let resolvedDirectory: URL
         if let baseDirectory {
-            self.baseDirectory = baseDirectory
+            resolvedDirectory = baseDirectory
         } else {
             let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
                 ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
-            self.baseDirectory = appSupport
+            resolvedDirectory = appSupport
                 .appendingPathComponent("Muffle", isDirectory: true)
                 .appendingPathComponent("Metrics", isDirectory: true)
         }
-        self.fileManager = fileManager
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        self.encoder = encoder
-
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        self.decoder = decoder
+        self.baseDirectory = resolvedDirectory
+        self.io = StoreIO(baseDirectory: resolvedDirectory, fileManager: fileManager)
     }
 
     // MARK: - Paths
 
-    private var saltURL: URL { baseDirectory.appendingPathComponent("salt.key") }
-    private var indexURL: URL { baseDirectory.appendingPathComponent("index.json") }
-
-    private func deviceDirectory(for deviceID: String) -> URL {
-        baseDirectory
-            .appendingPathComponent("devices", isDirectory: true)
-            .appendingPathComponent(deviceID, isDirectory: true)
-    }
+    private var saltURL: URL { io.saltURL }
+    private var indexURL: URL { io.indexURL }
 
     func historyURL(for deviceID: String) -> URL {
-        deviceDirectory(for: deviceID).appendingPathComponent("history.json")
+        io.historyURL(for: deviceID)
     }
 
     func batteryURL(for deviceID: String) -> URL {
-        deviceDirectory(for: deviceID).appendingPathComponent("battery.json")
+        io.batteryURL(for: deviceID)
     }
 
     func clearError() {
@@ -110,182 +105,209 @@ final class MetricsStore {
 
     private func loadOrCreateSalt() throws -> Data {
         if let cachedSalt { return cachedSalt }
-        try ensurePrivateDirectory(baseDirectory)
-        if fileManager.fileExists(atPath: saltURL.path) {
-            do {
-                let data = try Data(contentsOf: saltURL)
-                if data.count >= 32 {
-                    cachedSalt = data
-                    return data
-                }
-                let error = MetricsStoreError.unreadableFile(file: "salt.key", reason: "key truncated")
-                lastError = error.localizedDescription
-                throw error
-            } catch let error as MetricsStoreError {
-                throw error
-            } catch {
-                let storeError = MetricsStoreError.unreadableFile(file: "salt.key", reason: error.localizedDescription)
-                lastError = storeError.localizedDescription
-                throw storeError
-            }
+        do {
+            let data = try io.loadOrCreateSaltSync()
+            cachedSalt = data
+            return data
+        } catch let error as MetricsStoreError {
+            lastError = error.localizedDescription
+            throw error
         }
-
-        var bytes = [UInt8](repeating: 0, count: 32)
-        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        let data: Data
-        if status == errSecSuccess {
-            data = Data(bytes)
-        } else {
-            var rng = SystemRandomNumberGenerator()
-            data = Data((0..<32).map { _ in UInt8.random(in: 0...255, using: &rng) })
-        }
-        try atomicPrivateWrite(data, to: saltURL, label: "salt.key")
-        cachedSalt = data
-        return data
     }
 
     // MARK: - Index
 
     func loadIndex() throws -> MetricsIndexFile {
-        guard fileManager.fileExists(atPath: indexURL.path) else {
-            return MetricsIndexFile()
+        do {
+            return try io.loadIndexSync()
+        } catch let error as MetricsStoreError {
+            lastError = error.localizedDescription
+            throw error
         }
-        let file: MetricsIndexFile = try readVersionedJSON(
-            from: indexURL,
-            label: "index.json",
-            supportedVersion: MetricsIndexFile.currentSchemaVersion,
-            versionKeyPath: \.schemaVersion
-        )
-        return file
     }
 
     func saveIndex(_ index: MetricsIndexFile) throws {
-        try ensurePrivateDirectory(baseDirectory)
-        try writeJSON(index, to: indexURL, label: "index.json")
+        do {
+            try io.saveIndexSync(index)
+        } catch let error as MetricsStoreError {
+            lastError = error.localizedDescription
+            throw error
+        }
     }
 
     // MARK: - History
 
     func loadHistory(deviceID: String) throws -> HistoryStoreFile {
-        let url = historyURL(for: deviceID)
-        guard fileManager.fileExists(atPath: url.path) else {
-            return HistoryStoreFile()
+        do {
+            return try io.loadHistorySync(deviceID: deviceID)
+        } catch let error as MetricsStoreError {
+            lastError = error.localizedDescription
+            throw error
         }
-        return try readVersionedJSON(
-            from: url,
-            label: "history.json",
-            supportedVersion: HistoryStoreFile.currentSchemaVersion,
-            versionKeyPath: \.schemaVersion
-        )
     }
 
     func saveHistory(_ history: HistoryStoreFile, deviceID: String, generation: UInt64? = nil) throws {
-        let kind = MetricsDataKind.history(deviceID: deviceID)
-        if let generation, generation != currentGeneration(for: kind) {
-            return
+        do {
+            try io.saveHistorySync(history, deviceID: deviceID, expectedGeneration: generation)
+        } catch let error as MetricsStoreError {
+            lastError = error.localizedDescription
+            throw error
         }
-        try ensurePrivateDirectory(baseDirectory)
-        try ensurePrivateDirectory(baseDirectory.appendingPathComponent("devices", isDirectory: true))
-        try ensurePrivateDirectory(deviceDirectory(for: deviceID))
-        try writeJSON(history, to: historyURL(for: deviceID), label: "history.json")
+    }
+
+    func persistHistoryAsync(_ history: HistoryStoreFile, deviceID: String, generation: UInt64, removeIfEmpty: Bool = false) async -> MetricsStoreError? {
+        let error = await io.persistHistoryAsync(history, deviceID: deviceID, expectedGeneration: generation, removeIfEmpty: removeIfEmpty)
+        if let error {
+            lastError = error.localizedDescription
+        }
+        return error
+    }
+
+    func persistHistorySync(_ history: HistoryStoreFile, deviceID: String, generation: UInt64, removeIfEmpty: Bool = false) throws {
+        do {
+            try io.persistHistorySync(history, deviceID: deviceID, expectedGeneration: generation, removeIfEmpty: removeIfEmpty)
+        } catch let error as MetricsStoreError {
+            lastError = error.localizedDescription
+            throw error
+        }
     }
 
     func clearHistory(deviceID: String) throws {
         let kind = MetricsDataKind.history(deviceID: deviceID)
         cancelPendingSave(for: kind)
         bumpGeneration(for: kind)
-        let url = historyURL(for: deviceID)
-        if fileManager.fileExists(atPath: url.path) {
-            do {
-                try fileManager.removeItem(at: url)
-            } catch {
-                let storeError = MetricsStoreError.writeFailed(file: "history.json", reason: error.localizedDescription)
-                lastError = storeError.localizedDescription
-                throw storeError
-            }
+        do {
+            try io.removeHistorySync(deviceID: deviceID)
+        } catch let error as MetricsStoreError {
+            lastError = error.localizedDescription
+            throw error
         }
     }
 
     // MARK: - Battery
 
     func loadBattery(deviceID: String) throws -> BatteryStoreFile {
-        let url = batteryURL(for: deviceID)
-        guard fileManager.fileExists(atPath: url.path) else {
-            return BatteryStoreFile()
+        do {
+            return try io.loadBatterySync(deviceID: deviceID)
+        } catch let error as MetricsStoreError {
+            lastError = error.localizedDescription
+            throw error
         }
-        return try readVersionedJSON(
-            from: url,
-            label: "battery.json",
-            supportedVersion: BatteryStoreFile.currentSchemaVersion,
-            versionKeyPath: \.schemaVersion
-        )
     }
 
     func saveBattery(_ battery: BatteryStoreFile, deviceID: String, generation: UInt64? = nil) throws {
-        let kind = MetricsDataKind.battery(deviceID: deviceID)
-        if let generation, generation != currentGeneration(for: kind) {
-            return
+        do {
+            try io.saveBatterySync(battery, deviceID: deviceID, expectedGeneration: generation)
+        } catch let error as MetricsStoreError {
+            lastError = error.localizedDescription
+            throw error
         }
-        try ensurePrivateDirectory(baseDirectory)
-        try ensurePrivateDirectory(baseDirectory.appendingPathComponent("devices", isDirectory: true))
-        try ensurePrivateDirectory(deviceDirectory(for: deviceID))
-        try writeJSON(battery, to: batteryURL(for: deviceID), label: "battery.json")
+    }
+
+    func persistBatteryAsync(_ battery: BatteryStoreFile, deviceID: String, generation: UInt64, removeIfEmpty: Bool = false) async -> MetricsStoreError? {
+        let error = await io.persistBatteryAsync(battery, deviceID: deviceID, expectedGeneration: generation, removeIfEmpty: removeIfEmpty)
+        if let error {
+            lastError = error.localizedDescription
+        }
+        return error
+    }
+
+    func persistBatterySync(_ battery: BatteryStoreFile, deviceID: String, generation: UInt64, removeIfEmpty: Bool = false) throws {
+        do {
+            try io.persistBatterySync(battery, deviceID: deviceID, expectedGeneration: generation, removeIfEmpty: removeIfEmpty)
+        } catch let error as MetricsStoreError {
+            lastError = error.localizedDescription
+            throw error
+        }
     }
 
     func clearBattery(deviceID: String) throws {
         let kind = MetricsDataKind.battery(deviceID: deviceID)
         cancelPendingSave(for: kind)
         bumpGeneration(for: kind)
-        let url = batteryURL(for: deviceID)
-        if fileManager.fileExists(atPath: url.path) {
-            do {
-                try fileManager.removeItem(at: url)
-            } catch {
-                let storeError = MetricsStoreError.writeFailed(file: "battery.json", reason: error.localizedDescription)
-                lastError = storeError.localizedDescription
-                throw storeError
-            }
+        do {
+            try io.removeBatterySync(deviceID: deviceID)
+        } catch let error as MetricsStoreError {
+            lastError = error.localizedDescription
+            throw error
         }
+    }
+
+    // MARK: - Background Retention Enforcement
+
+    func pruneFilesOnDisk(
+        relativeTo now: Date,
+        calendar: Calendar,
+        batteryRetentionDays: Int
+    ) async -> RetentionDiskSweepResult {
+        let result = await io.pruneFilesOnDisk(
+            relativeTo: now,
+            calendar: calendar,
+            batteryRetentionDays: batteryRetentionDays
+        )
+        if let firstError = result.errors.first {
+            lastError = firstError
+        }
+        return result
+    }
+
+    /// Waits for any currently-executing background I/O block to finish (used on clean shutdown).
+    func drainIO() {
+        io.drainSync()
     }
 
     // MARK: - Deferred Save Scheduling & Cancellation
 
     func currentGeneration(for kind: MetricsDataKind) -> UInt64 {
-        saveGenerations[kind] ?? 0
+        io.currentGeneration(for: kind)
     }
 
     @discardableResult
     func bumpGeneration(for kind: MetricsDataKind) -> UInt64 {
-        let next = (saveGenerations[kind] ?? 0) &+ 1
-        saveGenerations[kind] = next
-        return next
+        io.bumpGeneration(for: kind)
     }
 
-    /// Schedules a coalesced save that automatically aborts if cancelled or superseded by a clear.
+    /// Schedules a coalesced debounced save that runs off the main thread and automatically aborts
+    /// if cancelled or superseded by a clear, retention prune, or newer save.
     func scheduleSave(
         kind: MetricsDataKind,
         delay: Duration = .milliseconds(250),
-        operation: @escaping @MainActor (UInt64) -> Void
+        asyncWrite: @escaping @MainActor (UInt64) async -> Void,
+        syncFlush: @escaping @MainActor (UInt64) -> Void
     ) {
         pendingSaveTasks[kind]?.task.cancel()
-        let generation = currentGeneration(for: kind)
+        let generation = bumpGeneration(for: kind)
         let task = Task { @MainActor [weak self] in
             if delay > .zero {
                 try? await Task.sleep(for: delay)
             }
             guard let self, !Task.isCancelled else { return }
-            self.pendingSaveTasks[kind] = nil
             guard self.currentGeneration(for: kind) == generation else { return }
-            operation(generation)
+            // Shutdown must still be able to flush a write waiting to enter the I/O queue.
+            await asyncWrite(generation)
+            if self.pendingSaveTasks[kind]?.generation == generation {
+                self.pendingSaveTasks[kind] = nil
+            }
         }
-        pendingSaveTasks[kind] = PendingSave(task: task, generation: generation, write: operation)
+        pendingSaveTasks[kind] = PendingSave(task: task, generation: generation, flushNow: syncFlush)
     }
 
     func flushPendingSaves() {
-        let pending = pendingSaveTasks
-        cancelAllPendingSaves()
-        for (kind, save) in pending where currentGeneration(for: kind) == save.generation {
-            save.write(save.generation)
+        for kind in Array(pendingSaveTasks.keys) {
+            flushPendingSave(for: kind)
+        }
+    }
+
+    func flushPendingSaves(forDeviceID deviceID: String) {
+        flushPendingSave(for: .history(deviceID: deviceID))
+        flushPendingSave(for: .battery(deviceID: deviceID))
+    }
+
+    func flushPendingSave(for kind: MetricsDataKind) {
+        guard let save = pendingSaveTasks.removeValue(forKey: kind) else { return }
+        save.task.cancel()
+        if currentGeneration(for: kind) == save.generation {
+            save.flushNow(bumpGeneration(for: kind))
         }
     }
 
@@ -294,18 +316,11 @@ final class MetricsStore {
         pendingSaveTasks[kind] = nil
     }
 
-    func cancelAllPendingSaves() {
-        for save in pendingSaveTasks.values {
-            save.task.cancel()
-        }
-        pendingSaveTasks.removeAll()
-    }
-
     var pendingSaveCount: Int { pendingSaveTasks.count }
 
     // MARK: - Retention Pruning
 
-    static func pruneHistoryBuckets(_ buckets: [HourBucket], relativeTo now: Date, calendar: Calendar = Calendar(identifier: .gregorian)) -> [HourBucket] {
+    nonisolated static func pruneHistoryBuckets(_ buckets: [HourBucket], relativeTo now: Date, calendar: Calendar = Calendar(identifier: .gregorian)) -> [HourBucket] {
         guard let cutoff = calendar.date(byAdding: .month, value: -12, to: now) else {
             return buckets
         }
@@ -316,14 +331,385 @@ final class MetricsStore {
         }
     }
 
-    static func pruneBatterySegments(_ segments: [DischargeSegment], retentionDays: Int = 30, relativeTo now: Date) -> [DischargeSegment] {
+    nonisolated static func pruneHistoryFile(
+        _ file: HistoryStoreFile,
+        relativeTo now: Date,
+        calendar: Calendar = Calendar(identifier: .gregorian)
+    ) -> (file: HistoryStoreFile, didChange: Bool) {
+        let pruned = pruneHistoryBuckets(file.buckets, relativeTo: now, calendar: calendar)
+        let didChange = pruned != file.buckets
+        return (
+            HistoryStoreFile(schemaVersion: HistoryStoreFile.currentSchemaVersion, buckets: pruned),
+            didChange
+        )
+    }
+
+    nonisolated static func pruneBatterySegments(_ segments: [DischargeSegment], retentionDays: Int = 30, relativeTo now: Date) -> [DischargeSegment] {
         let cutoff = now.addingTimeInterval(-Double(retentionDays) * 86_400.0)
         return segments.filter { segment in
             segment.recordedAt >= cutoff && segment.durationSeconds > 0 && segment.dropPercent >= 0
         }
     }
 
-    // MARK: - Low-Level Private Atomic I/O
+    nonisolated static func pruneBatteryReading(_ reading: BatteryReadingRecord?, retentionDays: Int = 30, relativeTo now: Date) -> BatteryReadingRecord? {
+        guard let reading else { return nil }
+        let cutoff = now.addingTimeInterval(-Double(retentionDays) * 86_400.0)
+        guard reading.recordedAt >= cutoff else { return nil }
+        return reading
+    }
+
+    nonisolated static func pruneBatteryFile(
+        _ file: BatteryStoreFile,
+        retentionDays: Int = 30,
+        relativeTo now: Date
+    ) -> (file: BatteryStoreFile, didChange: Bool) {
+        let prunedSegments = pruneBatterySegments(file.segments, retentionDays: retentionDays, relativeTo: now)
+        let prunedReading = pruneBatteryReading(file.lastReading, retentionDays: retentionDays, relativeTo: now)
+        let didChange = prunedSegments != file.segments || prunedReading != file.lastReading
+        return (
+            BatteryStoreFile(
+                schemaVersion: BatteryStoreFile.currentSchemaVersion,
+                segments: prunedSegments,
+                lastReading: prunedReading
+            ),
+            didChange
+        )
+    }
+}
+
+// MARK: - Serialized Background Store I/O
+
+/// Thread-safe I/O worker that serializes all disk reads, atomic writes, removals, and retention sweeps
+/// on a dedicated utility DispatchQueue while tracking lock-protected per-resource generations.
+private final class StoreIO: @unchecked Sendable {
+    let baseDirectory: URL
+    private let fileManager: FileManager
+    private let queue = DispatchQueue(label: "dev.sarzgit.muffle.metrics-store-io", qos: .utility)
+    private let generationLock = NSLock()
+    private var generations: [MetricsDataKind: UInt64] = [:]
+
+    init(baseDirectory: URL, fileManager: FileManager) {
+        self.baseDirectory = baseDirectory
+        self.fileManager = fileManager
+    }
+
+    var saltURL: URL { baseDirectory.appendingPathComponent("salt.key") }
+    var indexURL: URL { baseDirectory.appendingPathComponent("index.json") }
+    var devicesRootURL: URL { baseDirectory.appendingPathComponent("devices", isDirectory: true) }
+
+    func deviceDirectory(for deviceID: String) -> URL {
+        devicesRootURL.appendingPathComponent(deviceID, isDirectory: true)
+    }
+
+    func historyURL(for deviceID: String) -> URL {
+        deviceDirectory(for: deviceID).appendingPathComponent("history.json")
+    }
+
+    func batteryURL(for deviceID: String) -> URL {
+        deviceDirectory(for: deviceID).appendingPathComponent("battery.json")
+    }
+
+    func currentGeneration(for kind: MetricsDataKind) -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return generations[kind] ?? 0
+    }
+
+    @discardableResult
+    func bumpGeneration(for kind: MetricsDataKind) -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        let next = (generations[kind] ?? 0) &+ 1
+        generations[kind] = next
+        return next
+    }
+
+    func drainSync() {
+        queue.sync {}
+    }
+
+    private func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    private func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+
+    // MARK: - Sync Operations
+
+    func loadOrCreateSaltSync() throws -> Data {
+        try queue.sync {
+            try ensurePrivateDirectory(baseDirectory)
+            if fileManager.fileExists(atPath: saltURL.path) {
+                do {
+                    let data = try Data(contentsOf: saltURL)
+                    if data.count >= 32 {
+                        return data
+                    }
+                    throw MetricsStoreError.unreadableFile(file: "salt.key", reason: "key truncated")
+                } catch let error as MetricsStoreError {
+                    throw error
+                } catch {
+                    throw MetricsStoreError.unreadableFile(file: "salt.key", reason: error.localizedDescription)
+                }
+            }
+
+            var bytes = [UInt8](repeating: 0, count: 32)
+            let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+            let data: Data
+            if status == errSecSuccess {
+                data = Data(bytes)
+            } else {
+                var rng = SystemRandomNumberGenerator()
+                data = Data((0..<32).map { _ in UInt8.random(in: 0...255, using: &rng) })
+            }
+            try atomicPrivateWrite(data, to: saltURL, label: "salt.key")
+            return data
+        }
+    }
+
+    func loadIndexSync() throws -> MetricsIndexFile {
+        try queue.sync {
+            guard fileManager.fileExists(atPath: indexURL.path) else {
+                return MetricsIndexFile()
+            }
+            return try readVersionedJSON(
+                from: indexURL,
+                label: "index.json",
+                supportedVersion: MetricsIndexFile.currentSchemaVersion,
+                versionKeyPath: \.schemaVersion
+            )
+        }
+    }
+
+    func saveIndexSync(_ index: MetricsIndexFile) throws {
+        try queue.sync {
+            try ensurePrivateDirectory(baseDirectory)
+            try writeJSON(index, to: indexURL, label: "index.json")
+        }
+    }
+
+    func loadHistorySync(deviceID: String) throws -> HistoryStoreFile {
+        try queue.sync {
+            let url = historyURL(for: deviceID)
+            guard fileManager.fileExists(atPath: url.path) else {
+                return HistoryStoreFile()
+            }
+            return try readVersionedJSON(
+                from: url,
+                label: "history.json",
+                supportedVersion: HistoryStoreFile.currentSchemaVersion,
+                versionKeyPath: \.schemaVersion
+            )
+        }
+    }
+
+    func saveHistorySync(_ history: HistoryStoreFile, deviceID: String, expectedGeneration: UInt64?) throws {
+        try queue.sync {
+            try writeHistoryLocked(history, deviceID: deviceID, expectedGeneration: expectedGeneration, removeIfEmpty: false)
+        }
+    }
+
+    func persistHistorySync(_ history: HistoryStoreFile, deviceID: String, expectedGeneration: UInt64, removeIfEmpty: Bool) throws {
+        try queue.sync {
+            try writeHistoryLocked(history, deviceID: deviceID, expectedGeneration: expectedGeneration, removeIfEmpty: removeIfEmpty)
+        }
+    }
+
+    func persistHistoryAsync(_ history: HistoryStoreFile, deviceID: String, expectedGeneration: UInt64, removeIfEmpty: Bool) async -> MetricsStoreError? {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                do {
+                    try self.writeHistoryLocked(history, deviceID: deviceID, expectedGeneration: expectedGeneration, removeIfEmpty: removeIfEmpty)
+                    continuation.resume(returning: nil)
+                } catch let error as MetricsStoreError {
+                    continuation.resume(returning: error)
+                } catch {
+                    continuation.resume(returning: MetricsStoreError.writeFailed(file: "history.json", reason: error.localizedDescription))
+                }
+            }
+        }
+    }
+
+    func removeHistorySync(deviceID: String) throws {
+        try queue.sync {
+            try removeFileIfPresent(historyURL(for: deviceID), label: "history.json")
+        }
+    }
+
+    func loadBatterySync(deviceID: String) throws -> BatteryStoreFile {
+        try queue.sync {
+            let url = batteryURL(for: deviceID)
+            guard fileManager.fileExists(atPath: url.path) else {
+                return BatteryStoreFile()
+            }
+            return try readVersionedJSON(
+                from: url,
+                label: "battery.json",
+                supportedVersion: BatteryStoreFile.currentSchemaVersion,
+                versionKeyPath: \.schemaVersion
+            )
+        }
+    }
+
+    func saveBatterySync(_ battery: BatteryStoreFile, deviceID: String, expectedGeneration: UInt64?) throws {
+        try queue.sync {
+            try writeBatteryLocked(battery, deviceID: deviceID, expectedGeneration: expectedGeneration, removeIfEmpty: false)
+        }
+    }
+
+    func persistBatterySync(_ battery: BatteryStoreFile, deviceID: String, expectedGeneration: UInt64, removeIfEmpty: Bool) throws {
+        try queue.sync {
+            try writeBatteryLocked(battery, deviceID: deviceID, expectedGeneration: expectedGeneration, removeIfEmpty: removeIfEmpty)
+        }
+    }
+
+    func persistBatteryAsync(_ battery: BatteryStoreFile, deviceID: String, expectedGeneration: UInt64, removeIfEmpty: Bool) async -> MetricsStoreError? {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                do {
+                    try self.writeBatteryLocked(battery, deviceID: deviceID, expectedGeneration: expectedGeneration, removeIfEmpty: removeIfEmpty)
+                    continuation.resume(returning: nil)
+                } catch let error as MetricsStoreError {
+                    continuation.resume(returning: error)
+                } catch {
+                    continuation.resume(returning: MetricsStoreError.writeFailed(file: "battery.json", reason: error.localizedDescription))
+                }
+            }
+        }
+    }
+
+    func removeBatterySync(deviceID: String) throws {
+        try queue.sync {
+            try removeFileIfPresent(batteryURL(for: deviceID), label: "battery.json")
+        }
+    }
+
+    // MARK: - Background retention
+
+    func pruneFilesOnDisk(
+        relativeTo now: Date,
+        calendar: Calendar,
+        batteryRetentionDays: Int
+    ) async -> RetentionDiskSweepResult {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                var result = RetentionDiskSweepResult()
+                defer { continuation.resume(returning: result) }
+                do {
+                    guard self.fileManager.fileExists(atPath: self.devicesRootURL.path),
+                          try self.devicesRootURL.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true
+                    else { return }
+                    let entries = try self.fileManager.contentsOfDirectory(
+                        at: self.devicesRootURL,
+                        includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                        options: [.skipsHiddenFiles]
+                    )
+                    for entry in entries {
+                        do {
+                            let info = try entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                            guard info.isDirectory == true, info.isSymbolicLink != true else { continue }
+                            let id = entry.lastPathComponent
+                            self.pruneFile(
+                                at: self.historyURL(for: id), version: HistoryStoreFile.currentSchemaVersion,
+                                key: \.schemaVersion, errors: &result.errors
+                            ) { (file: HistoryStoreFile) in
+                                let (kept, changed) = MetricsStore.pruneHistoryFile(file, relativeTo: now, calendar: calendar)
+                                if changed {
+                                    try self.writeHistoryLocked(kept, deviceID: id, expectedGeneration: nil, removeIfEmpty: true)
+                                }
+                            }
+                            self.pruneFile(
+                                at: self.batteryURL(for: id), version: BatteryStoreFile.currentSchemaVersion,
+                                key: \.schemaVersion, errors: &result.errors
+                            ) { (file: BatteryStoreFile) in
+                                let (kept, changed) = MetricsStore.pruneBatteryFile(file, retentionDays: batteryRetentionDays, relativeTo: now)
+                                if changed {
+                                    try self.writeBatteryLocked(kept, deviceID: id, expectedGeneration: nil, removeIfEmpty: true)
+                                }
+                            }
+                        } catch {
+                            result.errors.append(error.localizedDescription)
+                        }
+                    }
+                } catch {
+                    result.errors.append(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func pruneFile<T: Decodable>(
+        at url: URL, version: Int, key: KeyPath<T, Int>, errors: inout [String],
+        update: (T) throws -> Void
+    ) {
+        guard fileManager.fileExists(atPath: url.path) else { return }
+        do {
+            let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard info.isRegularFile == true, info.isSymbolicLink != true else { return }
+            let file = try readVersionedJSON(
+                from: url, label: url.lastPathComponent, supportedVersion: version, versionKeyPath: key
+            )
+            try update(file)
+        } catch {
+            errors.append(error.localizedDescription)
+        }
+    }
+
+    private func writeHistoryLocked(
+        _ history: HistoryStoreFile,
+        deviceID: String,
+        expectedGeneration: UInt64?,
+        removeIfEmpty: Bool
+    ) throws {
+        let kind = MetricsDataKind.history(deviceID: deviceID)
+        if let expectedGeneration, expectedGeneration != currentGeneration(for: kind) {
+            return
+        }
+        if removeIfEmpty && history.buckets.isEmpty {
+            try removeFileIfPresent(historyURL(for: deviceID), label: "history.json")
+            return
+        }
+        try ensurePrivateDirectory(baseDirectory)
+        try ensurePrivateDirectory(devicesRootURL)
+        try ensurePrivateDirectory(deviceDirectory(for: deviceID))
+        try writeJSON(history, to: historyURL(for: deviceID), label: "history.json")
+    }
+
+    private func writeBatteryLocked(
+        _ battery: BatteryStoreFile,
+        deviceID: String,
+        expectedGeneration: UInt64?,
+        removeIfEmpty: Bool
+    ) throws {
+        let kind = MetricsDataKind.battery(deviceID: deviceID)
+        if let expectedGeneration, expectedGeneration != currentGeneration(for: kind) {
+            return
+        }
+        if removeIfEmpty && battery.segments.isEmpty && battery.lastReading == nil {
+            try removeFileIfPresent(batteryURL(for: deviceID), label: "battery.json")
+            return
+        }
+        try ensurePrivateDirectory(baseDirectory)
+        try ensurePrivateDirectory(devicesRootURL)
+        try ensurePrivateDirectory(deviceDirectory(for: deviceID))
+        try writeJSON(battery, to: batteryURL(for: deviceID), label: "battery.json")
+    }
+
+    private func removeFileIfPresent(_ url: URL, label: String) throws {
+        guard fileManager.fileExists(atPath: url.path) else { return }
+        do {
+            try fileManager.removeItem(at: url)
+        } catch {
+            throw MetricsStoreError.writeFailed(file: label, reason: error.localizedDescription)
+        }
+    }
 
     private func ensurePrivateDirectory(_ url: URL) throws {
         if !fileManager.fileExists(atPath: url.path) {
@@ -334,9 +720,7 @@ final class MetricsStore {
                     attributes: [.posixPermissions: 0o700]
                 )
             } catch {
-                let storeError = MetricsStoreError.writeFailed(file: url.lastPathComponent, reason: error.localizedDescription)
-                lastError = storeError.localizedDescription
-                throw storeError
+                throw MetricsStoreError.writeFailed(file: url.lastPathComponent, reason: error.localizedDescription)
             }
         }
         try? fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
@@ -352,54 +736,46 @@ final class MetricsStore {
         do {
             data = try Data(contentsOf: url)
         } catch {
-            let storeError = MetricsStoreError.unreadableFile(file: label, reason: error.localizedDescription)
-            lastError = storeError.localizedDescription
-            throw storeError
+            throw MetricsStoreError.unreadableFile(file: label, reason: error.localizedDescription)
         }
+
+        let decoder = makeDecoder()
 
         // Check schema version first so a future version with new fields gives a clear version error.
         if let envelope = try? decoder.decode(SchemaEnvelope.self, from: data),
            envelope.schemaVersion != supportedVersion
         {
-            let storeError = MetricsStoreError.unsupportedSchemaVersion(
+            throw MetricsStoreError.unsupportedSchemaVersion(
                 file: label,
                 found: envelope.schemaVersion,
                 supported: supportedVersion
             )
-            lastError = storeError.localizedDescription
-            throw storeError
         }
 
         do {
             let decoded = try decoder.decode(T.self, from: data)
             let version = decoded[keyPath: versionKeyPath]
             guard version == supportedVersion else {
-                let storeError = MetricsStoreError.unsupportedSchemaVersion(
+                throw MetricsStoreError.unsupportedSchemaVersion(
                     file: label,
                     found: version,
                     supported: supportedVersion
                 )
-                lastError = storeError.localizedDescription
-                throw storeError
             }
             return decoded
         } catch let error as MetricsStoreError {
             throw error
         } catch {
-            let storeError = MetricsStoreError.unreadableFile(file: label, reason: "corrupt JSON")
-            lastError = storeError.localizedDescription
-            throw storeError
+            throw MetricsStoreError.unreadableFile(file: label, reason: "corrupt JSON")
         }
     }
 
     private func writeJSON<T: Encodable>(_ value: T, to url: URL, label: String) throws {
         let data: Data
         do {
-            data = try encoder.encode(value)
+            data = try makeEncoder().encode(value)
         } catch {
-            let storeError = MetricsStoreError.writeFailed(file: label, reason: error.localizedDescription)
-            lastError = storeError.localizedDescription
-            throw storeError
+            throw MetricsStoreError.writeFailed(file: label, reason: error.localizedDescription)
         }
         try atomicPrivateWrite(data, to: url, label: label)
     }
@@ -413,9 +789,7 @@ final class MetricsStore {
         let fd = open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
         guard fd >= 0 else {
             let reason = String(cString: strerror(errno))
-            let storeError = MetricsStoreError.writeFailed(file: label, reason: reason)
-            lastError = storeError.localizedDescription
-            throw storeError
+            throw MetricsStoreError.writeFailed(file: label, reason: reason)
         }
 
         var writeError: String?
@@ -442,17 +816,13 @@ final class MetricsStore {
 
         if let writeError {
             try? fileManager.removeItem(at: tempURL)
-            let storeError = MetricsStoreError.writeFailed(file: label, reason: writeError)
-            lastError = storeError.localizedDescription
-            throw storeError
+            throw MetricsStoreError.writeFailed(file: label, reason: writeError)
         }
 
         if rename(tempURL.path, destination.path) != 0 {
             let reason = String(cString: strerror(errno))
             try? fileManager.removeItem(at: tempURL)
-            let storeError = MetricsStoreError.writeFailed(file: label, reason: reason)
-            lastError = storeError.localizedDescription
-            throw storeError
+            throw MetricsStoreError.writeFailed(file: label, reason: reason)
         }
     }
 }
