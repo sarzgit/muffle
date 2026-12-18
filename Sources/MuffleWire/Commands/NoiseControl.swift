@@ -58,3 +58,29 @@ public struct NoiseControl: Equatable, Sendable {
         self.init(mode: mode, focusOnVoice: voice == 1, ambientLevel: level)
     }
 }
+
+/// A complete XM6 report for actions that must reproduce the original settings.
+/// The panel's NoiseControl alone loses zero and the two adaptive fields.
+package struct XM6Noise: Equatable, Sendable {
+    package let mode: NoiseMode
+    package let voice: Bool
+    package let level: Int
+    package let autoAmbient: UInt8
+    package let sensitivity: UInt8
+
+    package init?(body: [UInt8]) {
+        guard body.count == 9, let decoded = NoiseControl(body: body),
+              body[3] == 1 || body[4] == 0,
+              decoded.mode == .ambient || body[5] == 0 else { return nil }
+        mode = decoded.mode
+        voice = decoded.focusOnVoice
+        level = Int(body[6])
+        autoAmbient = body[7]
+        sensitivity = body[8]
+    }
+
+    package var reproducible: NoiseControl? {
+        guard NoiseControl.levels.contains(level), autoAmbient == 0, sensitivity == 0 else { return nil }
+        return NoiseControl(mode: mode, focusOnVoice: voice, ambientLevel: level)
+    }
+}

@@ -68,6 +68,9 @@ public final class HeadsetSession: NSObject {
     /// Called once when the channel closes or breaks. The session is finished after this.
     public var onClose: ((HeadsetError) -> Void)?
 
+    private let control = HeadsetCoordinator()
+    public var coordinator: HeadsetCoordinator? { control }
+
     private let device: IOBluetoothDevice
     private let channelID: BluetoothRFCOMMChannelID
     /// Channel, timer and lock. Released together by `finish`, or by the holder's deinit if the
@@ -106,6 +109,15 @@ public final class HeadsetSession: NSObject {
         self.deviceName = device.name ?? "Headphones"
         self.address = device.addressString ?? ""
         super.init()
+        control.idle = { [weak self] in
+            guard let self else { return false }
+            return !closed && !conversation.isBroken && waiting.isEmpty && conversation.pendingCount == 0
+        }
+        control.incompleteFrame = { [weak self] in self?.conversation.incompleteFrame ?? true }
+        control.send = { [weak self] request, completion in
+            guard let self, !closed else { return completion(.failure(HeadsetError.disconnected)) }
+            enqueue(request, completion: completion)
+        }
     }
 
     /// Finds the connected headphones, opens the control channel, identifies the model and reads
@@ -294,11 +306,16 @@ public final class HeadsetSession: NSObject {
     @discardableResult
     public func perform(_ request: Request) async throws -> Packet? {
         if closed { throw HeadsetError.disconnected }
+        guard !control.reserved else { throw ActionFailure.busy }
         return try await withCheckedThrowingContinuation { continuation in
-            let (id, events) = conversation.enqueue(request, now: Self.clock())
-            waiting[id] = { continuation.resume(with: $0) }
-            run(events)
+            enqueue(request) { continuation.resume(with: $0) }
         }
+    }
+
+    private func enqueue(_ request: Request, completion: @escaping HeadsetCoordinator.Completion) {
+        let (id, events) = conversation.enqueue(request, now: Self.clock())
+        waiting[id] = completion
+        run(events)
     }
 
     /// Enqueues every request into `Conversation` up front so the next frame leaves the Mac
@@ -307,6 +324,7 @@ public final class HeadsetSession: NSObject {
     private func performBatch(_ requests: [Request]) async throws {
         guard !requests.isEmpty else { return }
         if closed { throw HeadsetError.disconnected }
+        guard !control.reserved else { throw ActionFailure.busy }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             var remaining = requests.count
             var settled = false
@@ -342,6 +360,7 @@ public final class HeadsetSession: NSObject {
     /// inside the setter's ACK callback (strictly one request in flight, zero async hop).
     private func performWriteAndRead(_ writeBody: [UInt8], confirm readBody: [UInt8]) async throws -> Packet? {
         if closed { throw HeadsetError.disconnected }
+        guard !control.reserved else { throw ActionFailure.busy }
         return try await withCheckedThrowingContinuation { continuation in
             var settled = false
             let (writeID, writeEvents) = conversation.enqueue(.write(writeBody), now: Self.clock())
@@ -396,7 +415,7 @@ public final class HeadsetSession: NSObject {
             : [Firmware.query]
         let deferred = profile.refreshReads.filter { deferredQueries.contains($0.body) }
         if !deferred.isEmpty {
-            Task { @MainActor [weak self] in
+            control.refresh(.metadata) { [weak self] in
                 guard let self, !self.closed else { return }
                 try? await self.performBatch(deferred)
                 if !self.closed {
@@ -410,6 +429,11 @@ public final class HeadsetSession: NSObject {
     public func refreshLive() async throws {
         let live = profile.refreshReads.filter { [0x22, 0x12].contains($0.body[0]) }
         try await performBatch(live)
+    }
+
+    public func refreshBattery() async throws {
+        guard profile == .wh1000xm6 else { return }
+        try await perform(.read(Battery.query))
     }
 
     // MARK: - Setters. Each writes, then confirms with a fresh read.
@@ -481,10 +505,14 @@ public final class HeadsetSession: NSObject {
     private func received(_ bytes: [UInt8]) {
         // Raw, before decoding: ACKs, duplicates and frames the decoder drops all show up.
         if logTraffic { traffic.notice("in  \(hexString(bytes), privacy: .public)") }
-        run(conversation.receive(bytes, now: Self.clock()))
+        let dropped = conversation.droppedFrames
+        let events = conversation.receiveObserved(bytes, now: Self.clock(), observe: control.observe)
+        if conversation.droppedFrames != dropped { control.corruptFrame() }
+        run(events)
     }
 
     private func run(_ events: [Conversation.Event]) {
+        defer { control.didSettle() }
         for event in events {
             // A callback below may close the session; nothing after that point may run.
             if closed { return }
@@ -508,6 +536,7 @@ public final class HeadsetSession: NSObject {
     }
 
     private func absorb(_ packet: Packet) {
+        if profile == .wh1000xm6 { control.received(packet) }
         if state.apply(packet, profile: profile) { onStateChange?(state) }
     }
 
@@ -528,6 +557,7 @@ public final class HeadsetSession: NSObject {
     private func finish(_ reason: HeadsetError) {
         guard !closed else { return }
         closed = true
+        control.close()
         opened(.completed(kIOReturnAborted))
         let pending = conversation.disconnect()
         if !openInProgress { resources.tearDown() }  // otherwise openChannel tears down after the call returns

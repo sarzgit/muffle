@@ -43,7 +43,7 @@ public struct Battery: Equatable, Sendable {
 
     /// Reads the reply (23) or a notification (25).
     public init?(body: [UInt8]) {
-        guard body.count >= 4, body[0] == 0x23 || body[0] == 0x25, body[1] == 0x00, body[2] <= 100 else { return nil }
+        guard body.count >= 4, body[0] == 0x23 || body[0] == 0x25, body[1] == 0x00, body[2] <= 100, body[3] <= 1 else { return nil }
         self.init(percent: Int(body[2]), charging: body[3] == 1)
     }
 

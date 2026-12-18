@@ -32,7 +32,9 @@ public struct HeadsetState: Equatable, Sendable {
         case 0x13, 0x15: if let value = Codec(body: body) { codec = value }
         case 0x23, 0x25:
             switch profile.battery {
-            case .single: if let value = Battery(body: body) { battery = value }
+            case .single:
+                guard profile != .wh1000xm6 || body.count == 4 else { return false }
+                if let value = Battery(body: body) { battery = value }
             case .earbuds(let pair, let caseType):
                 var value = earbuds ?? EarbudBattery()
                 if value.apply(body: body, pair: pair, caseType: caseType) { earbuds = value }
