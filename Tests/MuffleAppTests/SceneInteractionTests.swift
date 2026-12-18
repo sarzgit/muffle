@@ -1,6 +1,6 @@
 import AppKit
 import SwiftUI
-import MuffleLink
+@testable import MuffleLink
 import MuffleWire
 import Testing
 @testable import MuffleApp
@@ -36,6 +36,13 @@ struct SceneInteractionTests {
         let host = NSHostingController(rootView: SizedPanel(size: size, controller: controller))
         host.safeAreaRegions = []
         host.sizingOptions = [.minSize, .intrinsicContentSize, .maxSize]
+        let window = NSWindow(contentViewController: host)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        try await settled {
+            window.layoutIfNeeded()
+            return host.sizeThatFits(in: CGSize(width: 320, height: 1500)).height > 450
+        }
         let roomy = host.sizeThatFits(in: CGSize(width: 320, height: 1500))
         #expect(roomy.width == 320)
         #expect(roomy.height < 800)
@@ -45,6 +52,87 @@ struct SceneInteractionTests {
         host.view.layoutSubtreeIfNeeded()
         let compact = host.sizeThatFits(in: CGSize(width: 320, height: 1500))
         #expect(compact.height == 380)
+        controller.showHistory = true
+        await Task.yield()
+        size.available = 1050
+        try await settled {
+            window.layoutIfNeeded()
+            let h = host.sizeThatFits(in: CGSize(width: 320, height: 1500)).height
+            return h > 380 && h < roomy.height
+        }
+        #expect(controller.showHistory)
+    }
+
+    @Test("Locking while applying a Scene suppresses every remaining setter", arguments: [0, 1])
+    func lockDuringScene(_ allowed: Int) async throws {
+        let headset = SampleHeadset(variant: "default")
+        let transport = try #require(headset.coordinator)
+        let send = try #require(transport.send)
+        let model = HeadsetModel(opener: { headset })
+        let controller = SceneController(model: model, sample: true)
+        defer { controller.stop() }
+        controller.overlay = false
+        controller.start()
+        model.connect()
+        try await settled { model.isConnected }
+        var setters = 0
+        transport.send = { [weak controller] request, complete in
+            if request.reply == nil { setters += 1 }
+            send(request, complete)
+            if setters == allowed { controller?.setLocked(true) }
+        }
+        controller.apply(controller.library.scenes[2])
+        try await settled { !controller.busy }
+        #expect(controller.locked)
+        #expect(setters == allowed)
+        #expect(controller.active == nil)
+        #expect(model.state.equalizer?.preset == 0xA1)
+    }
+
+    @Test("Mode-only shortcuts preserve an unrelated Scene and clear a mismatched one")
+    func shortcutSceneSelection() async throws {
+        let controller = try await setup()
+        defer { controller.stop() }
+        let eq = ListeningScene(name: "Bass", glyph: .music, preset: 0x30)
+        try #require(controller.save(controller.library.scenes + [eq]))
+        controller.apply(eq)
+        try await settled { controller.selected == eq.id }
+        controller.shortcut("noise.ambient", down: true)
+        try await settled { !controller.busy }
+        #expect(controller.selected == eq.id)
+        #expect(controller.model.state.noise?.mode == .ambient)
+        controller.apply(controller.library.scenes[2])
+        try await settled { !controller.busy }
+        controller.shortcut("noise.cancel", down: true)
+        try await settled { !controller.busy }
+        #expect(controller.selected == nil)
+    }
+
+    @Test("Refusing preflight during release leaves no pending recovery marker")
+    func releaseDuringRejectedPreflight() async throws {
+        let suite = UUID().uuidString
+        let store = try #require(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+        let headset = SampleHeadset(variant: "default")
+        let transport = try #require(headset.coordinator)
+        let model = HeadsetModel(opener: { headset })
+        let controller = SceneController(model: model, sample: true, markerDefaults: store)
+        defer { controller.stop() }
+        controller.start()
+        controller.overlay = false
+        model.connect()
+        try await settled { model.isConnected }
+        var resume: HeadsetCoordinator.Completion?
+        transport.send = { _, completion in resume = completion }
+        controller.begin(.panel)
+        try await settled { resume != nil }
+        #expect(store.bool(forKey: "QuickListenInterrupted.v1"))
+        controller.release()
+        await Task.yield()
+        resume?(.failure(HeadsetError.notConfirmed))
+        try await settled { !controller.busy }
+        #expect(!store.bool(forKey: "QuickListenInterrupted.v1"))
+        #expect(!model.quickListenNeedsRecovery)
     }
 
     @Test func sharedModeAndManualDivergence() async throws {
@@ -81,6 +169,9 @@ struct SceneInteractionTests {
         try await settled { controller.model.quickListening }
         #expect(controller.selected == nil)
         #expect(controller.model.state.noise?.ambientLevel == 20)
+        controller.begin(.panel)
+        #expect(controller.issue == nil)
+        #expect(controller.quickSource == .timed)
         controller.setLocked(true)
         try await settled { !controller.busy }
         #expect(controller.model.state.noise == initial)

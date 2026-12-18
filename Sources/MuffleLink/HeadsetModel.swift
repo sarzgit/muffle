@@ -342,13 +342,13 @@ public final class HeadsetModel {
 }
 
 extension HeadsetModel {
-    private func claim(noise: NoiseControl?, preset: UInt8?, dsee: Bool?, hold: Bool) throws -> HeadsetAction {
+    private func claim(noise: NoiseControl?, preset: UInt8?, dsee: Bool?, hold: Bool, useStoredLevel: Bool = false) throws -> HeadsetAction {
         guard action == nil else { throw ActionFailure.busy }
         guard let session, !session.isClosed, let deviceAddress, profile == .wh1000xm6,
               session.coordinator === coordinator else { throw ActionFailure.unavailable }
         let owner = generation
         let operation = HeadsetAction(coordinator: coordinator, noise: noise, preset: preset, dsee: dsee,
-                                      hold: hold) { [weak self, weak session] in
+                                      hold: hold, useStoredLevel: useStoredLevel) { [weak self, weak session] in
             guard let self, let session else { return false }
             return generation == owner && self.session === session && !session.isClosed
                 && session.address == deviceAddress && session.profile == .wh1000xm6
@@ -374,8 +374,8 @@ extension HeadsetModel {
         else { operation.resolve(.success(())) }
     }
 
-    public func applyScene(noise: NoiseControl?, preset: UInt8?, dsee: Bool?) async throws {
-        let operation = try claim(noise: noise, preset: preset, dsee: dsee, hold: false)
+    public func applyScene(noise: NoiseControl?, preset: UInt8?, dsee: Bool?, useStoredLevel: Bool = false) async throws {
+        let operation = try claim(noise: noise, preset: preset, dsee: dsee, hold: false, useStoredLevel: useStoredLevel)
         do {
             try await operation.start()
             try coordinator.check(operation)

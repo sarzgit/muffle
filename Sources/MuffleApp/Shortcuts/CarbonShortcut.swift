@@ -59,10 +59,10 @@ struct Shortcut: Hashable, Codable {
               modifiers & UInt32(cmdKey | controlKey | optionKey) != 0 || Self.functions.contains(Int(key))
         else { return "Use ⌘, ⌃ or ⌥ with a key, or a function key." }
 
-        let menuKeys = ["W", "Q", "M", "H", ",", "Space", "⇥", "`", "A", "C", "V", "X", "Z"]
+        let menuKeys = ["W", "Q", "N", "M", "H", ",", "Space", "⇥", "`", "A", "C", "V", "X", "Z"]
         let sessionKeys = [cmdKey | shiftKey, cmdKey | controlKey, cmdKey | shiftKey | optionKey]
         if reserved.contains(self)
-            || (modifiers == cmdKey && (menuKeys.contains(name) || [kVK_ANSI_Q, kVK_ANSI_W].contains(Int(key))))
+            || (modifiers == cmdKey && (menuKeys.contains(name) || [kVK_ANSI_Q, kVK_ANSI_W, kVK_ANSI_N].contains(Int(key))))
             || (key == kVK_Tab && modifiers & UInt32(cmdKey) != 0)
             || (name == "Q" && sessionKeys.contains(Int(modifiers))) {
             return "Reserved by macOS or Muffle. Try another shortcut."

@@ -1,12 +1,42 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+@MainActor @Observable
+final class AppValidation {
+    private var pending: UUID?
+    private(set) var message: String?
+    var checking: Bool { pending != nil }
+    var canSave: Bool { !checking && message == nil }
+
+    func check(_ validate: @escaping @MainActor () async throws -> SceneApplication,
+               accept: @escaping @MainActor (SceneApplication) -> Void) {
+        let id = UUID()
+        pending = id
+        message = nil
+        Task {
+            do {
+                let app = try await validate()
+                guard pending == id else { return }
+                accept(app)
+            } catch {
+                guard pending == id else { return }
+                message = "Couldn’t verify this app. Choose again or remove the action."
+            }
+            pending = nil
+        }
+    }
+
+    func reset() {
+        pending = nil
+        message = nil
+    }
+}
+
 struct SceneAppPicker: View {
     @Binding var selection: SceneApplication?
     @State private var choosing = false
-    @State private var checking = false
-    @State private var message: String?
-    @State private var validation: Task<Void, Never>?
+    let status: AppValidation
+    private var checking: Bool { status.checking }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.gap) {
@@ -21,15 +51,15 @@ struct SceneAppPicker: View {
                 Button(selection == nil ? "Choose…" : "Change…") { choosing = true }
                     .accessibilityLabel(selection == nil ? "Choose app" : "Change app")
                     .disabled(checking)
-                if selection != nil {
+                if selection != nil || status.message != nil {
                     Button("Remove") {
                         selection = nil
-                        message = nil
+                        status.reset()
                     }
                     .disabled(checking)
                 }
             }
-            if let message {
+            if let message = status.message {
                 Text(message).foregroundStyle(Theme.warning)
             } else if selection?.needsReselection == true {
                 Text("Choose the app again or remove it.").foregroundStyle(Theme.warning)
@@ -37,21 +67,8 @@ struct SceneAppPicker: View {
         }
         .font(.callout)
         .fileImporter(isPresented: $choosing, allowedContentTypes: [.applicationBundle]) { result in
-            message = nil
-            checking = true
-            validation = Task {
-                defer { checking = false }
-                do {
-                    let app = try await SceneApplication.select(result.get())
-                    if !Task.isCancelled { selection = app }
-                } catch {
-                    if !Task.isCancelled { message = SceneApplication.Failure.invalid.localizedDescription }
-                }
-            }
+            status.check({ try await SceneApplication.select(result.get()) }, accept: { selection = $0 })
         }
-        .onDisappear {
-            validation?.cancel()
-            checking = false
-        }
+        .onDisappear { status.reset() }
     }
 }

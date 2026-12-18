@@ -9,12 +9,20 @@ final class SceneController {
     let model: HeadsetModel
     let library: SceneLibrary
     let metrics: ListeningMetrics
-    let shortcuts = ShortcutCenter()
+    let shortcuts: ShortcutCenter
+    private let markerDefaults: UserDefaults?
     let sample: Bool
     var showHistory = false
     private(set) var active: UUID?
     private(set) var applying: UUID?
-    private(set) var issue: String?
+    private var actionIssue: String?
+    private var dismissedUnavailable: Set<String> = []
+    var issue: String? {
+        if let actionIssue { return actionIssue }
+        guard !shortcuts.unavailable.subtracting(dismissedUnavailable).isEmpty else { return nil }
+        return "A shortcut is unavailable. Change or clear it in Manage > Shortcuts."
+    }
+    @ObservationIgnored private var sceneTask: Task<Void, Never>?
     private(set) var quickSource: HoldSource?
     private(set) var locked = false
     var overlay: Bool {
@@ -36,14 +44,17 @@ final class SceneController {
     @ObservationIgnored private var starting = false
     private static let interrupted = "QuickListenInterrupted.v1"
 
-    init(model: HeadsetModel, sample: Bool = false) {
+    init(model: HeadsetModel, sample: Bool = false, shortcuts: ShortcutCenter = ShortcutCenter(),
+         markerDefaults: UserDefaults? = nil) {
+        self.shortcuts = shortcuts
+        self.markerDefaults = sample ? markerDefaults : .standard
         self.model = model
         self.sample = sample
         library = SceneLibrary(file: sample ? nil : SceneLibrary.location)
         metrics = ListeningMetrics(sample: sample)
         overlay = sample || UserDefaults.standard.object(forKey: "SceneOverlay") as? Bool ?? true
-        if !sample && UserDefaults.standard.bool(forKey: Self.interrupted) {
-            issue = "Quick Listen was interrupted. Check the noise setting before continuing."
+        if self.markerDefaults?.bool(forKey: Self.interrupted) == true {
+            actionIssue = "Quick Listen was interrupted. Check the noise setting before continuing."
         }
     }
 
@@ -64,6 +75,7 @@ final class SceneController {
             deviceRevision += 1
             active = nil
             metrics.connect(address: supported ? address : nil)
+            if address != nil && supported { metrics.updateConnectedDeviceLabel(model.profile.id) }
             if quickSource != nil { release() }
         }
         model.onBatterySample = { [weak self] battery in
@@ -101,6 +113,7 @@ final class SceneController {
         if value { lockRevision += 1 }
         locked = value
         if value {
+            sceneTask?.cancel()
             feedback.hide()
             release()
         }
@@ -108,6 +121,7 @@ final class SceneController {
     }
 
     func stop() {
+        sceneTask?.cancel()
         feedback.hide()
         if !sample { shortcuts.stop() }
         metrics.stop()
@@ -138,7 +152,7 @@ final class SceneController {
         ])
     }
 
-    private func shortcut(_ id: String, down: Bool) {
+    func shortcut(_ id: String, down: Bool) {
         if !down {
             if id == "listen" && quickSource == .shortcut { release() }
             return
@@ -154,8 +168,7 @@ final class SceneController {
         case "noise.ambient": mode = .ambient; title = "Ambient Sound"
         default: return
         }
-        let setting = ListeningScene(name: title, glyph: .focus, mode: mode,
-                                     level: model.state.noise?.ambientLevel ?? 12, voice: model.lastFocusOnVoice)
+        let setting = ListeningScene(name: title, glyph: .focus, mode: mode, voice: model.lastFocusOnVoice)
         apply(setting, isShortcutMode: true)
     }
 
@@ -165,16 +178,24 @@ final class SceneController {
         let token = deviceRevision
         let lock = lockRevision
         let glyph = isShortcutMode ? nil : scene.glyph
+        let symbol: String
+        switch scene.mode {
+        case .off: symbol = "circle.slash"
+        case .noiseCancelling: symbol = "waveform.slash"
+        default: symbol = "ear"
+        }
         applying = scene.id
-        active = nil
-        feedback.show(scene.name, detail: "Applying…", glyph: glyph, persistent: true,
+        if !isShortcutMode { active = nil }
+        feedback.show(scene.name, detail: "Applying…", glyph: glyph, symbol: symbol, persistent: true,
                       visible: overlay, announce: false)
-        Task {
-            defer { applying = nil }
+        sceneTask = Task {
+            defer { applying = nil; sceneTask = nil }
             guard token == deviceRevision, lock == lockRevision, !locked else { feedback.hide(); return }
             do {
-                try await model.applyScene(noise: scene.target(current: model.state.noise), preset: scene.preset, dsee: scene.dsee)
-                guard token == deviceRevision, lock == lockRevision, !locked, supported, scene.matches(model.state) else {
+                try await model.applyScene(noise: scene.target(current: model.state.noise), preset: scene.preset,
+                                           dsee: scene.dsee, useStoredLevel: isShortcutMode)
+                let matched = isShortcutMode ? model.state.noise?.mode == scene.mode : scene.matches(model.state)
+                guard token == deviceRevision, lock == lockRevision, !locked, supported, matched else {
                     fail("Settings changed. Check your headphones and try again.")
                     return
                 }
@@ -191,7 +212,7 @@ final class SceneController {
                     } catch { fail("Headphones updated. \(error.localizedDescription)"); return }
                 }
                 guard token == deviceRevision, lock == lockRevision, !locked else { return }
-                feedback.show(scene.name, detail: "Settings applied", glyph: glyph, visible: overlay)
+                feedback.show(scene.name, detail: "Settings applied", glyph: glyph, symbol: symbol, visible: overlay)
             } catch { fail(error.localizedDescription) }
         }
     }
@@ -204,24 +225,25 @@ final class SceneController {
     }
 
     func dismissIssue() {
-        issue = nil
-        if !sample && quickSource == nil { UserDefaults.standard.removeObject(forKey: Self.interrupted) }
+        if actionIssue == nil { dismissedUnavailable = shortcuts.unavailable }
+        actionIssue = nil
+        if quickSource == nil { markerDefaults?.removeObject(forKey: Self.interrupted) }
     }
 
     private func fail(_ message: String) {
-        issue = message
+        actionIssue = message
         guard !locked else { return }
         feedback.show("Check Muffle", detail: message, error: true, visible: overlay)
     }
 
     func begin(_ source: HoldSource) {
-        guard canStart() else { return }
+        guard !busy, canStart() else { return }
         let id = UUID()
         holdID = id
         quickSource = source
         starting = true
         let revision = deviceRevision
-        if !sample { UserDefaults.standard.set(true, forKey: Self.interrupted) }
+        markerDefaults?.set(true, forKey: Self.interrupted)
         timeout = Task { [weak self] in
             try? await Task.sleep(for: .seconds(source == .timed ? 10 : 30))
             guard !Task.isCancelled, self?.holdID == id else { return }
@@ -240,9 +262,6 @@ final class SceneController {
             } catch {
                 guard holdID == id, recovery == nil else { return }
                 active = nil
-                if !sample && !model.quickListenNeedsRecovery {
-                    UserDefaults.standard.removeObject(forKey: Self.interrupted)
-                }
                 resetHold()
                 fail(error.localizedDescription)
             }
@@ -264,7 +283,6 @@ final class SceneController {
                     fail("Quick Listen interrupted. Check your headphones’ noise setting.")
                     return false
                 }
-                if !sample { UserDefaults.standard.removeObject(forKey: Self.interrupted) }
                 if !locked && !early { feedback.show("Quick Listen ended", visible: overlay) }
                 return true
             } catch {
@@ -276,6 +294,7 @@ final class SceneController {
     }
 
     private func resetHold() {
+        if !model.quickListenNeedsRecovery { markerDefaults?.removeObject(forKey: Self.interrupted) }
         timeout?.cancel()
         timeout = nil
         recovery = nil

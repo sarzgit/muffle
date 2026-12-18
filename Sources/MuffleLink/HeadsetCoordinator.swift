@@ -124,7 +124,8 @@ public final class HeadsetCoordinator {
         guard packet.kind == .command else { return }
         switch packet.opcode {
         case 0x05 where packet.body.dropFirst().first == 0x02:
-            liveFirmware = Firmware.version(body: packet.body)
+            let body = packet.body
+            liveFirmware = body.count >= 3 && body.count == 3 + Int(body[2]) ? Firmware.version(body: body) : nil
         case 0x23, 0x25:
             onSample?(packet.body.count == 4 ? Battery(body: packet.body) : nil)
         case 0x67, 0x69:

@@ -104,6 +104,33 @@ struct HeadsetActionTests {
         #expect(!model.quickListenNeedsRecovery)
     }
 
+    @Test("Late Ambient notification must settle before the final mode write")
+    func lateBridgeNotification() async throws {
+        let fake = ActionHeadset()
+        let model = await fake.connect()
+        try await model.beginQuickListen()
+        let send = try #require(fake.transport.send)
+        let saved = NoiseControl(mode: .ambient, ambientLevel: 12)
+        var deferred = false
+        fake.transport.send = { [weak fake] request, complete in
+            if request.body == saved.command {
+                // The setting already took effect, but the 69 notification is still on its way.
+                fake?.state.noise = saved
+                deferred = true
+                complete(.success(nil))
+            } else { send(request, complete) }
+        }
+        let release = Task { try await model.endQuickListen() }
+        await settle()
+        #expect(deferred)
+        #expect(fake.state.noise == saved)
+        #expect(model.actionBusy)
+        fake.receive([0x69] + saved.command.dropFirst())
+        try await release.value
+        #expect(model.state.noise?.mode == .noiseCancelling)
+        #expect(!model.quickListenNeedsRecovery)
+    }
+
     @Test("A conflicting intermediate confirmation never queues the return to Cancel")
     func interruptedBridge() async throws {
         let fake = ActionHeadset()
@@ -129,6 +156,22 @@ struct HeadsetActionTests {
         try await model.endQuickListen()
         #expect(fake.writes == [HeadsetAction.temporary.command, initial.command])
         #expect(model.state.noise == initial)
+    }
+
+    @Test("Malformed or unverified firmware never enables a hold", arguments: [
+        [UInt8](arrayLiteral: 5, 2, 5) + Array("3.1.5x".utf8),
+        [5, 2, 6] + Array("3.1.5".utf8),
+        [5, 2, 5] + Array("3.1.6".utf8),
+        [5, 2, 5, 51, 46, 49, 46, 255]
+    ])
+    func malformedFirmware(_ body: [UInt8]) async {
+        let fake = ActionHeadset()
+        fake.transport.useHardwareRestorePolicy()
+        let model = await fake.connect()
+        fake.receive([5, 2, 5] + Array("3.1.5".utf8))
+        fake.receive(body)
+        await #expect(throws: ActionFailure.restore) { try await model.beginQuickListen() }
+        #expect(fake.writes.isEmpty)
     }
 
     @Test("Quick Listen requires a live 3.1.5 firmware reply and restores Ambient with full voice and level")
@@ -209,6 +252,23 @@ struct HeadsetActionTests {
         #expect(fake.writes.isEmpty)
         #expect(!model.actionBusy)
         if expected == .adaptive { #expect(expected.localizedDescription.contains("Sound Connect")) }
+    }
+
+    @Test("Ambient shortcuts preserve fresh unrounded levels", arguments: [UInt8(0), UInt8(7)])
+    func ambientShortcut(_ reported: UInt8) async throws {
+        let fake = ActionHeadset()
+        fake.replace = { $0 == 1 ? [0x67, 0x19, 1, 1, 0, 0, reported, 0, 0] : nil }
+        let model = await fake.connect()
+        let cached = NoiseControl(mode: .ambient, ambientLevel: 12)
+        if reported == 0 {
+            await #expect(throws: ActionFailure.level) {
+                try await model.applyScene(noise: cached, preset: nil, dsee: nil, useStoredLevel: true)
+            }
+            #expect(fake.writes.isEmpty)
+        } else {
+            try await model.applyScene(noise: cached, preset: nil, dsee: nil, useStoredLevel: true)
+            #expect(fake.writes == [NoiseControl(mode: .ambient, ambientLevel: 7).command])
+        }
     }
 
     @Test("Stored zero is never rounded up for restore or Off, explicit Ambient can replace it")

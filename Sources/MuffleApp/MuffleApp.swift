@@ -217,13 +217,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func showWindow(resetPosition: Bool = true) {
+        panelSize.update(statusItemOnScreen()?.1 ?? window?.screen ?? NSScreen.main)
         let panel: NSWindow
         if let existing = window {
             panel = existing
         } else {
             // Extend the dark ground under the transparent titlebar so traffic lights blend seamlessly
             // into the panel, with a clean drag area across the top.
-            panelSize.update(statusItemOnScreen()?.1 ?? NSScreen.main)
             let content = SizedPanel(size: panelSize, controller: controls)
 
             let host = NSHostingController(rootView: content)
@@ -306,24 +306,10 @@ final class PanelSize {
     }
 }
 
-/// A flexible maxHeight frame expands to fill the display under AppKit's max-size proposal.
-/// Instead measure the natural content at a fixed width, then offer only the available height.
-private struct PanelViewport: Layout {
-    let available: CGFloat
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let height = subviews[0].sizeThatFits(.init(width: 320, height: nil)).height
-        return CGSize(width: 320, height: min(height, available))
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        subviews[0].place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
-    }
-}
-
 struct SizedPanel: View {
     let size: PanelSize
     let controller: SceneController
+    @State private var naturalHeight: CGFloat = 0
     private var bodyContent: some View {
         PanelView(model: controller.model, loginItem: AppDelegate.loginItem,
                   updates: AppDelegate.updates, controller: controller)
@@ -332,12 +318,14 @@ struct SizedPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             Color.clear.frame(height: 20)
-            PanelViewport(available: size.available) {
-                ViewThatFits(in: .vertical) {
-                    bodyContent.fixedSize(horizontal: false, vertical: true)
-                    ScrollView { bodyContent }.frame(width: 320, height: size.available)
-                }
+            // Keep a single panel identity as the display height changes. In
+            // particular, resizing must not restart a hold or discard a chart selection.
+            ScrollView {
+                bodyContent.fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { naturalHeight = $0 }
             }
+            .scrollDisabled(naturalHeight <= size.available)
+            .frame(width: 320, height: min(naturalHeight > 0 ? naturalHeight : 180, size.available))
         }
         .background(Theme.ground)
     }

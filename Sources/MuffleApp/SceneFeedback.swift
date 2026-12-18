@@ -13,7 +13,7 @@ final class SceneFeedback {
         window?.orderOut(nil)
     }
 
-    func show(_ title: String, detail: String = "", glyph: SceneGlyph? = nil, error: Bool = false,
+    func show(_ title: String, detail: String = "", glyph: SceneGlyph? = nil, symbol: String = "ear", error: Bool = false,
               persistent: Bool = false, visible: Bool, announce: Bool = true) {
         hide()
         if announce {
@@ -39,7 +39,7 @@ final class SceneFeedback {
             if let glyph {
                 SceneIcon(glyph: glyph, size: 26).foregroundStyle(Theme.accent)
             } else {
-                Image(systemName: error ? "exclamationmark.triangle" : "ear")
+                Image(systemName: error ? "exclamationmark.triangle" : symbol)
                     .font(.title2).foregroundStyle(error ? Theme.warning : Theme.accent)
             }
             VStack(alignment: .leading, spacing: 3) {

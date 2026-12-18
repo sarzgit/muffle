@@ -27,7 +27,9 @@ struct SceneStrip: View {
                                 } else {
                                     Text(scene.name)
                                 }
-                            }.disabled(busy)
+                            }
+                            .accessibilityAddTraits(selected == scene.id ? .isSelected : [])
+                            .disabled(busy)
                         }
                         Divider()
                         Button("Manage…") { controller.manage() }
@@ -133,27 +135,36 @@ private struct SceneTile: View, Equatable {
 
 struct ListenButtons: View {
     let controller: SceneController
-    @State private var pressed = false
+    @GestureState private var dragging = false
+    @FocusState private var hasFocus: Bool
+    @State private var keyboardHold = false
 
     var body: some View {
         let held = controller.quickSource == .panel
         let timed = controller.quickSource == .timed
         HStack(spacing: 6) {
-            Text(held ? "Release to return" : "Hold for Quick Listen")
+            Text(held ? "Release to return" : (timed ? "Quick Listen" : "Hold for Quick Listen"))
                 .frame(maxWidth: .infinity, minHeight: 32)
                 .background(held ? Theme.fieldRaised : Theme.field, in: RoundedRectangle(cornerRadius: 7))
                 .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0).onChanged { _ in
-                    guard !pressed else { return }
-                    pressed = true
-                    controller.begin(.panel)
-                }.onEnded { _ in release() })
+                .gesture(DragGesture(minimumDistance: 0).updating($dragging) { _, active, _ in active = true })
+                .onChange(of: dragging) { _, active in
+                    if active && !controller.busy { controller.begin(.panel) }
+                    if !active && !keyboardHold { release() }
+                }
                 .focusable()
+                .focused($hasFocus)
+                .onChange(of: hasFocus) { _, focused in
+                    if !focused && keyboardHold { release() }
+                }
+                .onChange(of: held) { _, active in
+                    if !active { keyboardHold = false }
+                }
                 .onKeyPress(keys: [.space, .return], phases: [.down, .up]) { event in
-                    if event.phase == .down && !pressed {
-                        pressed = true
+                    if event.phase == .down && !controller.busy {
+                        keyboardHold = true
                         controller.begin(.panel)
-                    } else if event.phase == .up { release() }
+                    } else if event.phase == .up && keyboardHold { release() }
                     return .handled
                 }
                 .accessibilityAddTraits(.isButton)
@@ -161,9 +172,11 @@ struct ListenButtons: View {
                 .accessibilityHint("Activate for ten seconds, or hold Space while focused.")
                 .accessibilityAction { toggleTimer() }
                 .onDisappear { release() }
+                .disabled(controller.busy && !held)
+                .opacity(controller.busy && !held ? 0.55 : 1)
             Button(timed ? "Stop" : "10 sec") { toggleTimer() }
                 .buttonStyle(.plain)
-                .frame(width: 60, height: 32)
+                .frame(minWidth: 60, minHeight: 32)
                 .background(Theme.field, in: RoundedRectangle(cornerRadius: 7))
                 .disabled(controller.busy && !timed)
                 .accessibilityLabel(timed ? "Stop Quick Listen" : "Quick Listen for ten seconds")
@@ -173,7 +186,7 @@ struct ListenButtons: View {
     }
 
     private func release() {
-        pressed = false
+        keyboardHold = false
         if controller.quickSource == .panel { controller.release() }
     }
 

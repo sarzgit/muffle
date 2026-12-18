@@ -98,6 +98,7 @@ private struct SceneManager: View {
 private struct SceneEditor: View {
     let controller: SceneController
     @State var scene: ListeningScene
+    @State private var validation = AppValidation()
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -162,7 +163,7 @@ private struct SceneEditor: View {
                 if !controller.sample {
                     GridRow {
                         Text("Open app")
-                        SceneAppPicker(selection: $scene.application)
+                        SceneAppPicker(selection: $scene.application, status: validation)
                     }
                 }
             }
@@ -176,6 +177,7 @@ private struct SceneEditor: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Save") {
+                    guard validation.canSave else { return }
                     scene.name = scene.name.trimmingCharacters(in: .whitespacesAndNewlines)
                     var values = controller.library.scenes
                     if let index = values.firstIndex(where: { $0.id == scene.id }) {
@@ -186,7 +188,7 @@ private struct SceneEditor: View {
                     if controller.save(values) { dismiss() }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!SceneLibrary.valid(others + [scene]) || controller.busy)
+                .disabled(!validation.canSave || !SceneLibrary.valid(others + [scene]) || controller.busy)
             }
         }
         .padding(20).frame(width: 420)

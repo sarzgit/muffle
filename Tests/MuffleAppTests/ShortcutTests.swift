@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import Testing
+import MuffleLink
 @testable import MuffleApp
 
 @MainActor private final class FakeRegistry: ShortcutRegistry {
@@ -38,12 +39,27 @@ import Testing
         center.save(key, for: id)
     }
 
+    @Test func unavailableBindingSurfacesInPanelAndClears() async {
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let center = makeCenter()
+        await bind(center, first)
+        center.stop()
+        registry.occupied.insert(first)
+        let next = makeCenter()
+        let controller = SceneController(model: HeadsetModel(), sample: true, shortcuts: next)
+        next.update(actions: actions)
+        #expect(controller.issue?.contains("Manage > Shortcuts") == true)
+        next.clear("hold")
+        #expect(controller.issue == nil)
+        next.stop()
+    }
+
     @Test func policyAndSystemShortcutLookup() {
         #expect(Shortcut.systemShortcuts() != nil)
         #expect(first.problem(reserved: []) == nil)
         #expect(first.problem(reserved: [first]) != nil)
         #expect(second.label == "⌃F14")
-        for key in [kVK_ANSI_Q, kVK_ANSI_W, kVK_Tab, kVK_Space] {
+        for key in [kVK_ANSI_N, kVK_ANSI_Q, kVK_ANSI_W, kVK_Tab, kVK_Space] {
             #expect(Shortcut(key: key, flags: .command).problem(reserved: []) != nil)
         }
         #expect(Shortcut(key: kVK_ANSI_A).problem(reserved: []) != nil)

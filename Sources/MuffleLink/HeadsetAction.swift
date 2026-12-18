@@ -74,11 +74,14 @@ final class HeadsetAction {
     let hold: Bool
     private let fields: [Field]
     private var noise: NoiseControl?
+    private let useStoredLevel: Bool
     private let preset: UInt8?
     private let dsee: Bool?
     private var original: XM6Noise?
     private(set) var restoringAmbient: NoiseControl?
     private var latestNoise: XM6Noise?
+    private var waitingForNoiseEvent = false
+    private var noiseWaiter: CheckedContinuation<Void, Never>?
     private var expected: [Field: Reading] = [:]
     private var selectingPreset: UInt8?
     private var reading: Field?
@@ -95,12 +98,13 @@ final class HeadsetAction {
     static let temporary = NoiseControl(mode: .ambient, focusOnVoice: true, ambientLevel: 20)
 
     init(coordinator: HeadsetCoordinator, noise: NoiseControl?, preset: UInt8?, dsee: Bool?,
-         hold: Bool, isCurrent: @escaping () -> Bool) {
+         hold: Bool, useStoredLevel: Bool = false, isCurrent: @escaping () -> Bool) {
         self.coordinator = coordinator
         self.noise = noise
         self.preset = preset
         self.dsee = dsee
         self.hold = hold
+        self.useStoredLevel = useStoredLevel
         self.isCurrent = isCurrent
         fields = (noise == nil ? [] : [.noise]) + (preset == nil ? [] : [.capability, .eq])
             + (dsee == nil ? [] : [.dsee])
@@ -111,11 +115,38 @@ final class HeadsetAction {
     }
 
     func resolve(_ result: Result<Void, Error>) {
+        resumeNoiseWaiter()
         for waiter in releases { waiter.resume(with: result) }
         releases.removeAll()
     }
 
+    private func resumeNoiseWaiter() {
+        let waiter = noiseWaiter
+        noiseWaiter = nil
+        waiter?.resume()
+    }
+
+    /// The XM6 can send a full read response before its corresponding notification.
+    /// Do not issue another noise write while that earlier event is still outstanding.
+    private func settleNoiseEvent() async throws {
+        guard waitingForNoiseEvent else { return }
+        try coordinator.check(self)
+        let deadline = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(750))
+            guard !Task.isCancelled else { return }
+            self?.resumeNoiseWaiter()
+        }
+        await withCheckedContinuation { noiseWaiter = $0 }
+        deadline.cancel()
+        try coordinator.check(self)
+        guard !waitingForNoiseEvent else { throw ActionFailure.malformed }
+        // A delayed event may arrive well after the first reply. Check ownership
+        // against another fresh read immediately before advancing.
+        try await read(.noise)
+    }
+
     func invalidate(_ error: ActionFailure) {
+        resumeNoiseWaiter()
         if error == .malformed { latestNoise = nil }
         if reporting { uncertain.formUnion(fields) }
         if failure == nil { failure = error }
@@ -146,6 +177,10 @@ final class HeadsetAction {
             return reject(field, .conflict)
         }
         expected[field] = value
+        if opcode == 0x69 && waitingForNoiseEvent {
+            waitingForNoiseEvent = false
+            resumeNoiseWaiter()
+        }
     }
 
     /// Called within the synchronous enqueue boundary, after the session and queue checks.
@@ -170,6 +205,7 @@ final class HeadsetAction {
                     body[5] = prior.voice ? 1 : 0
                 }
                 expected[.noise] = try Field.noise.decode(body)
+                waitingForNoiseEvent = hold && body[4] == 1
             } else if request.body.first == 0x58 {
                 selectingPreset = request.body[2]
                 expected[.eq] = nil
@@ -210,9 +246,14 @@ final class HeadsetAction {
                   capability.presets.contains(where: { $0.code == preset }) else { throw ActionFailure.preset }
         }
         if var target = noise, case .noise(let report) = expected[.noise] {
-            if target.mode != .ambient {
-                target.focusOnVoice = false
+            if target.mode != .ambient { target.focusOnVoice = false }
+            if useStoredLevel || target.mode != .ambient {
+                // Mode shortcuts never supply a level. Read the unmodified byte,
+                // including an unrepresentable zero, before constructing the write.
                 target.ambientLevel = report.level
+            }
+            if useStoredLevel && report.mode == .ambient && target.mode == .ambient {
+                target.focusOnVoice = report.voice
             }
             guard NoiseControl.levels.contains(target.ambientLevel) else { throw ActionFailure.level }
             noise = target
@@ -248,6 +289,7 @@ final class HeadsetAction {
         try coordinator.check(self)
         try await read(.noise)
         if let original {
+            try await settleNoiseEvent()
             guard coordinator.supportsRestore(original), let target = original.reproducible else {
                 throw ActionFailure.restore
             }
@@ -260,6 +302,7 @@ final class HeadsetAction {
                 try await write(ambient.command, confirm: .noise)
             }
             if target.mode != .ambient {
+                try await settleNoiseEvent()
                 guard coordinator.supportsRestore(original) else { throw ActionFailure.restore }
                 try await write(target.command, confirm: .noise)
             }
