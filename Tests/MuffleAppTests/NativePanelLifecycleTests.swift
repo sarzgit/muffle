@@ -157,6 +157,53 @@ struct NativePanelLifecycleTests {
         #expect(!vc.hasMountedConnectedCards)
     }
 
+    @Test("Disconnect while the panel is closed releases connected controls before reopening")
+    func disconnectWhileClosed() async throws {
+        let headset = SampleHeadset(variant: "default")
+        let model = HeadsetModel(opener: { headset })
+        let controller = SceneController(model: model, sample: true)
+        controller.start()
+        defer { controller.stop() }
+        model.connect()
+        try await settled { model.isConnected }
+        let panel = NativePanelViewController(
+            size: PanelSize(), model: model, loginItem: LoginItem(), controller: controller
+        )
+        _ = panel.view
+        panel.prepareForDisplay()
+        try #require(panel.hasMountedConnectedCards)
+        panel.handleWindowClose()
+
+        // A separate update consumes the one-shot display observation while hidden.
+        controller.showHistory = true
+        await settleMainActor()
+        headset.onClose?(.disconnected)
+        try await settled { !model.isConnected && !panel.hasMountedConnectedCards }
+        controller.showHistory = false
+        panel.prepareForDisplay()
+        #expect(panel.fittedWindowHeight < 400)
+    }
+
+    @Test("Disconnected panel actions work with Space and respect disabled state")
+    func keyboardActions() throws {
+        let button = NativeTextButton(title: "Try again", font: .systemFont(ofSize: 11), color: .labelColor)
+        var presses = 0
+        button.onClick = { presses += 1 }
+        let space = try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: 0, context: nil, characters: " ", charactersIgnoringModifiers: " ",
+            isARepeat: false, keyCode: 49
+        ))
+        try #require(button.acceptsFirstResponder)
+        button.keyDown(with: space)
+        #expect(presses == 1)
+        button.isEnabled = false
+        #expect(!button.acceptsFirstResponder)
+        #expect(!button.isAccessibilityEnabled())
+        #expect(!button.accessibilityPerformPress())
+        #expect(presses == 1)
+    }
+
     @Test("Disconnected panel caps height cleanly on small displays and toggles History without retaining it")
     func disconnectedHeightCapAndHistoryToggle() throws {
         let model = HeadsetModel(opener: { throw HeadsetError.noHeadphones })

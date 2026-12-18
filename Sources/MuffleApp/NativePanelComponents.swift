@@ -177,6 +177,8 @@ class ActionBoxView: FlippedView {
     var onClick: (() -> Void)?
     var isEnabled: Bool = true {
         didSet {
+            guard oldValue != isEnabled else { return }
+            setAccessibilityEnabled(isEnabled)
             let nextAlpha: CGFloat = isEnabled ? 1.0 : 0.55
             if alphaValue != nextAlpha { alphaValue = nextAlpha }
         }
@@ -189,6 +191,23 @@ class ActionBoxView: FlippedView {
         super.init(frame: frameRect)
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
+        focusRingType = .exterior
+    }
+
+    override var acceptsFirstResponder: Bool { isEnabled }
+    override var focusRingMaskBounds: NSRect { bounds }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4).fill()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        guard isEnabled, event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+              event.keyCode == 49 || event.keyCode == 36 else {
+            super.keyDown(with: event)
+            return
+        }
+        if !event.isARepeat { onClick?() }
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -411,8 +430,6 @@ final class NativeToggleSwitch: ActionBoxView {
     private let knobLayer = CALayer()
     private var isOnState = false
 
-    override var acceptsFirstResponder: Bool { isEnabled }
-
     init(accessibilityLabel: String) {
         super.init(frame: NSRect(origin: .zero, size: Self.switchSize))
         setAccessibilityRole(.checkBox)
@@ -454,14 +471,6 @@ final class NativeToggleSwitch: ActionBoxView {
         knobLayer.frame = CGRect(x: knobX, y: 1, width: 13, height: 13)
         CATransaction.commit()
         setAccessibilityValue(isOnState ? 1 : 0)
-    }
-
-    override func keyDown(with event: NSEvent) {
-        if isEnabled, event.keyCode == 49 || event.keyCode == 36 {
-            onToggle?(!isOnState)
-            return
-        }
-        super.keyDown(with: event)
     }
 }
 

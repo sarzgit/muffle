@@ -43,6 +43,7 @@ final class NativePanelViewController: NSViewController {
     private let footerView: NativeFooterView
 
     private var observationArmed = false
+    private var watchingDisconnect = false
     private var isVisibleOnScreen = false
     private var needsSync = true
     private var syncScheduled = false
@@ -123,10 +124,24 @@ final class NativePanelViewController: NSViewController {
         noiseCard?.cancelPendingSend()
         eqCard?.dropPendingEdit()
         quickListenRow?.releaseIfNeeded()
-        // If disconnected when closed, tear down any previously mounted connected cards
-        // or History chart so connected -> disconnected idle footprint matches cold-disconnected.
         if !model.isConnected {
             releaseConnectedCards()
+        } else if hasMountedConnectedCards && !watchingDisconnect {
+            // Display observation stops after the first hidden update. Keep listening
+            // for a disconnect without laying out or polling the closed panel.
+            watchingDisconnect = true
+            withObservationTracking {
+                _ = model.isConnected
+            } onChange: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    watchingDisconnect = false
+                    if !isVisibleOnScreen && !model.isConnected {
+                        releaseConnectedCards()
+                        needsSync = true
+                    }
+                }
+            }
         }
         if !controller.showHistory {
             releaseHistoryView()
@@ -304,6 +319,7 @@ final class NativePanelViewController: NSViewController {
         var y = pad
 
         if showHistory {
+            if !isConnected { releaseConnectedCards() }
             setHidden(headerCard, true)
             setHidden(sceneCard, true)
             setHidden(noiseCard, true)
@@ -1144,9 +1160,7 @@ private final class NativeSceneStripCard: FieldCardView {
 }
 
 @MainActor
-private final class NativeSceneTileView: FlippedView {
-    private var onTap: (() -> Void)?
-    private var isDisabled = false
+private final class NativeSceneTileView: ActionBoxView {
     private let iconView = SceneIconView(glyph: .focus, size: 22, color: Theme.nsAccent)
     private let titleLabel = NativeUI.makeLabel("", font: .systemFont(ofSize: 11, weight: .medium), color: Theme.nsSecondary, alignment: .center, wraps: true, maxLines: 2)
     private var checkImage: NSImageView?
@@ -1164,8 +1178,6 @@ private final class NativeSceneTileView: FlippedView {
         titleLabel.setAccessibilityElement(false)
         addSubview(iconView)
         addSubview(titleLabel)
-        setAccessibilityElement(true)
-        setAccessibilityRole(.button)
     }
 
     func configure(
@@ -1176,7 +1188,7 @@ private final class NativeSceneTileView: FlippedView {
         width: CGFloat,
         action: @escaping () -> Void
     ) -> CGFloat {
-        onTap = action
+        onClick = action
         let changed = lastScene != scene || lastConfirmed != confirmed || lastApplying != applying || lastBusy != busy
         if changed {
             lastScene = scene
@@ -1184,8 +1196,7 @@ private final class NativeSceneTileView: FlippedView {
             lastApplying = applying
             lastBusy = busy
 
-            isDisabled = busy
-            alphaValue = busy ? 0.55 : 1.0
+            isEnabled = !busy
             toolTip = scene.name
             setAccessibilityLabel(scene.name)
             setAccessibilitySelected(confirmed)
@@ -1243,17 +1254,6 @@ private final class NativeSceneTileView: FlippedView {
         if let sp = spinner {
             NativeUI.setFrameIfChanged(sp, NSRect(x: w - 16, y: 4, width: 12, height: 12))
         }
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        guard !isDisabled else { return }
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onTap?() }
-    }
-
-    override func accessibilityPerformPress() -> Bool {
-        guard !isDisabled else { return false }
-        onTap?()
-        return true
     }
 }
 
