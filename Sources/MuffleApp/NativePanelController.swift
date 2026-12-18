@@ -17,8 +17,10 @@ final class NativePanelViewController: NSViewController {
     let updates: UpdateController?
     let showUpdatesButton: Bool
     let controller: SceneController
+    let showWindowChrome: Bool
 
     private let rootView = FlippedView()
+    private var titlebarView: NativeWindowTitlebarView?
     private let contentStack = FlippedView()
     private var scrollView: ConditionalScrollView?
     private var usingScrollView = false
@@ -55,7 +57,8 @@ final class NativePanelViewController: NSViewController {
         loginItem: LoginItem,
         updates: UpdateController? = nil,
         showUpdatesButton: Bool = false,
-        controller: SceneController
+        controller: SceneController,
+        showWindowChrome: Bool = false
     ) {
         self.size = size
         self.model = model
@@ -63,6 +66,7 @@ final class NativePanelViewController: NSViewController {
         self.updates = updates
         self.showUpdatesButton = showUpdatesButton
         self.controller = controller
+        self.showWindowChrome = showWindowChrome
         self.auxRow = NativeAuxRow(controller: controller)
         self.footerView = NativeFooterView(
             model: model,
@@ -79,6 +83,15 @@ final class NativePanelViewController: NSViewController {
 
     override func loadView() {
         rootView.layer?.backgroundColor = Theme.nsGround.cgColor
+        if showWindowChrome {
+            rootView.layer?.cornerRadius = 10
+            rootView.layer?.masksToBounds = true
+            rootView.layer?.borderWidth = 1
+            rootView.layer?.borderColor = Theme.nsRule.cgColor
+            let bar = NativeWindowTitlebarView()
+            rootView.addSubview(bar)
+            titlebarView = bar
+        }
         contentStack.layer?.backgroundColor = Theme.nsGround.cgColor
         dividerView.layer?.backgroundColor = Theme.nsRule.cgColor
 
@@ -99,12 +112,68 @@ final class NativePanelViewController: NSViewController {
         }
     }
 
+    func setWindowKeyState(_ isKey: Bool) {
+        titlebarView?.setActive(isKey)
+    }
+
     func handleWindowClose() {
         isVisibleOnScreen = false
+        titlebarView?.setActive(false)
         headerCard?.closePopover()
         noiseCard?.cancelPendingSend()
         eqCard?.dropPendingEdit()
         quickListenRow?.releaseIfNeeded()
+        // If disconnected when closed, tear down any previously mounted connected cards
+        // or History chart so connected -> disconnected idle footprint matches cold-disconnected.
+        if !model.isConnected {
+            releaseConnectedCards()
+        }
+        if !controller.showHistory {
+            releaseHistoryView()
+        }
+    }
+
+    private func releaseConnectedCards() {
+        headerCard?.closePopover()
+        headerCard?.removeFromSuperview()
+        headerCard = nil
+        sceneCard?.removeFromSuperview()
+        sceneCard = nil
+        noiseCard?.cancelPendingSend()
+        noiseCard?.removeFromSuperview()
+        noiseCard = nil
+        eqCard?.dropPendingEdit()
+        eqCard?.removeFromSuperview()
+        eqCard = nil
+        dseeCard?.removeFromSuperview()
+        dseeCard = nil
+        quickListenRow?.releaseIfNeeded()
+        quickListenRow?.removeFromSuperview()
+        quickListenRow = nil
+    }
+
+    private func releaseHistoryView() {
+        historyView?.removeFromSuperview()
+        historyView = nil
+    }
+
+    private func releaseUnavailableCard() {
+        unavailableCard?.removeFromSuperview()
+        unavailableCard = nil
+    }
+
+    private func releaseNotSupportedCard() {
+        notSupportedCard?.removeFromSuperview()
+        notSupportedCard = nil
+    }
+
+    var hasMountedConnectedCards: Bool {
+        headerCard != nil || sceneCard != nil || noiseCard != nil
+            || eqCard != nil || dseeCard != nil || quickListenRow != nil
+    }
+
+    var closeButtonForTesting: NSView? {
+        titlebarView?.closeButtonView
     }
 
     /// Used by snapshots and tests to measure and lay out synchronously without a visible window.
@@ -260,11 +329,11 @@ final class NativePanelViewController: NSViewController {
             NativeUI.setFrameIfChanged(hv, NSRect(x: pad, y: y, width: innerW, height: h))
             y += h + gap
         } else {
-            setHidden(historyView, true)
+            releaseHistoryView()
 
             if isConnected {
-                setHidden(unavailableCard, true)
-                setHidden(notSupportedCard, true)
+                releaseUnavailableCard()
+                releaseNotSupportedCard()
 
                 let hCard = ensureHeaderCard()
                 setHidden(hCard, false)
@@ -352,13 +421,8 @@ final class NativePanelViewController: NSViewController {
                     setHidden(quickListenRow, true)
                 }
             } else if case .notSupported(let name) = model.connection {
-                setHidden(headerCard, true)
-                setHidden(sceneCard, true)
-                setHidden(noiseCard, true)
-                setHidden(eqCard, true)
-                setHidden(dseeCard, true)
-                setHidden(quickListenRow, true)
-                setHidden(unavailableCard, true)
+                releaseConnectedCards()
+                releaseUnavailableCard()
 
                 let ns = ensureNotSupportedCard()
                 setHidden(ns, false)
@@ -366,13 +430,8 @@ final class NativePanelViewController: NSViewController {
                 NativeUI.setFrameIfChanged(ns, NSRect(x: pad, y: y, width: innerW, height: h))
                 y += h + gap
             } else {
-                setHidden(headerCard, true)
-                setHidden(sceneCard, true)
-                setHidden(noiseCard, true)
-                setHidden(eqCard, true)
-                setHidden(dseeCard, true)
-                setHidden(quickListenRow, true)
-                setHidden(notSupportedCard, true)
+                releaseConnectedCards()
+                releaseNotSupportedCard()
 
                 let un = ensureUnavailableCard()
                 setHidden(un, false)
@@ -447,6 +506,9 @@ final class NativePanelViewController: NSViewController {
             NativeUI.setFrameIfChanged(contentStack, NSRect(x: 0, y: titlebarSpacer, width: panelWidth, height: naturalHeight))
         }
 
+        if let bar = titlebarView {
+            NativeUI.setFrameIfChanged(bar, NSRect(x: 0, y: 0, width: panelWidth, height: titlebarSpacer))
+        }
         NativeUI.setFrameIfChanged(rootView, NSRect(x: 0, y: 0, width: panelWidth, height: totalWindowH))
 
         if resizeWindow, let window = view.window {
@@ -455,8 +517,159 @@ final class NativePanelViewController: NSViewController {
                 let topY = current.maxY
                 let newFrame = NSRect(x: current.minX, y: topY - totalWindowH, width: panelWidth, height: totalWindowH)
                 window.setFrame(newFrame, display: window.isVisible, animate: false)
+                if showWindowChrome { window.invalidateShadow() }
             }
         }
+    }
+}
+
+/// Lightweight 20pt drag strip + macOS-style traffic-light close button rendered via CALayer,
+/// avoiding NSThemeFrame / CoreUI / Glass titlebar overhead on macOS 26+.
+@MainActor
+private final class NativeWindowTitlebarView: FlippedView {
+    private let closeButton = WindowCloseDotView()
+    private let disabledMinDot = CALayer()
+    private let disabledZoomDot = CALayer()
+
+    var closeButtonView: NSView { closeButton }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        let dotSize: CGFloat = 12
+        let dotY: CGFloat = 6
+
+        closeButton.frame = NSRect(x: 6, y: 2, width: 18, height: 18)
+        closeButton.onClose = { [weak self] in
+            self?.window?.performClose(nil)
+        }
+        addSubview(closeButton)
+
+        let mutedFill = NSColor(srgbRed: 0.20, green: 0.21, blue: 0.24, alpha: 0.9).cgColor
+        let mutedStroke = NSColor.white.withAlphaComponent(0.06).cgColor
+        for (idx, dot) in [disabledMinDot, disabledZoomDot].enumerated() {
+            dot.frame = CGRect(x: 29 + CGFloat(idx) * 20, y: dotY, width: dotSize, height: dotSize)
+            dot.cornerRadius = dotSize / 2
+            dot.backgroundColor = mutedFill
+            dot.borderWidth = 0.5
+            dot.borderColor = mutedStroke
+            layer?.addSublayer(dot)
+        }
+    }
+
+    func setActive(_ active: Bool) {
+        closeButton.setWindowActive(active)
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if closeButton.frame.contains(pt) {
+            super.mouseDown(with: event)
+            return
+        }
+        window?.performDrag(with: event)
+    }
+}
+
+@MainActor
+private final class WindowCloseDotView: FlippedView {
+    var onClose: (() -> Void)?
+    private let circleLayer = CALayer()
+    private let glyphLayer = CAShapeLayer()
+    private var active = true
+    private var hovered = false
+    private var pressed = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilitySubrole(.closeButton)
+        setAccessibilityLabel("Close")
+
+        let dotSize: CGFloat = 12
+        circleLayer.frame = CGRect(x: 3, y: 4, width: dotSize, height: dotSize)
+        circleLayer.cornerRadius = dotSize / 2
+        circleLayer.borderWidth = 0.5
+        layer?.addSublayer(circleLayer)
+
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 3.6, y: 3.6))
+        path.addLine(to: CGPoint(x: 8.4, y: 8.4))
+        path.move(to: CGPoint(x: 8.4, y: 3.6))
+        path.addLine(to: CGPoint(x: 3.6, y: 8.4))
+        glyphLayer.frame = CGRect(x: 0, y: 0, width: dotSize, height: dotSize)
+        glyphLayer.path = path
+        glyphLayer.strokeColor = NSColor(srgbRed: 0.30, green: 0.04, blue: 0.02, alpha: 0.85).cgColor
+        glyphLayer.lineWidth = 1.25
+        glyphLayer.lineCap = .round
+        glyphLayer.isHidden = true
+        circleLayer.addSublayer(glyphLayer)
+
+        let tracking = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(tracking)
+        updateAppearance()
+    }
+
+    func setWindowActive(_ isActive: Bool) {
+        guard active != isActive else { return }
+        active = isActive
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if pressed {
+            circleLayer.backgroundColor = NSColor(srgbRed: 0.78, green: 0.25, blue: 0.22, alpha: 1).cgColor
+            circleLayer.borderColor = NSColor.black.withAlphaComponent(0.25).cgColor
+            glyphLayer.isHidden = false
+        } else if active || hovered {
+            circleLayer.backgroundColor = NSColor(srgbRed: 1.0, green: 0.373, blue: 0.341, alpha: 1).cgColor
+            circleLayer.borderColor = NSColor(srgbRed: 0.88, green: 0.28, blue: 0.25, alpha: 0.5).cgColor
+            glyphLayer.isHidden = !hovered
+        } else {
+            circleLayer.backgroundColor = NSColor(srgbRed: 0.24, green: 0.25, blue: 0.28, alpha: 0.95).cgColor
+            circleLayer.borderColor = NSColor.white.withAlphaComponent(0.08).cgColor
+            glyphLayer.isHidden = true
+        }
+        CATransaction.commit()
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        updateAppearance()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        pressed = false
+        updateAppearance()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        pressed = true
+        updateAppearance()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let inside = bounds.contains(convert(event.locationInWindow, from: nil))
+        pressed = false
+        updateAppearance()
+        if inside { onClose?() }
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        onClose?()
+        return true
     }
 }
 

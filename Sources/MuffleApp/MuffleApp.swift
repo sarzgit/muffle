@@ -1,5 +1,4 @@
 import AppKit
-import Darwin
 import Sparkle
 import MuffleLink
 import SwiftUI
@@ -31,9 +30,18 @@ enum Symbols {
     }
 }
 
-/// Standalone draggable panel window with traffic-light buttons blended into the dark background.
+/// Standalone draggable panel window with lightweight custom traffic-light chrome
+/// (avoiding macOS titled-window CoreUI/Glass framework overhead while preserving
+/// drag, close button, keyboard shortcuts, and window accessibility).
 @MainActor
-private final class PanelWindow: NSWindow {
+final class PanelWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    override func performClose(_ sender: Any?) {
+        close()
+    }
+
     override func cancelOperation(_ sender: Any?) {
         close()
     }
@@ -74,7 +82,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
     private var window: NSWindow?
     private var panelController: NativePanelViewController?
-    private var idleTrimTask: Task<Void, Never>?
     private var lastStatusSymbol: String?
     private var lastStatusLabel: String?
     /// Read before launch finishes, while the launch event is still current.
@@ -164,8 +171,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        idleTrimTask?.cancel()
-        idleTrimTask = nil
         controls.stop()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         DistributedNotificationCenter.default().removeObserver(self)
@@ -174,22 +179,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         if let closed = notification.object as? NSWindow, closed === window {
             panelController?.handleWindowClose()
-            scheduleIdleMemoryTrim()
         }
     }
 
-    private func scheduleIdleMemoryTrim() {
-        idleTrimTask?.cancel()
-        idleTrimTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(5))
-            guard let self, !Task.isCancelled, self.window?.isVisible != true else { return }
-            self.idleTrimTask = nil
-            // Return unused malloc magazine pages to the OS after closing without tearing down the panel.
-            malloc_zone_pressure_relief(nil, 0)
+    func windowDidBecomeKey(_ notification: Notification) {
+        if let key = notification.object as? NSWindow, key === window {
+            panelController?.setWindowKeyState(true)
         }
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        if let resigned = notification.object as? NSWindow, resigned === window {
+            panelController?.setWindowKeyState(false)
+        }
         if controls.quickSource == .panel { controls.release() }
     }
 
@@ -246,8 +248,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func showWindow(resetPosition: Bool = true) {
-        idleTrimTask?.cancel()
-        idleTrimTask = nil
         let placement = resetPosition ? statusItemOnScreen() : nil
         panelSize.prepareForOpen(resetPosition: resetPosition,
                                  windowHeight: window?.screen?.visibleFrame.height,
@@ -257,28 +257,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel = existing
             panelController?.prepareForDisplay()
         } else {
-            // Extend the dark ground under the transparent titlebar so traffic lights blend seamlessly
-            // into the panel, with a clean drag area across the top.
+            // Borderless rounded panel with lightweight native drag strip and close button avoids
+            // macOS titled-window CoreUI/Glass overhead while preserving drag, close, and AX semantics.
             let controller = NativePanelViewController(
                 size: panelSize,
                 model: Self.model,
                 loginItem: Self.loginItem,
                 updates: Self.updates,
-                controller: controls
+                controller: controls,
+                showWindowChrome: true
             )
             _ = controller.view
 
-            let created = PanelWindow(contentViewController: controller)
-            created.styleMask = [.titled, .closable, .fullSizeContentView]
+            let created = PanelWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 320, height: controller.fittedWindowHeight),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
             created.title = "Muffle"
-            created.titleVisibility = .hidden
-            created.titlebarAppearsTransparent = true
-            created.titlebarSeparatorStyle = .none
-            created.backgroundColor = Theme.nsGround
+            created.isOpaque = false
+            created.backgroundColor = .clear
+            created.hasShadow = true
+            created.isMovable = true
             created.isReleasedWhenClosed = false
             created.animationBehavior = .none
             created.appearance = NSAppearance(named: .darkAqua)
             created.delegate = self
+            created.contentViewController = controller
             created.setContentSize(NSSize(width: 320, height: controller.fittedWindowHeight))
             window = created
             panelController = controller
