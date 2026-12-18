@@ -9,6 +9,28 @@ struct MetricsHistoryAndAudioTests {
 
     // MARK: - Calendar, Midnight, DST, Travel, and Monotonic Clock Tests
 
+    @Test("History rejects malformed persisted dates and offsets before UTC arithmetic")
+    func malformedBucketDates() throws {
+        let valid = HourBucketKey(year: 2024, month: 2, day: 29, hour: 12, utcOffsetSeconds: 19_800)
+        var invalid = valid
+        invalid.year = 10_000
+        invalid.day = 1
+        try #require(invalid.utcStartDate == nil)
+        var buckets = [HourBucket(key: valid, seconds: 60)]
+        for extreme in [Int.min, Int.max] {
+            invalid.year = extreme
+            buckets.append(HourBucket(key: invalid, seconds: 60))
+            var badOffset = valid
+            badOffset.utcOffsetSeconds = extreme
+            buckets.append(HourBucket(key: badOffset, seconds: 60))
+        }
+        let file = try JSONDecoder().decode(HistoryStoreFile.self,
+            from: JSONEncoder().encode(HistoryStoreFile(buckets: buckets)))
+        let now = try #require(ISO8601DateFormatter().date(from: "2024-02-29T06:30:00Z"))
+        #expect(valid.utcStartDate == now)
+        #expect(MetricsStore.pruneHistoryBuckets(file.buckets, relativeTo: now) == [buckets[0]])
+    }
+
     @Test("Midnight crossing splits monotonic duration accurately across two civil days")
     func midnightCrossing() {
         let utc = TimeZone(secondsFromGMT: 0)!

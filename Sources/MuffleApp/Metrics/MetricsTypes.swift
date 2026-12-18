@@ -119,7 +119,9 @@ struct HourBucketKey: Codable, Hashable, Comparable, Sendable {
 
     /// Pure integer proleptic Gregorian civil-date conversion; avoids allocating Calendar/TimeZone per key.
     var utcStartEpochSeconds: Double? {
-        guard abs(utcOffsetSeconds) <= 18 * 3600,
+        // Persisted values must be safe for integer date arithmetic.
+        guard (1...9999).contains(year),
+              (-64_800...64_800).contains(utcOffsetSeconds),
               (1...12).contains(month),
               (0...23).contains(hour) else { return nil }
         let maxDay: Int
@@ -134,7 +136,7 @@ struct HourBucketKey: Codable, Hashable, Comparable, Sendable {
         }
         guard (1...maxDay).contains(day) else { return nil }
         let y = month <= 2 ? year - 1 : year
-        let era = (y >= 0 ? y : y - 399) / 400
+        let era = y / 400
         let yoe = y - era * 400
         let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
         let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
