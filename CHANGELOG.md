@@ -2,7 +2,7 @@
 
 All notable changes to Muffle, newest first.
 
-## Unreleased
+## 0.2.0 (Unreleased)
 
 - Added editable Scenes with six original icons, verified settings and an optional signed app launch on WH-1000XM6.
 - Added Quick Listen from Noise Cancelling, Ambient and Off on WH-1000XM6 firmware 3.1.5, configurable global shortcuts and an optional feedback overlay.
