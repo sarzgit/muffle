@@ -6,9 +6,11 @@ struct SceneStrip: View {
 
     var body: some View {
         let scenes = controller.library.scenes
-        let pinned = scenes.filter(\.pinned)
-        let extra = scenes.filter { !$0.pinned }
-        let selected = controller.selected
+        let (pinned, extra) = Self.partition(scenes)
+        let selected = controller.active == nil ? nil : controller.selected
+        let applying = controller.applying
+        let busy = controller.busy
+
         VStack(spacing: 8) {
             HStack {
                 Theme.label("Scenes")
@@ -25,7 +27,7 @@ struct SceneStrip: View {
                                 } else {
                                     Text(scene.name)
                                 }
-                            }.disabled(controller.busy)
+                            }.disabled(busy)
                         }
                         Divider()
                         Button("Manage…") { controller.manage() }
@@ -44,33 +46,14 @@ struct SceneStrip: View {
             if !pinned.isEmpty {
                 HStack(alignment: .top, spacing: 3) {
                     ForEach(pinned) { scene in
-                        let confirmed = selected == scene.id
-                        Button { controller.apply(scene) } label: {
-                            VStack(spacing: 5) {
-                                SceneIcon(glyph: scene.glyph).foregroundStyle(Theme.accent)
-                                Text(scene.name)
-                                    .font(.system(size: 11, weight: confirmed ? .semibold : .medium))
-                                    .foregroundStyle(confirmed ? Theme.text : Theme.secondary)
-                                    .lineLimit(2).multilineTextAlignment(.center)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 40)
-                            .padding(.vertical, 6)
-                            .background(confirmed ? Theme.fieldRaised : Color.clear, in: RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(confirmed ? Theme.accent : Color.clear))
-                            .overlay(alignment: .topTrailing) {
-                                if confirmed {
-                                    Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(Theme.accent).padding(5)
-                                } else if controller.applying == scene.id {
-                                    ProgressView().controlSize(.mini).padding(4)
-                                }
-                            }
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain).disabled(controller.busy)
-                        .help(scene.name).accessibilityLabel(scene.name)
-                        .accessibilityAddTraits(confirmed ? .isSelected : [])
+                        SceneTile(
+                            scene: scene,
+                            confirmed: selected == scene.id,
+                            applying: applying == scene.id,
+                            busy: busy,
+                            controller: controller
+                        )
+                        .equatable()
                     }
                 }
                 .padding(3)
@@ -78,6 +61,73 @@ struct SceneStrip: View {
             }
         }
         .field()
+    }
+
+    private static func partition(_ scenes: [ListeningScene]) -> (pinned: [ListeningScene], extra: [ListeningScene]) {
+        var pinned: [ListeningScene] = []
+        var extra: [ListeningScene] = []
+        pinned.reserveCapacity(min(scenes.count, 3))
+        for scene in scenes {
+            if scene.pinned {
+                pinned.append(scene)
+            } else {
+                extra.append(scene)
+            }
+        }
+        return (pinned, extra)
+    }
+}
+
+private struct SceneTile: View, Equatable {
+    let scene: ListeningScene
+    let confirmed: Bool
+    let applying: Bool
+    let busy: Bool
+    let controller: SceneController
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.scene == rhs.scene
+            && lhs.confirmed == rhs.confirmed
+            && lhs.applying == rhs.applying
+            && lhs.busy == rhs.busy
+            && lhs.controller === rhs.controller
+    }
+
+    var body: some View {
+        Button { controller.apply(scene) } label: {
+            VStack(spacing: 5) {
+                SceneIcon(glyph: scene.glyph).foregroundStyle(Theme.accent)
+                Text(scene.name)
+                    .font(.system(size: 11, weight: confirmed ? .semibold : .medium))
+                    .foregroundStyle(confirmed ? Theme.text : Theme.secondary)
+                    .lineLimit(2).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, minHeight: 40)
+            .padding(.vertical, 6)
+            .background {
+                if confirmed {
+                    RoundedRectangle(cornerRadius: 6).fill(Theme.fieldRaised)
+                }
+            }
+            .overlay {
+                if confirmed {
+                    RoundedRectangle(cornerRadius: 6).stroke(Theme.accent)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if confirmed {
+                    Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Theme.accent).padding(5)
+                } else if applying {
+                    ProgressView().controlSize(.mini).padding(4)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(busy)
+        .help(scene.name).accessibilityLabel(scene.name)
+        .accessibilityAddTraits(confirmed ? .isSelected : [])
     }
 }
 
