@@ -45,7 +45,12 @@ final class MetricsStore {
 
     /// Per-resource generation counter used to reject stale saves after clears.
     private var saveGenerations: [MetricsDataKind: UInt64] = [:]
-    private var pendingSaveTasks: [MetricsDataKind: Task<Void, Never>] = [:]
+    private struct PendingSave {
+        let task: Task<Void, Never>
+        let generation: UInt64
+        let write: @MainActor (UInt64) -> Void
+    }
+    private var pendingSaveTasks: [MetricsDataKind: PendingSave] = [:]
     private var cachedSalt: Data?
 
     /// Non-nil when a file could not be read or written; files on disk are preserved intact.
@@ -262,9 +267,9 @@ final class MetricsStore {
         delay: Duration = .milliseconds(250),
         operation: @escaping @MainActor (UInt64) -> Void
     ) {
-        pendingSaveTasks[kind]?.cancel()
+        pendingSaveTasks[kind]?.task.cancel()
         let generation = currentGeneration(for: kind)
-        pendingSaveTasks[kind] = Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self] in
             if delay > .zero {
                 try? await Task.sleep(for: delay)
             }
@@ -273,16 +278,25 @@ final class MetricsStore {
             guard self.currentGeneration(for: kind) == generation else { return }
             operation(generation)
         }
+        pendingSaveTasks[kind] = PendingSave(task: task, generation: generation, write: operation)
+    }
+
+    func flushPendingSaves() {
+        let pending = pendingSaveTasks
+        cancelAllPendingSaves()
+        for (kind, save) in pending where currentGeneration(for: kind) == save.generation {
+            save.write(save.generation)
+        }
     }
 
     func cancelPendingSave(for kind: MetricsDataKind) {
-        pendingSaveTasks[kind]?.cancel()
+        pendingSaveTasks[kind]?.task.cancel()
         pendingSaveTasks[kind] = nil
     }
 
     func cancelAllPendingSaves() {
-        for (_, task) in pendingSaveTasks {
-            task.cancel()
+        for save in pendingSaveTasks.values {
+            save.task.cancel()
         }
         pendingSaveTasks.removeAll()
     }

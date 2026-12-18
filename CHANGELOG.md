@@ -4,6 +4,11 @@ All notable changes to Muffle, newest first.
 
 ## Unreleased
 
+- Added editable Scenes with six original icons, verified settings and an optional signed app launch on WH-1000XM6.
+- Added Quick Listen for supported Ambient states, configurable global shortcuts and an optional feedback overlay.
+- Added local, opt-in listening history and battery learning. Real-device hour estimates remain disabled pending discharge calibration.
+- Added an offline demo with sample data.
+
 ## 0.1.1 (2026-12-11)
 
 - Replaced the fixed menu bar popover with a single draggable panel toggled by the menu bar headphone icon, so two Muffle panels never appear at once.

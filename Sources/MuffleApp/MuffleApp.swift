@@ -253,6 +253,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // Paint the window on frame 1 before clearing initial focus or kicking off background refreshes.
         DispatchQueue.main.async {
             panel.makeFirstResponder(nil)
+            self.controls.metrics.refreshDisplayState()
             Self.model.refresh()
             Self.loginItem.reload()
         }

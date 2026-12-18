@@ -147,6 +147,25 @@ struct MetricsStoreAndPrivacyTests {
         #expect(sample.batteryLabel == "14-17h until 10%")
     }
 
+    @Test("Quitting flushes the final reading unless it was cleared", arguments: [true, false])
+    func shutdownBeforeDebounce(clear: Bool) throws {
+        let dir = try makeTempMetricsDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = MetricsStore(baseDirectory: dir)
+        let metrics = ListeningMetrics(store: store, clock: FakeMetricsClock(),
+            audioBackend: FakeCoreAudioBackend(), saveDebounceDelay: .seconds(30))
+        metrics.connect(address: "AA:BB:CC:DD:EE:FF")
+        let device = try #require(metrics.devices.first)
+        metrics.setBatteryEnabled(true, for: device.id)
+        metrics.sampleBattery(Battery(percent: 63, charging: false))
+        metrics.sampleBattery(Battery(percent: 62, charging: false))
+        if clear { metrics.clearBattery(for: device.id) }
+        metrics.stop()
+        let persisted = try store.loadBattery(deviceID: device.id)
+        #expect(persisted.lastReading?.percent == (clear ? nil : 62))
+        #expect(store.pendingSaveCount == 0)
+    }
+
     @Test("Clear cancels pending debounced saves and never resurrects cleared data")
     func clearCancelsPendingSaves() async throws {
         let dir = try makeTempMetricsDirectory()

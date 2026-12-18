@@ -24,6 +24,7 @@ enum Snapshot {
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
 
         let controls = SceneController(model: model, sample: true)
+        controls.start()
         if demo {
             let panel = PanelView(model: model, loginItem: LoginItem(), controller: controls)
             let window = NSWindow(contentViewController: NSHostingController(rootView: panel))
@@ -108,7 +109,7 @@ final class SampleHeadset: HeadsetControl {
             }
             return
         }
-        state.battery = Battery(percent: 50, charging: false)
+        state.battery = Battery(percent: 62, charging: false)
         state.codec = .aac
         state.firmware = "3.1.5"
         state.noise = variant == "ambient"

@@ -25,6 +25,17 @@ A native macOS menu bar app for Sony wireless headphones. Check battery, switch 
 
 Muffle does not switch Bluetooth codecs (macOS chooses the codec, so LDAC is not supported), update firmware, or show Now Playing.
 
+### Scenes and listening tools (unreleased)
+
+On a WH-1000XM6, choose **Coding**, **Music** or **Walking** to apply noise control and an EQ preset together. In **Manage > Scenes**, choose from six custom icons, pin up to three Scenes, and set noise control, EQ and DSEE individually. Unchanged settings stay as they are. A Scene can open a signed local Mac app once the headphones confirm the settings. A failed change can leave earlier settings applied. Check the panel before retrying.
+
+- **Quick Listen** temporarily switches Ambient Sound to level 20 with Focus on Voice. Hold the button or use **10 sec**. On firmware 3.1.5, start in Ambient Sound. Cancel and Off retain temporary settings on return, so Muffle refuses those starting modes. If interrupted, check the current noise setting. See the [hardware checks](docs/xm6-capture.md#temporary-noise-control-on-firmware-315-2026-12-18).
+- **Manage > Shortcuts** assigns global combinations to Scenes, noise modes and Quick Listen. No keys are assigned by default. **Overlay** controls visual feedback.
+- **Manage > Data** has separate opt-ins for Listening History and battery learning. You can pause or clear either while offline. History estimates active audio output to the connected headset on this Mac while Muffle runs. It needs macOS 14.2 or later. Calls, silent streams and short pauses can count. It cannot see phone playback.
+- **Battery learning** records discharge locally. The forecast targets 10% remaining. This build withholds hour estimates on real devices until the model passes calibration on five independent discharge runs. The offline demo uses sample values.
+
+Muffle keeps hourly totals for up to 12 months and battery observations for up to 30 days under the user’s Application Support folder. It stores no audio, track names or list of playing apps. The optional app you choose for a Scene is saved locally with that Scene.
+
 ## Supported models
 
 Muffle discovers headphones by the Sony Bluetooth control service they advertise and asks for their model name, so custom-renamed headphones work too.
@@ -123,6 +134,8 @@ cd muffle
 scripts/build-app.sh
 open build/Muffle.app
 ```
+
+To explore the interface with sample data without connecting headphones, run `open -n build/Muffle.app --args --demo`. The demo does not register shortcuts or launch selected apps. Close its window to quit.
 
 Move `build/Muffle.app` to `/Applications` if you want macOS to remember Bluetooth permission across rebuilds.
 

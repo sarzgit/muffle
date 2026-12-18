@@ -30,8 +30,9 @@ struct SceneApplication: Equatable, Codable, Sendable {
         }.value
     }
 
-    @MainActor func launch() async throws {
+    @MainActor func launch(whileCurrent: @MainActor () -> Bool) async throws {
         try await launch(defaults: .standard) { url in
+            guard whileCurrent() else { throw CancellationError() }
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.allowsRunningApplicationSubstitution = false
             configuration.promptsUserIfNeeded = false
@@ -56,6 +57,8 @@ struct SceneApplication: Equatable, Codable, Sendable {
         }
         do {
             try await open(url)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             defaults.set(true, forKey: rejectionKey)
             throw Failure.launch

@@ -107,7 +107,8 @@ struct ListenButtons: View {
                     return .handled
                 }
                 .accessibilityAddTraits(.isButton)
-                .accessibilityLabel("Quick Listen for ten seconds")
+                .accessibilityLabel("Quick Listen")
+                .accessibilityHint("Activate for ten seconds, or hold Space while focused.")
                 .accessibilityAction { toggleTimer() }
                 .onDisappear { release() }
             Button(timed ? "Stop" : "10 sec") { toggleTimer() }

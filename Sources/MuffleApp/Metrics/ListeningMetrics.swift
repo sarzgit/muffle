@@ -253,8 +253,8 @@ final class ListeningMetrics {
         recomputePublishedState()
     }
 
-    /// Stops all tracking, detaches every CoreAudio listener, cancels timers and pending saves,
-    /// and flushes any active listening interval before shutdown.
+    /// Stops all tracking, detaches every CoreAudio listener, cancels timers and flushes pending saves,
+    /// and ends any active listening interval before shutdown.
     func stop() {
         guard !stopped else { return }
         // Flush any active interval synchronously before halting.
@@ -277,7 +277,7 @@ final class ListeningMetrics {
         audioMonitor.stop()
         cancelCheckpointTimer()
         cancelBatteryTimers()
-        store?.cancelAllPendingSaves()
+        store?.flushPendingSaves()
         removeSleepWakeObservers()
         recomputePublishedState()
     }

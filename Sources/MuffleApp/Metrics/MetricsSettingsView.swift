@@ -164,6 +164,12 @@ struct MetricsSettingsView: View {
                 disabled: !metrics.isHistorySupported
             )
 
+            if metrics.isHistorySupported {
+                Text("Estimates headphone output on this Mac. Calls and brief pauses can count. Only time totals stay on this Mac.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Theme.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if !metrics.isHistorySupported, let reason = metrics.historySupport.unavailableReason {
                 Text(reason)
                     .font(.system(size: 11))

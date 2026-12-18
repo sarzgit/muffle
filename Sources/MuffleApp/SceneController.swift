@@ -27,6 +27,7 @@ final class SceneController {
     @ObservationIgnored private let feedback = SceneFeedback()
     @ObservationIgnored private var manageWindow: NSWindow?
     @ObservationIgnored private var deviceRevision = 0
+    @ObservationIgnored private var lockRevision = 0
     @ObservationIgnored private var holdID: UUID?
     @ObservationIgnored private var timeout: Task<Void, Never>?
     @ObservationIgnored private var recovery: Task<Bool, Never>?
@@ -55,6 +56,7 @@ final class SceneController {
     }
 
     func start() {
+        watchConfirmation()
         guard !sample else { return }
         model.onDeviceChange = { [weak self] address in
             guard let self else { return }
@@ -80,7 +82,6 @@ final class SceneController {
             return !busy && !locked
         }
         updateShortcuts()
-        watchConfirmation()
     }
 
     private func watchConfirmation() {
@@ -96,6 +97,7 @@ final class SceneController {
     }
 
     func setLocked(_ value: Bool) {
+        if value { lockRevision += 1 }
         locked = value
         if value {
             feedback.hide()
@@ -115,7 +117,13 @@ final class SceneController {
         let prior = library.scenes.first { $0.id == active }
         guard library.save(scenes) else { return false }
         if scenes.first(where: { $0.id == active }) != prior { active = nil }
-        if !sample { updateShortcuts() }
+        if !sample {
+            let ids = Set(scenes.map(\.shortcutID))
+            for key in shortcuts.bindings.keys where key.hasPrefix("scene.") && !ids.contains(key) {
+                shortcuts.clear(key)
+            }
+            updateShortcuts()
+        }
         return true
     }
 
@@ -154,6 +162,7 @@ final class SceneController {
         guard canStart(), scene.valid else { return }
         guard isShortcutMode || library.scenes.contains(scene) else { return }
         let token = deviceRevision
+        let lock = lockRevision
         let glyph = isShortcutMode ? nil : scene.glyph
         applying = scene.id
         active = nil
@@ -161,19 +170,26 @@ final class SceneController {
                       visible: overlay, announce: false)
         Task {
             defer { applying = nil }
-            guard token == deviceRevision, !locked else { feedback.hide(); return }
+            guard token == deviceRevision, lock == lockRevision, !locked else { feedback.hide(); return }
             do {
                 try await model.applyScene(noise: scene.target(current: model.state.noise), preset: scene.preset, dsee: scene.dsee)
-                guard token == deviceRevision, !locked, supported, scene.matches(model.state) else {
+                guard token == deviceRevision, lock == lockRevision, !locked, supported, scene.matches(model.state) else {
                     fail("Settings changed. Check your headphones and try again.")
                     return
                 }
                 if !isShortcutMode { active = scene.id }
                 if !sample, let application = scene.application {
-                    do { try await application.launch() }
-                    catch { fail("Headphones updated. \(error.localizedDescription)"); return }
+                    do {
+                        try await application.launch {
+                            token == deviceRevision && lock == lockRevision && !locked
+                                && supported && scene.matches(model.state)
+                        }
+                    } catch is CancellationError {
+                        fail("Scene interrupted. Check the current settings before opening the app.")
+                        return
+                    } catch { fail("Headphones updated. \(error.localizedDescription)"); return }
                 }
-                guard token == deviceRevision, !locked else { return }
+                guard token == deviceRevision, lock == lockRevision, !locked else { return }
                 feedback.show(scene.name, detail: "Settings applied", glyph: glyph, visible: overlay)
             } catch { fail(error.localizedDescription) }
         }

@@ -74,6 +74,7 @@ struct HistoryView: View {
                 }
 
                 Text(primaryDurationText(device: device, summary: summary, inspectedBar: inspectedBar))
+                    .help("Estimated active output on this Mac, including calls and brief pauses.")
                     .font(.system(size: 24, weight: .medium, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(summary.isEmpty && inspectedBar == nil ? Theme.secondary : Theme.text)
@@ -339,6 +340,10 @@ struct HistoryView: View {
 
     private func batteryCardSubtitle(device: MetricsDeviceRecord?, evaluation: BatteryForecastEvaluation) -> String {
         if let detail = evaluation.detail {
+            if let percent = evaluation.lastPercent {
+                let prefix = "\(percent)% · "
+                if detail.hasPrefix(prefix) { return String(detail.dropFirst(prefix.count)) }
+            }
             return detail
         }
         if device?.batteryEnabled == false {
@@ -374,7 +379,7 @@ struct HistoryView: View {
 
     private func chartAccessibilitySummary(summary: HistorySummary) -> String {
         let totalSpoken = MetricsDurationFormatter.spokenDuration(seconds: summary.totalSeconds)
-        return "Listening history chart, \(summary.rangeLabel), total \(totalSpoken)"
+        return "Estimated listening history chart, \(summary.rangeLabel), total \(totalSpoken)"
     }
 
     private func statusChip(_ text: String, color: Color) -> some View {
