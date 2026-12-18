@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import Security
@@ -91,6 +92,18 @@ final class MetricsStore {
     func batteryURL(for deviceID: String) -> URL {
         io.batteryURL(for: deviceID)
     }
+
+    func protectionError(for kind: MetricsDataKind) -> String? {
+        let url: URL
+        switch kind {
+        case .history(let id): url = historyURL(for: id)
+        case .battery(let id): url = batteryURL(for: id)
+        case .index: url = indexURL
+        }
+        return io.protectionError(for: url)?.localizedDescription
+    }
+
+    var remainingProtectionError: String? { io.protectionError(for: nil)?.localizedDescription }
 
     func clearError() {
         lastError = nil
@@ -391,6 +404,15 @@ private final class StoreIO: @unchecked Sendable {
     // has already been loaded. Even pending writes must respect that discovery.
     private var protectedFiles: [URL: MetricsStoreError] = [:]
 
+    private var trustedDigests: [URL: SHA256.Digest] = [:]
+
+    func protectionError(for url: URL?) -> MetricsStoreError? {
+        queue.sync {
+            if let url { return protectedFiles[url] }
+            return protectedFiles.values.first
+        }
+    }
+
     init(baseDirectory: URL, fileManager: FileManager) {
         self.baseDirectory = baseDirectory
         self.fileManager = fileManager
@@ -680,6 +702,7 @@ private final class StoreIO: @unchecked Sendable {
         }
         if let error = protectedFiles[historyURL(for: deviceID)] { throw error }
         if removeIfEmpty && history.buckets.isEmpty {
+            try validateDestination(historyURL(for: deviceID))
             try removeFileIfPresent(historyURL(for: deviceID), label: "history.json")
             return
         }
@@ -701,6 +724,7 @@ private final class StoreIO: @unchecked Sendable {
         }
         if let error = protectedFiles[batteryURL(for: deviceID)] { throw error }
         if removeIfEmpty && battery.segments.isEmpty && battery.lastReading == nil {
+            try validateDestination(batteryURL(for: deviceID))
             try removeFileIfPresent(batteryURL(for: deviceID), label: "battery.json")
             return
         }
@@ -711,12 +735,10 @@ private final class StoreIO: @unchecked Sendable {
     }
 
     private func removeFileIfPresent(_ url: URL, label: String) throws {
-        guard fileManager.fileExists(atPath: url.path) else { return }
-        do {
-            try fileManager.removeItem(at: url)
-        } catch {
-            throw MetricsStoreError.writeFailed(file: label, reason: error.localizedDescription)
+        if unlink(url.path) != 0 && errno != ENOENT {
+            throw MetricsStoreError.writeFailed(file: label, reason: String(cString: strerror(errno)))
         }
+        trustedDigests[url] = nil
     }
 
     private func ensurePrivateDirectory(_ url: URL) throws {
@@ -742,7 +764,51 @@ private final class StoreIO: @unchecked Sendable {
     ) throws -> T {
         if let error = protectedFiles[url] { throw error }
         do {
-            return try decodeFile(from: url, label: label, supportedVersion: supportedVersion, versionKeyPath: versionKeyPath)
+            let data = try fileBytes(at: url)
+            let file = try decodeFile(data, label: label, supportedVersion: supportedVersion, versionKeyPath: versionKeyPath)
+            trustedDigests[url] = SHA256.hash(data: data)
+            return file
+        } catch let error as MetricsStoreError {
+            protectedFiles[url] = error
+            throw error
+        }
+    }
+
+    private func fileBytes(at url: URL) throws -> Data {
+        do {
+            let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard info.isRegularFile == true, info.isSymbolicLink != true else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            return try Data(contentsOf: url)
+        } catch {
+            throw MetricsStoreError.unreadableFile(file: url.lastPathComponent, reason: error.localizedDescription)
+        }
+    }
+
+    // Called on the I/O queue immediately before automatic replacement or removal.
+    // Revalidate changed bytes even if the file has the same size and modification time.
+    private func validateDestination(_ url: URL) throws {
+        if let error = protectedFiles[url] { throw error }
+        let label = url.lastPathComponent
+        do {
+            var info = stat()
+            if lstat(url.path, &info) != 0 {
+                if errno == ENOENT { return }
+                throw MetricsStoreError.unreadableFile(file: label, reason: String(cString: strerror(errno)))
+            }
+            let data = try fileBytes(at: url)
+            guard trustedDigests[url] != SHA256.hash(data: data) else { return }
+            switch label {
+            case "history.json":
+                let _: HistoryStoreFile = try decodeFile(data, label: label, supportedVersion: HistoryStoreFile.currentSchemaVersion, versionKeyPath: \.schemaVersion)
+            case "battery.json":
+                let _: BatteryStoreFile = try decodeFile(data, label: label, supportedVersion: BatteryStoreFile.currentSchemaVersion, versionKeyPath: \.schemaVersion)
+            case "index.json":
+                let _: MetricsIndexFile = try decodeFile(data, label: label, supportedVersion: MetricsIndexFile.currentSchemaVersion, versionKeyPath: \.schemaVersion)
+            default:
+                throw MetricsStoreError.unreadableFile(file: label, reason: "unknown data type")
+            }
         } catch let error as MetricsStoreError {
             protectedFiles[url] = error
             throw error
@@ -750,18 +816,11 @@ private final class StoreIO: @unchecked Sendable {
     }
 
     private func decodeFile<T: Decodable>(
-        from url: URL,
+        _ data: Data,
         label: String,
         supportedVersion: Int,
         versionKeyPath: KeyPath<T, Int>
     ) throws -> T {
-        let data: Data
-        do {
-            data = try Data(contentsOf: url)
-        } catch {
-            throw MetricsStoreError.unreadableFile(file: label, reason: error.localizedDescription)
-        }
-
         let decoder = makeDecoder()
 
         // Check schema version first so a future version with new fields gives a clear version error.
@@ -842,11 +901,20 @@ private final class StoreIO: @unchecked Sendable {
             throw MetricsStoreError.writeFailed(file: label, reason: writeError)
         }
 
+        if destination != saltURL {
+            do {
+                try validateDestination(destination)
+            } catch {
+                try? fileManager.removeItem(at: tempURL)
+                throw error
+            }
+        }
         if rename(tempURL.path, destination.path) != 0 {
             let reason = String(cString: strerror(errno))
             try? fileManager.removeItem(at: tempURL)
             throw MetricsStoreError.writeFailed(file: label, reason: reason)
         }
+        if destination != saltURL { trustedDigests[destination] = SHA256.hash(data: data) }
     }
 }
 

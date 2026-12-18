@@ -362,6 +362,81 @@ struct MetricsStoreAndPrivacyTests {
         #expect(try store.loadHistory(deviceID: id).buckets.isEmpty)
     }
 
+    @Test("Pending saves preserve replacements before shutdown and when expiry triggers an early flush",
+          arguments: [false, true])
+    func replacementBeforeInspection(expire: Bool) async throws {
+        let dir = try makeTempMetricsDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let clock = FakeMetricsClock()
+        let store = MetricsStore(baseDirectory: dir)
+        let metrics = ListeningMetrics(store: store, clock: clock,
+            audioBackend: FakeCoreAudioBackend(), saveDebounceDelay: .seconds(60))
+        metrics.connect(address: "AA:BB:CC:DD:EE:FF")
+        let id = try #require(metrics.devices.first?.id)
+        metrics.setBatteryEnabled(true, for: id)
+        await metrics.waitForRetentionSweep()
+        try store.saveBattery(BatteryStoreFile(), deviceID: id)
+        try store.saveHistory(HistoryStoreFile(), deviceID: id)
+        let battery = store.batteryURL(for: id)
+        let history = store.historyURL(for: id)
+        let future = Data(#"{"schemaVersion":99,"segments":[]}"#.utf8)
+        let broken = Data("{broken".utf8)
+        try future.write(to: battery, options: .atomic)
+        try broken.write(to: history)
+        metrics.sampleBattery(Battery(percent: 56, charging: false))
+        #expect(metrics.pendingSaveCount == 1)
+        if expire {
+            clock.advanceBoth(seconds: 31 * 86_400)
+            await metrics.enforceRetentionNow()
+            #expect(metrics.pendingSaveCount == 0)
+        }
+        metrics.stop()
+        #expect(try Data(contentsOf: battery) == future)
+        #expect(throws: MetricsStoreError.self) {
+            try store.persistHistorySync(HistoryStoreFile(), deviceID: id, generation: 0, removeIfEmpty: true)
+        }
+        #expect(try Data(contentsOf: history) == broken)
+    }
+
+    @Test("Offline recovery can clear a protected file without clearing its sibling")
+    func offlineRecovery() async throws {
+        let dir = try makeTempMetricsDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = MetricsStore(baseDirectory: dir)
+        let clock = FakeMetricsClock()
+        let id = try store.deviceID(forRawAddress: "AA:BB:CC:DD:EE:FF")
+        let device = MetricsDeviceRecord(id: id, alias: "Headset 1",
+            historyEnabled: false, historyPaused: false, batteryEnabled: true, batteryPaused: false,
+            createdAt: clock.now, lastSeenAt: clock.now)
+        try store.saveIndex(MetricsIndexFile(schemaVersion: 1, nextAliasNumber: 2, devices: [device]))
+        try store.saveHistory(HistoryStoreFile(), deviceID: id)
+        let history = store.historyURL(for: id)
+        let battery = store.batteryURL(for: id)
+        let broken = Data("{broken".utf8)
+        try broken.write(to: history)
+        try Data(#"{"schemaVersion":99,"segments":[]}"#.utf8).write(to: battery)
+        let metrics = ListeningMetrics(store: store, clock: clock,
+            audioBackend: FakeCoreAudioBackend(), saveDebounceDelay: .seconds(60))
+        await metrics.waitForRetentionSweep()
+        #expect(!metrics.isDeviceConnected(id))
+        #expect(metrics.hasHistoryData(for: id))
+        #expect(metrics.hasBatteryData(for: id))
+        metrics.clearBattery(for: id)
+        #expect(!metrics.hasBatteryData(for: id))
+        #expect(!FileManager.default.fileExists(atPath: battery.path))
+        #expect(metrics.hasHistoryData(for: id))
+        #expect(try Data(contentsOf: history) == broken)
+        #expect(metrics.storageError != nil)
+        metrics.clearHistory(for: id)
+        #expect(!metrics.hasHistoryData(for: id))
+        #expect(!FileManager.default.fileExists(atPath: history.path))
+        #expect(metrics.storageError == nil)
+        metrics.connect(address: "AA:BB:CC:DD:EE:FF")
+        metrics.sampleBattery(Battery(percent: 57, charging: false))
+        metrics.stop()
+        #expect(try store.loadBattery(deviceID: id).lastReading?.percent == 57)
+    }
+
     @Test("Retention prunes history older than 12 months and battery segments and lastReading older than 30 days")
     func retentionPruning() {
         let now = Date(timeIntervalSince1970: 1_797_595_200) // 2026-12-18 12:00 UTC

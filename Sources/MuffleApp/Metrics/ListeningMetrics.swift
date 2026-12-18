@@ -447,29 +447,44 @@ final class ListeningMetrics {
     func hasHistoryData(for deviceID: String) -> Bool {
         ensureLoaded(deviceID: deviceID)
         return !(historyTrackers[deviceID]?.snapshotBucketsIncludingActive().isEmpty ?? true)
+            || canClearProtected(.history(deviceID: deviceID))
     }
 
     func hasBatteryData(for deviceID: String) -> Bool {
         ensureLoaded(deviceID: deviceID)
-        return batteryLearners[deviceID]?.hasUnexpiredData ?? false
+        return batteryLearners[deviceID]?.hasUnexpiredData == true
+            || canClearProtected(.battery(deviceID: deviceID))
+    }
+
+    private func canClearProtected(_ kind: MetricsDataKind) -> Bool {
+        protectedFromOverwrite.contains(kind)
+            || (storageError != nil && store?.protectionError(for: kind) != nil)
+    }
+
+    private func clearStoredData(_ kind: MetricsDataKind) -> Bool {
+        guard let store, !isSampleMode else { return true }
+        let priorError = store.protectionError(for: kind)
+        do {
+            switch kind {
+            case .history(let id): try store.clearHistory(deviceID: id)
+            case .battery(let id): try store.clearBattery(deviceID: id)
+            case .index: return false
+            }
+            protectedFromOverwrite.remove(kind)
+            if let priorError, storageError == priorError { storageError = store.remainingProtectionError }
+            return true
+        } catch {
+            storageError = store.lastError ?? error.localizedDescription
+            return false
+        }
     }
 
     /// Cancels pending history saves and clears listening history only for `deviceID`.
     /// Preserves battery data, device opt-in settings, and Scenes.
     func clearHistory(for deviceID: String) {
         let wasActive = (deviceID == connectedDeviceID) && (historyTrackers[deviceID]?.isTrackingActiveInterval ?? false)
-        let kind = MetricsDataKind.history(deviceID: deviceID)
+        guard clearStoredData(.history(deviceID: deviceID)) else { return }
         historyTrackers[deviceID]?.clear()
-        if let store, !isSampleMode {
-            do {
-                try store.clearHistory(deviceID: deviceID)
-                protectedFromOverwrite.remove(kind)
-            } catch {
-                storageError = store.lastError ?? error.localizedDescription
-            }
-        } else {
-            protectedFromOverwrite.remove(kind)
-        }
         if wasActive {
             // Re-anchor active interval from now if still actively playing, with zero backfilled time.
             _ = historyTrackers[deviceID]?.setOutputActive(true)
@@ -480,18 +495,8 @@ final class ListeningMetrics {
     /// Cancels pending battery saves and clears battery samples only for `deviceID`.
     /// Preserves listening history, device opt-in settings, and Scenes.
     func clearBattery(for deviceID: String) {
-        let kind = MetricsDataKind.battery(deviceID: deviceID)
+        guard clearStoredData(.battery(deviceID: deviceID)) else { return }
         batteryLearners[deviceID]?.clear()
-        if let store, !isSampleMode {
-            do {
-                try store.clearBattery(deviceID: deviceID)
-                protectedFromOverwrite.remove(kind)
-            } catch {
-                storageError = store.lastError ?? error.localizedDescription
-            }
-        } else {
-            protectedFromOverwrite.remove(kind)
-        }
         recomputePublishedState()
     }
 
