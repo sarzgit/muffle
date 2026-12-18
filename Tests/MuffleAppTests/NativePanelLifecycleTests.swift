@@ -184,6 +184,20 @@ struct NativePanelLifecycleTests {
         #expect(panel.fittedWindowHeight < 400)
     }
 
+    @Test("Retry text recovers after the hidden connecting state lays it out with no width")
+    func retryAfterConnecting() throws {
+        let button = NativeTextButton(title: "Try again", font: .systemFont(ofSize: 11), color: .labelColor)
+        button.contentInsets = NSEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)
+        let label = try #require(button.subviews.compactMap { $0 as? NSTextField }.first)
+        button.isHidden = true
+        button.layout()
+        button.isHidden = false
+        button.setFrameSize(button.idealSize)
+        button.layout()
+        #expect(label.frame.width >= ceil(label.intrinsicContentSize.width))
+        #expect(button.bounds.contains(label.frame))
+    }
+
     @Test("Disconnected panel actions work with Space and respect disabled state")
     func keyboardActions() throws {
         let button = NativeTextButton(title: "Try again", font: .systemFont(ofSize: 11), color: .labelColor)

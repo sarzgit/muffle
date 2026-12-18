@@ -239,6 +239,7 @@ final class NativeTextButton: ActionBoxView {
     private var iconSide: IconSide
     private var symbolSize: CGFloat
     private var cachedSize: CGSize = .zero
+    private var measuredLabelSize: CGSize = .zero
     var contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0) {
         didSet { applyContent(force: true) }
     }
@@ -297,7 +298,8 @@ final class NativeTextButton: ActionBoxView {
         if force || label.font != currentFont { label.font = currentFont }
         if force || label.textColor != currentColor { label.textColor = currentColor }
         label.sizeToFit()
-        let lw = ceil(label.frame.width)
+        measuredLabelSize = label.frame.size
+        let lw = ceil(measuredLabelSize.width)
         let lh = ceil(label.frame.height)
 
         let iconW: CGFloat
@@ -325,8 +327,9 @@ final class NativeTextButton: ActionBoxView {
 
     override func layout() {
         super.layout()
-        let lw = ceil(label.frame.width)
-        let lh = ceil(label.frame.height)
+        // A hidden button may have been laid out at zero width while connecting.
+        let lw = ceil(measuredLabelSize.width)
+        let lh = ceil(measuredLabelSize.height)
         let iconW: CGFloat = iconView.isHidden ? 0 : ceil(symbolSize + 2)
         let gap: CGFloat = (!iconView.isHidden && lw > 0) ? 4 : 0
         layoutInternal(width: bounds.width, height: bounds.height, lw: lw, lh: lh, iconW: iconW, gap: gap)
