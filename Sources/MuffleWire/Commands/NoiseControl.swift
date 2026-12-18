@@ -6,7 +6,7 @@
 ///     RET     67 <t> 01 <on> <ambient> <focusOnVoice> <level> [<autoAmbient> <sensitivity> on 0x19]
 ///     SET     68 <t> 01 <on> <ambient> <focusOnVoice> <level> [00 00 on 0x19: Muffle always sends Off, Standard]
 ///     NOTIFY  69 <t> ...
-public enum NoiseMode: String, Sendable, CaseIterable {
+public enum NoiseMode: String, Sendable, CaseIterable, Codable {
     case off
     case noiseCancelling
     case ambient
