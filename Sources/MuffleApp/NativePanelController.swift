@@ -138,10 +138,10 @@ final class NativePanelViewController: NSViewController {
             } onChange: { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    watchingDisconnect = false
-                    if !isVisibleOnScreen && !model.isConnected {
-                        releaseConnectedCards()
-                        needsSync = true
+                    self.watchingDisconnect = false
+                    if !self.isVisibleOnScreen && !self.model.isConnected {
+                        self.releaseConnectedCards()
+                        self.needsSync = true
                     }
                 }
             }
