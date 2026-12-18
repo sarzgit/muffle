@@ -10,8 +10,18 @@ import Foundation
 /// - Never backfills gaps across restart, sleep, pause, disconnect, or route loss.
 @MainActor
 final class HistoryTracker {
+    private struct CivilDay: Hashable {
+        let year: Int
+        let month: Int
+        let day: Int
+    }
+
+    private typealias Hours = [HourBucketKey: Double]
+    private typealias Days = [CivilDay: Hours]
+
     private let clock: any MetricsClock
-    private var bucketMap: [HourBucketKey: Double] = [:]
+    /// Buckets partitioned by civil day so today lookups stay proportional to today's hours without stale caching.
+    private var bucketsByDay: Days = [:]
     private var activeStartUptime: Double?
 
     init(clock: any MetricsClock, initialBuckets: [HourBucket] = []) {
@@ -24,24 +34,30 @@ final class HistoryTracker {
     }
 
     var buckets: [HourBucket] {
-        bucketMap
-            .filter { $0.value > 0 }
-            .map { HourBucket(key: $0.key, seconds: min($0.value, HourBucket.maxSecondsPerHour)) }
-            .sorted { $0.key < $1.key }
+        Self.sortedBuckets(bucketsByDay)
+    }
+
+    private static func sortedBuckets(_ days: Days) -> [HourBucket] {
+        var result: [HourBucket] = []
+        for hours in days.values {
+            for (key, seconds) in hours {
+                result.append(HourBucket(key: key, seconds: seconds))
+            }
+        }
+        result.sort { $0.key < $1.key }
+        return result
     }
 
     func load(buckets: [HourBucket]) {
-        activeStartUptime = nil
-        bucketMap.removeAll()
-        for bucket in buckets where bucket.seconds > 0 {
-            let current = bucketMap[bucket.key] ?? 0
-            bucketMap[bucket.key] = min(current + bucket.seconds, HourBucket.maxSecondsPerHour)
+        clear()
+        for bucket in buckets where bucket.isValid() {
+            Self.add(bucket.key, seconds: bucket.seconds, to: &bucketsByDay)
         }
     }
 
     func clear() {
         activeStartUptime = nil
-        bucketMap.removeAll()
+        bucketsByDay.removeAll()
     }
 
     /// Starts or continues an active audio output interval.
@@ -88,66 +104,65 @@ final class HistoryTracker {
     /// Prunes buckets older than 12 months relative to `clock.now`.
     @discardableResult
     func pruneExpired() -> Bool {
-        let before = bucketMap.count
+        let now = clock.now
         let calendar = HistoryAggregator.gregorianCalendar(timeZone: clock.timeZone)
-        let kept = MetricsStore.pruneHistoryBuckets(buckets, relativeTo: clock.now, calendar: calendar)
-        if kept.count == before { return false }
-        bucketMap = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.seconds) })
-        return true
+        let cutoff = MetricsStore.historyCutoff(relativeTo: now, calendar: calendar)
+        var changed = false
+        for day in Array(bucketsByDay.keys) {
+            guard let hours = bucketsByDay[day] else { continue }
+            let kept = hours.filter { HourBucket(key: $0.key, seconds: $0.value).isValid(endingOnOrAfter: cutoff) }
+            guard kept.count != hours.count else { continue }
+            bucketsByDay[day] = kept.isEmpty ? nil : kept
+            changed = true
+        }
+        return changed
     }
 
-    /// Returns total listening seconds for today (including any live unflushed monotonic seconds).
+    /// Merge live time into a copy of today's hours only. Offsets remain distinct on repeated hours.
     func todayTotalSeconds() -> Double {
         let now = clock.now
-        let tz = clock.timeZone
-        let cal = HistoryAggregator.gregorianCalendar(timeZone: tz)
-        let comps = cal.dateComponents([.year, .month, .day], from: now)
-        guard let y = comps.year, let m = comps.month, let d = comps.day else { return 0 }
-
-        var todayMap: [HourBucketKey: Double] = [:]
-        for (key, seconds) in bucketMap where key.year == y && key.month == m && key.day == d && seconds > 0 {
-            guard key.utcStartEpochSeconds != nil else { continue }
-            todayMap[key] = min(seconds, HourBucket.maxSecondsPerHour)
-        }
-        if let startUptime = activeStartUptime {
-            let delta = max(0, clock.monotonicSeconds - startUptime)
-            if delta > 0 {
-                Self.accumulate(duration: delta, endingAt: now, timeZone: tz, into: &todayMap)
+        let zone = clock.timeZone
+        let calendar = HistoryAggregator.gregorianCalendar(timeZone: zone)
+        let date = calendar.dateComponents([.year, .month, .day], from: now)
+        guard let year = date.year, let month = date.month, let day = date.day else { return 0 }
+        let today = CivilDay(year: year, month: month, day: day)
+        var hours = bucketsByDay[today] ?? [:]
+        if let start = activeStartUptime {
+            Self.accumulate(duration: clock.monotonicSeconds - start, endingAt: now, timeZone: zone) { key, slice in
+                guard key.year == year, key.month == month, key.day == day else { return }
+                Self.merge(key, seconds: slice, into: &hours)
             }
         }
-        var total = 0.0
-        for (key, seconds) in todayMap where key.year == y && key.month == m && key.day == d && seconds > 0 {
-            total += min(seconds, HourBucket.maxSecondsPerHour)
-        }
-        return total
+        return hours.values.reduce(0, +)
     }
 
-    /// Produces a read-only bucket list including the live unflushed active slice without mutating state.
+    /// Include live time without moving the checkpoint or modifying stored hours.
     func snapshotBucketsIncludingActive() -> [HourBucket] {
-        let calendar = HistoryAggregator.gregorianCalendar(timeZone: clock.timeZone)
-        guard let startUptime = activeStartUptime else {
-            return MetricsStore.pruneHistoryBuckets(buckets, relativeTo: clock.now, calendar: calendar)
+        let now = clock.now
+        let zone = clock.timeZone
+        var snapshot = bucketsByDay
+        if let start = activeStartUptime {
+            Self.accumulate(duration: clock.monotonicSeconds - start, endingAt: now, timeZone: zone) { key, slice in
+                Self.add(key, seconds: slice, to: &snapshot)
+            }
         }
-        let delta = max(0, clock.monotonicSeconds - startUptime)
-        guard delta > 0 else {
-            return MetricsStore.pruneHistoryBuckets(buckets, relativeTo: clock.now, calendar: calendar)
-        }
-        var tempMap = bucketMap
-        Self.accumulate(
-            duration: delta,
-            endingAt: clock.now,
-            timeZone: clock.timeZone,
-            into: &tempMap
-        )
-        let combined = tempMap
-            .filter { $0.value > 0 }
-            .map { HourBucket(key: $0.key, seconds: min($0.value, HourBucket.maxSecondsPerHour)) }
-            .sorted { $0.key < $1.key }
-        return MetricsStore.pruneHistoryBuckets(combined, relativeTo: clock.now, calendar: calendar)
+        let calendar = HistoryAggregator.gregorianCalendar(timeZone: zone)
+        return MetricsStore.pruneHistoryBuckets(Self.sortedBuckets(snapshot), relativeTo: now, calendar: calendar)
+    }
+
+    private static func merge(_ key: HourBucketKey, seconds: Double, into hours: inout Hours) {
+        hours[key] = min((hours[key] ?? 0) + seconds, HourBucket.maxSecondsPerHour)
+    }
+
+    private static func add(_ key: HourBucketKey, seconds: Double, to days: inout Days) {
+        let day = CivilDay(year: key.year, month: key.month, day: key.day)
+        merge(key, seconds: seconds, into: &days[day, default: [:]])
     }
 
     private func recordMonotonicDuration(_ duration: Double, endingAt wallEnd: Date, timeZone: TimeZone) {
-        Self.accumulate(duration: duration, endingAt: wallEnd, timeZone: timeZone, into: &bucketMap)
+        Self.accumulate(duration: duration, endingAt: wallEnd, timeZone: timeZone) { key, slice in
+            Self.add(key, seconds: slice, to: &bucketsByDay)
+        }
     }
 
     /// Splits a monotonic duration ending at `wallEnd` into offset-aware local hour buckets.
@@ -156,6 +171,17 @@ final class HistoryTracker {
         endingAt wallEnd: Date,
         timeZone: TimeZone,
         into map: inout [HourBucketKey: Double]
+    ) {
+        accumulate(duration: duration, endingAt: wallEnd, timeZone: timeZone) { key, slice in
+            merge(key, seconds: slice, into: &map)
+        }
+    }
+
+    private static func accumulate(
+        duration: Double,
+        endingAt wallEnd: Date,
+        timeZone: TimeZone,
+        apply: (HourBucketKey, Double) -> Void
     ) {
         guard duration > 0, duration.isFinite else { return }
         var cursor = wallEnd.addingTimeInterval(-duration)
@@ -196,7 +222,7 @@ final class HistoryTracker {
 
             let remaining = endEpoch - cursor.timeIntervalSince1970
             let slice = min(step, remaining)
-            guard slice > 0 else { break }
+            guard slice > 0, slice.isFinite else { break }
 
             let key = HourBucketKey(
                 year: year,
@@ -205,8 +231,9 @@ final class HistoryTracker {
                 hour: hour,
                 utcOffsetSeconds: offset
             )
-            let updated = (map[key] ?? 0) + slice
-            map[key] = min(updated, HourBucket.maxSecondsPerHour)
+            if key.utcStartEpochSeconds != nil {
+                apply(key, slice)
+            }
 
             cursor = cursor.addingTimeInterval(slice)
         }

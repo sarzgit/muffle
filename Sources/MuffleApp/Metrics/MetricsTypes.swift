@@ -145,8 +145,8 @@ struct HourBucketKey: Codable, Hashable, Comparable, Sendable {
     }
 
     static func < (lhs: HourBucketKey, rhs: HourBucketKey) -> Bool {
-        let lhsDate = lhs.utcStartEpochSeconds ?? 0
-        let rhsDate = rhs.utcStartEpochSeconds ?? 0
+        let lhsDate = lhs.utcStartEpochSeconds ?? -.infinity
+        let rhsDate = rhs.utcStartEpochSeconds ?? -.infinity
         if lhsDate != rhsDate { return lhsDate < rhsDate }
         return (lhs.year, lhs.month, lhs.day, lhs.hour, lhs.utcOffsetSeconds)
             < (rhs.year, rhs.month, rhs.day, rhs.hour, rhs.utcOffsetSeconds)
@@ -159,6 +159,13 @@ struct HourBucket: Codable, Equatable, Sendable {
     var seconds: Double
 
     static let maxSecondsPerHour: Double = 3600.0
+
+    /// A bucket straddling the retention boundary still belongs in history.
+    func isValid(endingOnOrAfter cutoff: Date? = nil) -> Bool {
+        guard seconds.isFinite, seconds > 0, let start = key.utcStartEpochSeconds else { return false }
+        guard let cutoff else { return true }
+        return start + Self.maxSecondsPerHour >= cutoff.timeIntervalSince1970
+    }
 }
 
 enum HistoryPeriod: String, CaseIterable, Identifiable, Sendable {

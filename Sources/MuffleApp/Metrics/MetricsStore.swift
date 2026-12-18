@@ -333,15 +333,13 @@ final class MetricsStore {
 
     // MARK: - Retention Pruning
 
+    nonisolated static func historyCutoff(relativeTo now: Date, calendar: Calendar) -> Date? {
+        calendar.date(byAdding: .month, value: -12, to: now)
+    }
+
     nonisolated static func pruneHistoryBuckets(_ buckets: [HourBucket], relativeTo now: Date, calendar: Calendar = Calendar(identifier: .gregorian)) -> [HourBucket] {
-        guard let cutoff = calendar.date(byAdding: .month, value: -12, to: now) else {
-            return buckets
-        }
-        return buckets.filter { bucket in
-            guard let start = bucket.key.utcStartDate else { return false }
-            // Keep any bucket whose hour end is at or after the 12-month cutoff.
-            return start.addingTimeInterval(HourBucket.maxSecondsPerHour) >= cutoff && bucket.seconds > 0
-        }
+        let cutoff = historyCutoff(relativeTo: now, calendar: calendar)
+        return buckets.filter { $0.isValid(endingOnOrAfter: cutoff) }
     }
 
     nonisolated static func pruneHistoryFile(
