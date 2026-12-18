@@ -45,13 +45,13 @@ final class SceneController {
     private static let interrupted = "QuickListenInterrupted.v1"
 
     init(model: HeadsetModel, sample: Bool = false, shortcuts: ShortcutCenter = ShortcutCenter(),
-         markerDefaults: UserDefaults? = nil) {
+         markerDefaults: UserDefaults? = nil, sampleMetrics: ListeningMetrics? = nil) {
         self.shortcuts = shortcuts
         self.markerDefaults = sample ? markerDefaults : .standard
         self.model = model
         self.sample = sample
         library = SceneLibrary(file: sample ? nil : SceneLibrary.location)
-        metrics = ListeningMetrics(sample: sample)
+        metrics = sample ? (sampleMetrics ?? ListeningMetrics(sample: true)) : ListeningMetrics()
         overlay = sample || UserDefaults.standard.object(forKey: "SceneOverlay") as? Bool ?? true
         if self.markerDefaults?.bool(forKey: Self.interrupted) == true {
             actionIssue = "Quick Listen was interrupted. Check the noise setting before continuing."

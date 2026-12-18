@@ -110,6 +110,10 @@ final class NativePanelViewController: NSViewController {
         isVisibleOnScreen = true
         if needsSync || !observationArmed {
             armObservationAndSync(resizeWindow: true)
+        } else if historyView != nil || fittedWindowHeight != min(naturalHeight, size.available) + titlebarSpacer {
+            // Refresh calendar data and apply a new display cap before the first frame.
+            // Screen observation alone schedules its callback after reopening.
+            syncNow(resizeWindow: true)
         }
     }
 
@@ -120,13 +124,12 @@ final class NativePanelViewController: NSViewController {
     func handleWindowClose() {
         isVisibleOnScreen = false
         titlebarView?.setActive(false)
-        headerCard?.closePopover()
-        noiseCard?.cancelPendingSend()
-        eqCard?.dropPendingEdit()
-        quickListenRow?.releaseIfNeeded()
-        if !model.isConnected {
+        if model.isConnected {
+            cancelControlInteractions()
+        } else {
             releaseConnectedCards()
-        } else if hasMountedConnectedCards && !watchingDisconnect {
+        }
+        if hasMountedConnectedCards && !watchingDisconnect {
             // Display observation stops after the first hidden update. Keep listening
             // for a disconnect without laying out or polling the closed panel.
             watchingDisconnect = true
@@ -148,21 +151,25 @@ final class NativePanelViewController: NSViewController {
         }
     }
 
-    private func releaseConnectedCards() {
+    private func cancelControlInteractions() {
         headerCard?.closePopover()
+        noiseCard?.cancelPendingSend()
+        eqCard?.dropPendingEdit()
+        quickListenRow?.releaseIfNeeded()
+    }
+
+    private func releaseConnectedCards() {
+        cancelControlInteractions()
         headerCard?.removeFromSuperview()
         headerCard = nil
         sceneCard?.removeFromSuperview()
         sceneCard = nil
-        noiseCard?.cancelPendingSend()
         noiseCard?.removeFromSuperview()
         noiseCard = nil
-        eqCard?.dropPendingEdit()
         eqCard?.removeFromSuperview()
         eqCard = nil
         dseeCard?.removeFromSuperview()
         dseeCard = nil
-        quickListenRow?.releaseIfNeeded()
         quickListenRow?.removeFromSuperview()
         quickListenRow = nil
     }
@@ -314,12 +321,13 @@ final class NativePanelViewController: NSViewController {
         let busy = controller.busy
         let controlRev = model.controlRevision
         let availableHeight = size.available
-        _ = controller.metrics.dataRevision
+        if showHistory { _ = controller.metrics.dataRevision }
 
         var y = pad
 
         if showHistory {
             if !isConnected { releaseConnectedCards() }
+            else if historyView == nil { cancelControlInteractions() }
             setHidden(headerCard, true)
             setHidden(sceneCard, true)
             setHidden(noiseCard, true)
@@ -335,6 +343,9 @@ final class NativePanelViewController: NSViewController {
             } else {
                 let created = NativeHistoryPanelView(metrics: controller.metrics) { [weak self] in
                     self?.controller.showHistory = false
+                }
+                created.onPeriodChange = { [weak self] in
+                    self?.syncNow(resizeWindow: true)
                 }
                 contentStack.addSubview(created)
                 historyView = created
@@ -634,7 +645,11 @@ private final class WindowCloseDotView: FlippedView {
     }
 
     func setWindowActive(_ isActive: Bool) {
-        guard active != isActive else { return }
+        guard active != isActive || (!isActive && (hovered || pressed)) else { return }
+        if !isActive {
+            hovered = false
+            pressed = false
+        }
         active = isActive
         updateAppearance()
     }
@@ -1392,6 +1407,9 @@ private final class NativeNoiseCard: FieldCardView {
         sendTask?.cancel()
         sendTask = nil
         dragging = false
+        level = Double(currentNoise.ambientLevel)
+        slider?.cancelDrag(restoring: level)
+        levelLabel?.stringValue = String(currentNoise.ambientLevel)
     }
 
     private func selectMode(_ mode: NoiseMode) {

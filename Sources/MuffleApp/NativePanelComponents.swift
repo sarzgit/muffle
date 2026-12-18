@@ -524,6 +524,11 @@ final class NativeAmbientSlider: FlippedView {
         layer?.addSublayer(thumbLayer)
     }
 
+    func cancelDrag(restoring level: Double) {
+        dragging = false
+        setValue(level)
+    }
+
     func setValue(_ newValue: Double) {
         let clamped = min(max(newValue, minVal), maxVal)
         guard abs(clamped - value) > 0.001 else { return }
@@ -803,12 +808,15 @@ final class NativeEqualizerGraphView: FlippedView {
     // MARK: - Pointer Drag
 
     override func mouseDown(with event: NSEvent) {
-        guard isEnabled else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        guard isEnabled, bounds.contains(point), point.y < graphHeight else { return }
+        commitTask?.cancel()
+        commitTask = nil
         handleDrag(event)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard isEnabled else { return }
+        guard isEnabled, active != nil else { return }
         handleDrag(event)
     }
 
@@ -1118,6 +1126,7 @@ private final class QuickListenHoldView: FlippedView {
 final class NativeHistoryPanelView: FlippedView {
     private let metrics: ListeningMetrics
     private let onBack: () -> Void
+    var onPeriodChange: (() -> Void)?
     private var period: HistoryPeriod = .week
     private var selectedBarIndex: Int?
     private var hoveredBarIndex: Int?
@@ -1228,10 +1237,9 @@ final class NativeHistoryPanelView: FlippedView {
     @objc private func backPressed() { onBack() }
 
     @objc private func devicePicked() {
-        let idx = deviceMenu.indexOfSelectedItem
-        if metrics.devices.indices.contains(idx) {
-            metrics.selectedDeviceID = metrics.devices[idx].id
-        }
+        guard let id = deviceMenu.selectedItem?.representedObject as? String,
+              metrics.devices.contains(where: { $0.id == id }) else { return }
+        metrics.selectedDeviceID = id
     }
 
     private func selectPeriod(_ next: HistoryPeriod) {
@@ -1239,8 +1247,7 @@ final class NativeHistoryPanelView: FlippedView {
         period = next
         selectedBarIndex = nil
         hoveredBarIndex = nil
-        syncAndLayout(width: bounds.width > 0 ? bounds.width : 296)
-        superview?.needsLayout = true
+        onPeriodChange?()
     }
 
     @discardableResult
@@ -1261,13 +1268,23 @@ final class NativeHistoryPanelView: FlippedView {
         deviceMenu.isHidden = !multiDevice
         if multiDevice, let device {
             deviceMenu.removeAllItems()
+            // NSPopUpButton collapses duplicate titles. Preserve device identity
+            // even for older indexes with two headsets named alike.
+            let aliases = Dictionary(grouping: metrics.devices, by: \.alias)
             for item in metrics.devices {
-                deviceMenu.addItem(withTitle: item.alias)
+                var title = item.alias
+                if let matches = aliases[item.alias], matches.count > 1,
+                   let index = matches.firstIndex(where: { $0.id == item.id }) {
+                    title += " (\(index + 1))"
+                }
+                let entry = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                entry.representedObject = item.id
+                deviceMenu.menu?.addItem(entry)
+                if item.id == device.id {
+                    deviceMenu.select(entry)
+                    deviceMenu.setAccessibilityLabel("Headset, \(title)")
+                }
             }
-            if let idx = metrics.devices.firstIndex(where: { $0.id == device.id }) {
-                deviceMenu.selectItem(at: idx)
-            }
-            deviceMenu.setAccessibilityLabel("Headset, \(device.alias)")
         }
         pausedChip.isHidden = !(device?.historyPaused == true)
 
@@ -1412,7 +1429,6 @@ final class NativeHistoryPanelView: FlippedView {
             totalY += errSz.height
         }
 
-        frame = NSRect(x: 0, y: 0, width: width, height: totalY)
         return totalY
     }
 
@@ -1504,6 +1520,7 @@ private final class NativeHistoryChartView: FlippedView {
     private let baselineLayer = CALayer()
     private var barLayers: [CALayer] = []
     private var tickLabels: [NSTextField] = []
+    private var barButtons: [HistoryBarButton] = []
     private var trackingAreaRef: NSTrackingArea?
 
     override var acceptsFirstResponder: Bool { true }
@@ -1535,9 +1552,18 @@ private final class NativeHistoryChartView: FlippedView {
         if countChanged {
             for b in barLayers { b.removeFromSuperlayer() }
             for t in tickLabels { t.removeFromSuperview() }
+            for button in barButtons { button.removeFromSuperview() }
             barLayers.removeAll()
             tickLabels.removeAll()
-            for _ in summary.bars {
+            barButtons.removeAll()
+            for index in summary.bars.indices {
+                let button = HistoryBarButton()
+                button.setAccessibilityElement(true)
+                button.setAccessibilityRole(.button)
+                button.press = { [weak self] in self?.selectBar(index) }
+                addSubview(button)
+                barButtons.append(button)
+
                 let l = CALayer()
                 l.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
                 l.cornerRadius = 3
@@ -1549,6 +1575,12 @@ private final class NativeHistoryChartView: FlippedView {
                 addSubview(tf)
                 tickLabels.append(tf)
             }
+        }
+        for (index, bar) in summary.bars.enumerated() {
+            let button = barButtons[index]
+            button.setAccessibilityLabel(bar.detailLabel)
+            button.setAccessibilityValue(MetricsDurationFormatter.spokenDuration(seconds: bar.seconds))
+            button.setAccessibilitySelected(index == selectedIndex)
         }
         layoutBars()
     }
@@ -1586,6 +1618,7 @@ private final class NativeHistoryChartView: FlippedView {
                 barLayers[i].backgroundColor = Theme.nsAccent.cgColor
             }
 
+            barButtons[i].frame = NSRect(x: x, y: 0, width: barW, height: chartHeight)
             tickLabels[i].font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
             tickLabels[i].stringValue = bar.tickLabel
             tickLabels[i].textColor = highlighted ? Theme.nsText : Theme.nsSecondary
@@ -1625,7 +1658,12 @@ private final class NativeHistoryChartView: FlippedView {
 
     override func mouseUp(with event: NSEvent) {
         guard let idx = barIndex(at: convert(event.locationInWindow, from: nil)) else { return }
-        onSelect?(selectedIndex == idx ? nil : idx)
+        selectBar(idx)
+    }
+
+    private func selectBar(_ index: Int) {
+        guard summary?.bars.indices.contains(index) == true else { return }
+        onSelect?(selectedIndex == index ? nil : index)
     }
 
     override func becomeFirstResponder() -> Bool {
@@ -1652,5 +1690,20 @@ private final class NativeHistoryChartView: FlippedView {
         default:
             super.keyDown(with: event)
         }
+    }
+}
+
+/// Expose the full chart column, including zero-duration bars, to VoiceOver.
+/// The chart itself handles mouse input and arrow-key navigation.
+@MainActor
+private final class HistoryBarButton: NSView {
+    var press: (() -> Void)?
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard let press, !isHiddenOrHasHiddenAncestor else { return false }
+        press()
+        return true
     }
 }

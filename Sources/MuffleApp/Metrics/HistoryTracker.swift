@@ -106,6 +106,7 @@ final class HistoryTracker {
 
         var todayMap: [HourBucketKey: Double] = [:]
         for (key, seconds) in bucketMap where key.year == y && key.month == m && key.day == d && seconds > 0 {
+            guard key.utcStartEpochSeconds != nil else { continue }
             todayMap[key] = min(seconds, HourBucket.maxSecondsPerHour)
         }
         if let startUptime = activeStartUptime {

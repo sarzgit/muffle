@@ -9,6 +9,19 @@ struct MetricsHistoryAndAudioTests {
 
     // MARK: - Calendar, Midnight, DST, Travel, and Monotonic Clock Tests
 
+    @Test("The panel total and History ignore identical malformed hours and offsets")
+    func invalidTodayBuckets() throws {
+        let now = try #require(ISO8601DateFormatter().date(from: "2026-12-18T12:00:00Z"))
+        let clock = FakeMetricsClock(now: now)
+        let buckets = [(11, 0), (24, 0), (-1, 0), (12, Int.max), (10, Int.min)].map { hour, offset in
+            HourBucket(key: HourBucketKey(year: 2026, month: 12, day: 18, hour: hour, utcOffsetSeconds: offset),
+                       seconds: 600)
+        }
+        let tracker = HistoryTracker(clock: clock, initialBuckets: buckets)
+        #expect(tracker.todayTotalSeconds() == 600)
+        #expect(tracker.snapshotBucketsIncludingActive().map(\.seconds) == [600])
+    }
+
     @Test("History rejects malformed persisted dates and offsets before UTC arithmetic")
     func malformedBucketDates() throws {
         let valid = HourBucketKey(year: 2024, month: 2, day: 29, hour: 12, utcOffsetSeconds: 19_800)
