@@ -189,6 +189,9 @@ struct NativePanelInteractionTests {
             $0.accessibilityLabel()?.hasPrefix("Estimated listening history chart") == true
         })
         try #require(!chart.isHidden)
+        let bar = try chart.button("08:00-12:00")
+        try #require(bar.accessibilityPerformPress())
+        try #require(bar.isAccessibilitySelected())
         panel.handleWindowClose()
         clock.advanceBoth(seconds: 86_400)
         panel.prepareForDisplay()
@@ -196,17 +199,26 @@ struct NativePanelInteractionTests {
         let summary = controller.metrics.historySummary(for: .day)
         try #require(summary.isEmpty)
         #expect(chart.isHidden)
+        #expect(!bar.isAccessibilitySelected())
+        let readout = panel.view.descendants.compactMap { $0 as? NSTextField }
+            .filter { !$0.isHiddenOrHasHiddenAncestor }.map(\.stringValue)
+        #expect(readout.contains(summary.rangeLabel.uppercased()))
+        #expect(readout.contains("No history"))
+        #expect(!readout.contains("Total No history"))
         #expect(chart.accessibilityLabel()?.contains(summary.rangeLabel) == true)
     }
 
-    @Test("History preserves separate selections for identical saved headset names")
-    func sameNameDevices() throws {
+    @Test("History preserves separate selections for identical saved headset names",
+          arguments: [false, true])
+    func sameNameDevices(existingSuffix: Bool) throws {
         let dir = try makeTempMetricsDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = MetricsStore(baseDirectory: dir)
         let clock = FakeMetricsClock()
-        let records = try ["first", "second"].map { name in
-            MetricsDeviceRecord(id: try store.deviceID(forRawAddress: name), alias: "WH-1000XM6",
+        var aliases = ["WH-1000XM6", "WH-1000XM6"]
+        if existingSuffix { aliases.append("WH-1000XM6 (2)") }
+        let records = try aliases.enumerated().map { index, alias in
+            MetricsDeviceRecord(id: try store.deviceID(forRawAddress: "headset-\(index)"), alias: alias,
                 historyEnabled: true, historyPaused: false, batteryEnabled: false, batteryPaused: false,
                 createdAt: clock.now, lastSeenAt: clock.now)
         }
@@ -216,15 +228,21 @@ struct NativePanelInteractionTests {
         let history = NativeHistoryPanelView(metrics: metrics, onBack: {})
         history.syncAndLayout(width: 296)
         let menu = try #require(history.descendants.compactMap { $0 as? NSPopUpButton }.first)
-        try #require(menu.numberOfItems == 2)
-        #expect(Set(menu.itemTitles).count == 2)
-        for index in [1, 0] {
+        try #require(menu.numberOfItems == records.count)
+        let titles = menu.itemTitles
+        #expect(Set(titles).count == records.count)
+        #expect(titles[0] == aliases[0])
+        if existingSuffix { #expect(titles[2] == aliases[2]) }
+        for index in records.indices.reversed() {
             menu.selectItem(at: index)
             try #require(menu.sendAction(menu.action, to: menu.target))
             #expect(metrics.selectedDeviceID == records[index].id)
             history.syncAndLayout(width: 296)
             #expect(menu.indexOfSelectedItem == index)
+            #expect(menu.itemTitles == titles)
+            #expect(menu.accessibilityLabel() == "Headset, \(titles[index])")
         }
+        #expect(metrics.devices.map(\.alias) == aliases)
     }
 
     @Test("A different screen height is applied synchronously before showing the window")

@@ -1268,14 +1268,20 @@ final class NativeHistoryPanelView: FlippedView {
         deviceMenu.isHidden = !multiDevice
         if multiDevice, let device {
             deviceMenu.removeAllItems()
-            // NSPopUpButton collapses duplicate titles. Preserve device identity
-            // even for older indexes with two headsets named alike.
-            let aliases = Dictionary(grouping: metrics.devices, by: \.alias)
+            // Reserve every saved name before numbering duplicates, including
+            // names that already have a suffix. Never rename a stored device.
+            var reserved = Set(metrics.devices.map(\.alias))
+            var nextSuffix: [String: Int] = [:]
             for item in metrics.devices {
                 var title = item.alias
-                if let matches = aliases[item.alias], matches.count > 1,
-                   let index = matches.firstIndex(where: { $0.id == item.id }) {
-                    title += " (\(index + 1))"
+                if var suffix = nextSuffix[item.alias] {
+                    repeat {
+                        title = "\(item.alias) (\(suffix))"
+                        suffix += 1
+                    } while !reserved.insert(title).inserted
+                    nextSuffix[item.alias] = suffix
+                } else {
+                    nextSuffix[item.alias] = 2
                 }
                 let entry = NSMenuItem(title: title, action: nil, keyEquivalent: "")
                 entry.representedObject = item.id
@@ -1448,6 +1454,10 @@ final class NativeHistoryPanelView: FlippedView {
     }
 
     private func updateReadoutAndChart(device: MetricsDeviceRecord?, summary: HistorySummary) {
+        if summary.isEmpty {
+            selectedBarIndex = nil
+            hoveredBarIndex = nil
+        }
         let activeBarIndex = selectedBarIndex ?? hoveredBarIndex
         let inspectedBar: HistoryBarItem? = activeBarIndex.flatMap { summary.bars.indices.contains($0) ? summary.bars[$0] : nil }
 
