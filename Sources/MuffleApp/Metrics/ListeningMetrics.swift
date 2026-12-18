@@ -551,7 +551,7 @@ final class ListeningMetrics {
 
     /// Re-evaluates staleness and labels against the current clock (useful on panel open and in tests).
     func refreshDisplayState() {
-        recomputePublishedState()
+        recomputePublishedState(forceRevision: false)
     }
 
     /// Enforces 12-month history and 30-day battery (including lastReading) retention on disk
@@ -754,11 +754,10 @@ final class ListeningMetrics {
         batteryFreshnessTask = nil
     }
 
-    private func recomputePublishedState() {
-        dataRevision &+= 1
-
+    private func recomputePublishedState(forceRevision: Bool = true) {
         // 1. Today label for the panel row.
         let historyDeviceID = connectedDeviceID ?? selectedDeviceID ?? devices.first?.id
+        let nextToday: String
         if let id = historyDeviceID,
            let device = deviceRecord(for: id),
            historySupport.isSupported,
@@ -767,16 +766,33 @@ final class ListeningMetrics {
         {
             ensureLoaded(deviceID: id)
             let seconds = historyTrackers[id]?.todayTotalSeconds() ?? 0
-            todayLabel = MetricsDurationFormatter.shortDuration(seconds: seconds, showZero: false)
+            nextToday = MetricsDurationFormatter.shortDuration(seconds: seconds, showZero: false)
         } else {
-            todayLabel = ""
+            nextToday = ""
         }
 
         // 2. Battery label & detail for the panel header and HistoryView card.
         let evaluation = evaluateBattery(for: connectedDeviceID ?? selectedDeviceID ?? devices.first?.id)
-        lastBatteryEvaluation = evaluation
-        batteryLabel = evaluation.label
-        batteryDetail = evaluation.detail
+        var changed = false
+        if todayLabel != nextToday {
+            todayLabel = nextToday
+            changed = true
+        }
+        if lastBatteryEvaluation != evaluation {
+            lastBatteryEvaluation = evaluation
+            changed = true
+        }
+        if batteryLabel != evaluation.label {
+            batteryLabel = evaluation.label
+            changed = true
+        }
+        if batteryDetail != evaluation.detail {
+            batteryDetail = evaluation.detail
+            changed = true
+        }
+        if forceRevision || changed {
+            dataRevision &+= 1
+        }
     }
 
     // MARK: - Persistence Wiring

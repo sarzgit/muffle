@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Technical Minimalism, dark: flat charcoal fields, fine rules, monospaced readouts, one blue accent.
@@ -11,6 +12,16 @@ enum Theme {
     static let accent = Color(red: 0.420, green: 0.596, blue: 0.890)       // muted blue
     static let warning = Color(red: 0.902, green: 0.655, blue: 0.341)
     static let critical = Color(red: 0.898, green: 0.392, blue: 0.369)
+
+    static let nsGround = NSColor(srgbRed: 0.090, green: 0.094, blue: 0.102, alpha: 1)
+    static let nsField = NSColor(srgbRed: 0.129, green: 0.133, blue: 0.145, alpha: 1)
+    static let nsFieldRaised = NSColor(srgbRed: 0.173, green: 0.180, blue: 0.196, alpha: 1)
+    static let nsRule = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.08)
+    static let nsText = NSColor(srgbRed: 0.925, green: 0.929, blue: 0.937, alpha: 1)
+    static let nsSecondary = NSColor(srgbRed: 0.600, green: 0.616, blue: 0.651, alpha: 1)
+    static let nsAccent = NSColor(srgbRed: 0.420, green: 0.596, blue: 0.890, alpha: 1)
+    static let nsWarning = NSColor(srgbRed: 0.902, green: 0.655, blue: 0.341, alpha: 1)
+    static let nsCritical = NSColor(srgbRed: 0.898, green: 0.392, blue: 0.369, alpha: 1)
 
     static let radius: CGFloat = 8
     static let gutter: CGFloat = 12

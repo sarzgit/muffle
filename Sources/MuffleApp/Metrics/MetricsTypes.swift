@@ -114,24 +114,37 @@ struct HourBucketKey: Codable, Hashable, Comparable, Sendable {
     var utcOffsetSeconds: Int
 
     var utcStartDate: Date? {
-        guard let tz = TimeZone(secondsFromGMT: utcOffsetSeconds) else { return nil }
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = tz
-        let components = DateComponents(
-            timeZone: tz,
-            year: year,
-            month: month,
-            day: day,
-            hour: hour,
-            minute: 0,
-            second: 0
-        )
-        return cal.date(from: components)
+        utcStartEpochSeconds.map(Date.init(timeIntervalSince1970:))
+    }
+
+    /// Pure integer proleptic Gregorian civil-date conversion; avoids allocating Calendar/TimeZone per key.
+    var utcStartEpochSeconds: Double? {
+        guard abs(utcOffsetSeconds) <= 18 * 3600,
+              (1...12).contains(month),
+              (0...23).contains(hour) else { return nil }
+        let maxDay: Int
+        switch month {
+        case 2:
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+            maxDay = leap ? 29 : 28
+        case 4, 6, 9, 11:
+            maxDay = 30
+        default:
+            maxDay = 31
+        }
+        guard (1...maxDay).contains(day) else { return nil }
+        let y = month <= 2 ? year - 1 : year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = era * 146_097 + doe - 719_468
+        return Double(days) * 86_400.0 + Double(hour) * 3600.0 - Double(utcOffsetSeconds)
     }
 
     static func < (lhs: HourBucketKey, rhs: HourBucketKey) -> Bool {
-        let lhsDate = lhs.utcStartDate?.timeIntervalSince1970 ?? 0
-        let rhsDate = rhs.utcStartDate?.timeIntervalSince1970 ?? 0
+        let lhsDate = lhs.utcStartEpochSeconds ?? 0
+        let rhsDate = rhs.utcStartEpochSeconds ?? 0
         if lhsDate != rhsDate { return lhsDate < rhsDate }
         return (lhs.year, lhs.month, lhs.day, lhs.hour, lhs.utcOffsetSeconds)
             < (rhs.year, rhs.month, rhs.day, rhs.hour, rhs.utcOffsetSeconds)

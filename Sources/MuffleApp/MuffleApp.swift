@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Sparkle
 import MuffleLink
 import SwiftUI
@@ -72,6 +73,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static let watcher = BluetoothWatcher()
     private var statusItem: NSStatusItem?
     private var window: NSWindow?
+    private var panelController: NativePanelViewController?
+    private var idleTrimTask: Task<Void, Never>?
+    private var lastStatusSymbol: String?
+    private var lastStatusLabel: String?
     /// Read before launch finishes, while the launch event is still current.
     private var launchedAtLogin = false
 
@@ -159,9 +164,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        idleTrimTask?.cancel()
+        idleTrimTask = nil
         controls.stop()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         DistributedNotificationCenter.default().removeObserver(self)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let closed = notification.object as? NSWindow, closed === window {
+            panelController?.handleWindowClose()
+            scheduleIdleMemoryTrim()
+        }
+    }
+
+    private func scheduleIdleMemoryTrim() {
+        idleTrimTask?.cancel()
+        idleTrimTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, !Task.isCancelled, self.window?.isVisible != true else { return }
+            self.idleTrimTask = nil
+            // Return unused malloc magazine pages to the OS after closing without tearing down the panel.
+            malloc_zone_pressure_relief(nil, 0)
+        }
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -202,10 +227,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let label = connected ? "Muffle, connected" : "Muffle, not connected"
         let attention = !controls.locked && controls.issue != nil && !controls.overlay
         let symbol = attention ? "exclamationmark.triangle" : Symbols.headphones(connected: connected)
+        let accessibilityLabel = attention ? "Muffle needs attention" : label
+        guard symbol != lastStatusSymbol || accessibilityLabel != lastStatusLabel else { return }
+        lastStatusSymbol = symbol
+        lastStatusLabel = accessibilityLabel
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
         image?.isTemplate = true
         button.image = image
-        button.setAccessibilityLabel(attention ? "Muffle needs attention" : label)
+        button.setAccessibilityLabel(accessibilityLabel)
     }
 
     @objc private func toggleWindow() {
@@ -217,62 +246,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func showWindow(resetPosition: Bool = true) {
+        idleTrimTask?.cancel()
+        idleTrimTask = nil
+        let placement = resetPosition ? statusItemOnScreen() : nil
         panelSize.prepareForOpen(resetPosition: resetPosition,
                                  windowHeight: window?.screen?.visibleFrame.height,
-                                 targetHeight: (statusItemOnScreen()?.1 ?? NSScreen.main)?.visibleFrame.height)
+                                 targetHeight: (placement?.screen ?? NSScreen.main)?.visibleFrame.height)
         let panel: NSWindow
         if let existing = window {
             panel = existing
+            panelController?.prepareForDisplay()
         } else {
             // Extend the dark ground under the transparent titlebar so traffic lights blend seamlessly
             // into the panel, with a clean drag area across the top.
-            let content = SizedPanel(size: panelSize, controller: controls)
+            let controller = NativePanelViewController(
+                size: panelSize,
+                model: Self.model,
+                loginItem: Self.loginItem,
+                updates: Self.updates,
+                controller: controls
+            )
+            _ = controller.view
 
-            let host = NSHostingController(rootView: content)
-            host.safeAreaRegions = []
-            // Bind min, intrinsic, and max sizes so the window grows/shrinks cleanly as content
-            // changes (Connecting -> Connected -> Ambient slider).
-            host.sizingOptions = [.minSize, .intrinsicContentSize, .maxSize]
-
-            let created = PanelWindow(contentViewController: host)
+            let created = PanelWindow(contentViewController: controller)
             created.styleMask = [.titled, .closable, .fullSizeContentView]
             created.title = "Muffle"
             created.titleVisibility = .hidden
             created.titlebarAppearsTransparent = true
             created.titlebarSeparatorStyle = .none
-            created.backgroundColor = NSColor(srgbRed: 0.090, green: 0.094, blue: 0.102, alpha: 1)
+            created.backgroundColor = Theme.nsGround
             created.isReleasedWhenClosed = false
+            created.animationBehavior = .none
             created.appearance = NSAppearance(named: .darkAqua)
             created.delegate = self
+            created.setContentSize(NSSize(width: 320, height: controller.fittedWindowHeight))
             window = created
+            panelController = controller
+            controller.prepareForDisplay()
             panel = created
         }
         if resetPosition {
-            positionWindow(panel)
+            positionWindow(panel, placement: placement)
+        }
+        // Activate before ordering so WindowServer presents the panel directly as active/key in one pass.
+        if !NSApp.isActive {
+            NSApp.activate(ignoringOtherApps: true)
         }
         panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        // Paint the window on frame 1 before clearing initial focus or kicking off background refreshes.
-        DispatchQueue.main.async {
+        // Clear initial automatic focus synchronously before frame 1 commits (Tab still focuses controls).
+        if panel.firstResponder !== panel {
             panel.makeFirstResponder(nil)
+        }
+        // Kick off background refreshes after frame 1 commits.
+        DispatchQueue.main.async {
             self.controls.metrics.refreshDisplayState()
             Self.model.refresh()
             Self.loginItem.reload()
         }
     }
 
-    private func positionWindow(_ panel: NSWindow) {
-        panel.layoutIfNeeded()
+    private func positionWindow(_ panel: NSWindow, placement: (frame: NSRect, screen: NSScreen)?) {
         let width = max(panel.frame.width, 320)
         let margin: CGFloat = 12
-        if let (iconFrame, screen) = statusItemOnScreen() {
+        let targetTopLeft: NSPoint?
+        if let (iconFrame, screen) = placement {
             let area = screen.visibleFrame
             let idealX = iconFrame.midX - width / 2
             let x = min(max(idealX, area.minX + margin), area.maxX - width - margin)
-            panel.setFrameTopLeftPoint(NSPoint(x: x, y: area.maxY - 8))
+            targetTopLeft = NSPoint(x: x, y: area.maxY - 8)
         } else if let screen = NSScreen.main {
             let area = screen.visibleFrame
-            panel.setFrameTopLeftPoint(NSPoint(x: area.maxX - width - margin, y: area.maxY - 8))
+            targetTopLeft = NSPoint(x: area.maxX - width - margin, y: area.maxY - 8)
+        } else {
+            targetTopLeft = nil
+        }
+        if let target = targetTopLeft {
+            let currentTopLeft = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
+            if abs(currentTopLeft.x - target.x) > 0.5 || abs(currentTopLeft.y - target.y) > 0.5 {
+                panel.setFrameTopLeftPoint(target)
+            }
         } else {
             panel.center()
         }
@@ -284,7 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let frame = buttonWindow.frame
         // Before WindowServer lays out a newly created status item, its frame can sit at (0, 0, 0, 0).
         guard frame.width > 0, frame.height > 0, frame.minY > 0 else { return nil }
-        guard let screen = NSScreen.screens.first(where: { $0.frame.intersects(frame) }) else { return nil }
+        guard let screen = buttonWindow.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(frame) }) else { return nil }
         guard let right = screen.auxiliaryTopRightArea, let left = screen.auxiliaryTopLeftArea else {
             return (frame, screen)  // no notch
         }
@@ -312,7 +364,8 @@ final class PanelSize {
 
     private func updateHeight(_ height: CGFloat?) {
         guard let height else { return }
-        available = max(120, height - 44)
+        let next = max(120, height - 44)
+        if available != next { available = next }
     }
 }
 

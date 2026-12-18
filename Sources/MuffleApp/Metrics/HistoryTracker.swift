@@ -98,13 +98,27 @@ final class HistoryTracker {
 
     /// Returns total listening seconds for today (including any live unflushed monotonic seconds).
     func todayTotalSeconds() -> Double {
-        let effective = snapshotBucketsIncludingActive()
-        let cal = HistoryAggregator.gregorianCalendar(timeZone: clock.timeZone)
-        let comps = cal.dateComponents([.year, .month, .day], from: clock.now)
+        let now = clock.now
+        let tz = clock.timeZone
+        let cal = HistoryAggregator.gregorianCalendar(timeZone: tz)
+        let comps = cal.dateComponents([.year, .month, .day], from: now)
         guard let y = comps.year, let m = comps.month, let d = comps.day else { return 0 }
-        return effective
-            .filter { $0.key.year == y && $0.key.month == m && $0.key.day == d }
-            .reduce(0) { $0 + $1.seconds }
+
+        var todayMap: [HourBucketKey: Double] = [:]
+        for (key, seconds) in bucketMap where key.year == y && key.month == m && key.day == d && seconds > 0 {
+            todayMap[key] = min(seconds, HourBucket.maxSecondsPerHour)
+        }
+        if let startUptime = activeStartUptime {
+            let delta = max(0, clock.monotonicSeconds - startUptime)
+            if delta > 0 {
+                Self.accumulate(duration: delta, endingAt: now, timeZone: tz, into: &todayMap)
+            }
+        }
+        var total = 0.0
+        for (key, seconds) in todayMap where key.year == y && key.month == m && key.day == d && seconds > 0 {
+            total += min(seconds, HourBucket.maxSecondsPerHour)
+        }
+        return total
     }
 
     /// Produces a read-only bucket list including the live unflushed active slice without mutating state.

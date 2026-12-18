@@ -26,12 +26,20 @@ enum Snapshot {
         let controls = SceneController(model: model, sample: true)
         controls.start()
         if demo {
-            let panel = PanelView(model: model, loginItem: LoginItem(), controller: controls)
-            let window = NSWindow(contentViewController: NSHostingController(rootView: panel))
+            let size = PanelSize()
+            let vc = NativePanelViewController(size: size, model: model, loginItem: LoginItem(), controller: controls)
+            _ = vc.view
+            let window = NSWindow(contentViewController: vc)
             window.title = "Muffle · Offline demo"
-            window.styleMask = [.titled, .closable]
+            window.styleMask = [.titled, .closable, .fullSizeContentView]
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
+            window.backgroundColor = Theme.nsGround
             window.isReleasedWhenClosed = false
             window.appearance = NSAppearance(named: .darkAqua)
+            window.setContentSize(NSSize(width: 320, height: vc.fittedWindowHeight))
+            vc.prepareForDisplay()
             window.center()
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -43,17 +51,25 @@ enum Snapshot {
         }
         guard let flag else { exit(1) }
         let path = args[flag + 1]
-        let host = NSHostingView(rootView: PanelView(model: model, loginItem: LoginItem(),
-                                                      showUpdatesButton: true, controller: controls))
-        host.frame.size = host.fittingSize
-        let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        let size = PanelSize()
+        size.available = 2000
+        let vc = NativePanelViewController(size: size, model: model, loginItem: LoginItem(),
+                                           showUpdatesButton: true, controller: controls)
+        let panelSize = vc.layoutForSnapshot()
+        let contentView = vc.snapshotContentView
+        contentView.removeFromSuperview()
+        contentView.wantsLayer = true
+        contentView.layer?.backgroundColor = Theme.nsGround.cgColor
+        contentView.frame = NSRect(origin: .zero, size: panelSize)
+        let window = NSWindow(contentRect: contentView.frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: .darkAqua)
-        window.contentView = host
-        host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        window.backgroundColor = Theme.nsGround
+        window.contentView = contentView
+        contentView.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
 
-        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { exit(1) }
-        host.cacheDisplay(in: host.bounds, to: rep)
+        guard let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) else { exit(1) }
+        contentView.cacheDisplay(in: contentView.bounds, to: rep)
         guard let png = rep.representation(using: .png, properties: [:]) else { exit(1) }
         do {
             try png.write(to: URL(fileURLWithPath: path))
