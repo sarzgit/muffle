@@ -298,7 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 }
 
 @MainActor @Observable
-private final class PanelSize {
+final class PanelSize {
     var available: CGFloat = 680
     func update(_ screen: NSScreen?) {
         guard let screen else { return }
@@ -306,7 +306,22 @@ private final class PanelSize {
     }
 }
 
-private struct SizedPanel: View {
+/// A flexible maxHeight frame expands to fill the display under AppKit's max-size proposal.
+/// Instead measure the natural content at a fixed width, then offer only the available height.
+private struct PanelViewport: Layout {
+    let available: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let height = subviews[0].sizeThatFits(.init(width: 320, height: nil)).height
+        return CGSize(width: 320, height: min(height, available))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
+struct SizedPanel: View {
     let size: PanelSize
     let controller: SceneController
     private var bodyContent: some View {
@@ -317,11 +332,12 @@ private struct SizedPanel: View {
     var body: some View {
         VStack(spacing: 0) {
             Color.clear.frame(height: 20)
-            ViewThatFits(in: .vertical) {
-                bodyContent.fixedSize(horizontal: false, vertical: true)
-                ScrollView { bodyContent }.frame(width: 320, height: size.available)
+            PanelViewport(available: size.available) {
+                ViewThatFits(in: .vertical) {
+                    bodyContent.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { bodyContent }.frame(width: 320, height: size.available)
+                }
             }
-            .frame(maxHeight: size.available, alignment: .top)
         }
         .background(Theme.ground)
     }

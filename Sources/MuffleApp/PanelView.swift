@@ -14,7 +14,6 @@ struct PanelView: View {
     /// Snapshots show the button without creating an updater.
     var showUpdatesButton = false
     let controller: SceneController
-    @State private var history = false
     @State private var batteryInfo = false
 
     init(model: HeadsetModel, loginItem: LoginItem, updates: UpdateController? = nil,
@@ -30,8 +29,8 @@ struct PanelView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.gap) {
-            if history {
-                HistoryView(metrics: controller.metrics, onBack: { history = false })
+            if controller.showHistory {
+                HistoryView(metrics: controller.metrics, onBack: { controller.showHistory = false })
             } else if model.isConnected {
                 header
                 if controller.supported { SceneStrip(controller: controller) }
@@ -60,9 +59,9 @@ struct PanelView: View {
                 }.font(.system(size: 11))
             }
             HStack {
-                if !history {
+                if !controller.showHistory {
                     Button {
-                        history = true
+                        controller.showHistory = true
                     } label: {
                         let today = controller.metrics.todayLabel
                         Label(today.isEmpty ? "History" : "History · \(today)", systemImage: "chart.bar")

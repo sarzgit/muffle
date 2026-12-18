@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import SwiftUI
 import MuffleLink
 import MuffleWire
 import Testing
@@ -24,6 +25,26 @@ struct SceneInteractionTests {
         model.connect()
         try await settled { model.isConnected }
         return controller
+    }
+
+    @Test("The actual menu window hugs the panel and caps its height on small displays")
+    func menuWindowSize() async throws {
+        let controller = try await setup()
+        defer { controller.stop() }
+        let size = PanelSize()
+        size.available = 1050
+        let host = NSHostingController(rootView: SizedPanel(size: size, controller: controller))
+        host.safeAreaRegions = []
+        host.sizingOptions = [.minSize, .intrinsicContentSize, .maxSize]
+        let roomy = host.sizeThatFits(in: CGSize(width: 320, height: 1500))
+        #expect(roomy.width == 320)
+        #expect(roomy.height < 800)
+        #expect(roomy.height > 450)
+        size.available = 360
+        try await Task.sleep(for: .milliseconds(50))
+        host.view.layoutSubtreeIfNeeded()
+        let compact = host.sizeThatFits(in: CGSize(width: 320, height: 1500))
+        #expect(compact.height == 380)
     }
 
     @Test func sharedModeAndManualDivergence() async throws {

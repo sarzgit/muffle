@@ -11,6 +11,7 @@ final class SceneController {
     let metrics: ListeningMetrics
     let shortcuts = ShortcutCenter()
     let sample: Bool
+    var showHistory = false
     private(set) var active: UUID?
     private(set) var applying: UUID?
     private(set) var issue: String?

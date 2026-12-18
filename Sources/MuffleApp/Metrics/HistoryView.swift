@@ -84,7 +84,9 @@ struct HistoryView: View {
             }
             .padding(.top, 2)
 
-            barChart(summary: summary, activeBarIndex: activeBarIndex)
+            if !summary.isEmpty {
+                barChart(summary: summary, activeBarIndex: activeBarIndex)
+            }
 
             if let statusMessage = historyStatusMessage(device: device, summary: summary) {
                 Text(statusMessage)
@@ -278,7 +280,9 @@ struct HistoryView: View {
                 Text("Battery")
                     .font(.system(size: 12, weight: .semibold))
                 Spacer(minLength: 4)
-                if let percent = evaluation.lastPercent {
+                if device?.batteryEnabled != true {
+                    Text("Off").foregroundStyle(Theme.secondary)
+                } else if let percent = evaluation.lastPercent {
                     HStack(spacing: 4) {
                         if evaluation.isCharging && isConnected {
                             Image(systemName: "bolt.fill")
@@ -332,7 +336,8 @@ struct HistoryView: View {
         if !metrics.isHistorySupported {
             return metrics.historySupport.unavailableReason ?? "History unavailable on this macOS version."
         }
-        if let device, !device.historyEnabled {
+        guard let device else { return "Connect a supported headset to start." }
+        if !device.historyEnabled {
             return summary.isEmpty ? "Enable in Manage > Data." : "Tracking off. Saved history remains visible."
         }
         return nil
@@ -347,7 +352,7 @@ struct HistoryView: View {
             return detail
         }
         if device?.batteryEnabled == false {
-            return "Battery learning off. Enable in Manage > Data."
+            return "Enable learning in Manage > Data."
         }
         return "Reconnect to refresh"
     }
