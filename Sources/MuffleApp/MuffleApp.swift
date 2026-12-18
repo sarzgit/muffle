@@ -217,7 +217,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func showWindow(resetPosition: Bool = true) {
-        panelSize.update(statusItemOnScreen()?.1 ?? window?.screen ?? NSScreen.main)
+        panelSize.prepareForOpen(resetPosition: resetPosition,
+                                 windowHeight: window?.screen?.visibleFrame.height,
+                                 targetHeight: (statusItemOnScreen()?.1 ?? NSScreen.main)?.visibleFrame.height)
         let panel: NSWindow
         if let existing = window {
             panel = existing
@@ -301,8 +303,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 final class PanelSize {
     var available: CGFloat = 680
     func update(_ screen: NSScreen?) {
-        guard let screen else { return }
-        available = max(120, screen.visibleFrame.height - 44)
+        updateHeight(screen?.visibleFrame.height)
+    }
+
+    func prepareForOpen(resetPosition: Bool, windowHeight: CGFloat?, targetHeight: CGFloat?) {
+        updateHeight(resetPosition ? targetHeight ?? windowHeight : windowHeight ?? targetHeight)
+    }
+
+    private func updateHeight(_ height: CGFloat?) {
+        guard let height else { return }
+        available = max(120, height - 44)
     }
 }
 

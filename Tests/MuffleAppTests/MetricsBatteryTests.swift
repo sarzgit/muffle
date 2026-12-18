@@ -427,6 +427,7 @@ struct MetricsBatteryTests {
             lastReading: nil
         ), deviceID: deviceID)
 
+        var invalidations = 0
         var refreshRequests = 0
         let metrics = ListeningMetrics(
             store: MetricsStore(baseDirectory: dir),
@@ -435,6 +436,7 @@ struct MetricsBatteryTests {
             batteryConfig: config,
             saveDebounceDelay: .zero
         )
+        metrics.onInvalidateBatteryReads = { invalidations += 1 }
         metrics.onRefreshBattery = { refreshRequests += 1 }
         defer { metrics.stop() }
 
@@ -467,6 +469,7 @@ struct MetricsBatteryTests {
         // 2. Wake requests a refresh, but while refresh is delayed, reading stays stale even though monotonic time < 15m.
         let beforeWakeRefreshes = refreshRequests
         metrics.handleDidWake()
+        #expect(invalidations == 2)
         #expect(refreshRequests == beforeWakeRefreshes + 1)
         #expect(!metrics.lastBatteryEvaluation.isFresh)
         #expect(metrics.lastBatteryEvaluation.suppressionReason == .staleReading)

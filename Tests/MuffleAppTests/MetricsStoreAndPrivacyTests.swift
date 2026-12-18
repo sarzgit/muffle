@@ -329,6 +329,39 @@ struct MetricsStoreAndPrivacyTests {
         #expect(try Data(contentsOf: batteryURL) == corruptPayload)
     }
 
+    @Test("Sweep protects loaded files replaced on disk through new observations and shutdown")
+    func replacedAfterLoad() async throws {
+        let dir = try makeTempMetricsDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = MetricsStore(baseDirectory: dir)
+        let metrics = ListeningMetrics(store: store, clock: FakeMetricsClock(),
+            audioBackend: FakeCoreAudioBackend(), saveDebounceDelay: .seconds(30))
+        metrics.connect(address: "AA:BB:CC:DD:EE:FF")
+        let id = try #require(metrics.devices.first?.id)
+        metrics.setBatteryEnabled(true, for: id)
+        await metrics.waitForRetentionSweep()
+        try store.saveHistory(HistoryStoreFile(), deviceID: id)
+        try store.saveBattery(BatteryStoreFile(), deviceID: id)
+        let future = Data(#"{"schemaVersion":99,"buckets":[]}"#.utf8)
+        let corrupt = Data("{broken".utf8)
+        try future.write(to: store.historyURL(for: id))
+        try corrupt.write(to: store.batteryURL(for: id))
+        await metrics.enforceRetentionNow()
+        #expect(metrics.storageError != nil)
+        metrics.sampleBattery(Battery(percent: 61, charging: false))
+        #expect(throws: MetricsStoreError.self) { try store.saveHistory(HistoryStoreFile(), deviceID: id) }
+        metrics.stop()
+        #expect(try Data(contentsOf: store.batteryURL(for: id)) == corrupt)
+        #expect(try Data(contentsOf: store.historyURL(for: id)) == future)
+        try store.clearBattery(deviceID: id)
+        try store.saveBattery(BatteryStoreFile(), deviceID: id)
+        #expect(try store.loadBattery(deviceID: id).lastReading == nil)
+        #expect(try Data(contentsOf: store.historyURL(for: id)) == future)
+        try store.clearHistory(deviceID: id)
+        try store.saveHistory(HistoryStoreFile(), deviceID: id)
+        #expect(try store.loadHistory(deviceID: id).buckets.isEmpty)
+    }
+
     @Test("Retention prunes history older than 12 months and battery segments and lastReading older than 30 days")
     func retentionPruning() {
         let now = Date(timeIntervalSince1970: 1_797_595_200) // 2026-12-18 12:00 UTC

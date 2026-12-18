@@ -387,6 +387,9 @@ private final class StoreIO: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.sarzgit.muffle.metrics-store-io", qos: .utility)
     private let generationLock = NSLock()
     private var generations: [MetricsDataKind: UInt64] = [:]
+    // Accessed only on queue. A sweep can discover a replaced file after its data
+    // has already been loaded. Even pending writes must respect that discovery.
+    private var protectedFiles: [URL: MetricsStoreError] = [:]
 
     init(baseDirectory: URL, fileManager: FileManager) {
         self.baseDirectory = baseDirectory
@@ -490,6 +493,7 @@ private final class StoreIO: @unchecked Sendable {
 
     func saveIndexSync(_ index: MetricsIndexFile) throws {
         try queue.sync {
+            if let error = protectedFiles[indexURL] { throw error }
             try ensurePrivateDirectory(baseDirectory)
             try writeJSON(index, to: indexURL, label: "index.json")
         }
@@ -540,6 +544,7 @@ private final class StoreIO: @unchecked Sendable {
     func removeHistorySync(deviceID: String) throws {
         try queue.sync {
             try removeFileIfPresent(historyURL(for: deviceID), label: "history.json")
+            protectedFiles[historyURL(for: deviceID)] = nil
         }
     }
 
@@ -588,6 +593,7 @@ private final class StoreIO: @unchecked Sendable {
     func removeBatterySync(deviceID: String) throws {
         try queue.sync {
             try removeFileIfPresent(batteryURL(for: deviceID), label: "battery.json")
+            protectedFiles[batteryURL(for: deviceID)] = nil
         }
     }
 
@@ -672,6 +678,7 @@ private final class StoreIO: @unchecked Sendable {
         if let expectedGeneration, expectedGeneration != currentGeneration(for: kind) {
             return
         }
+        if let error = protectedFiles[historyURL(for: deviceID)] { throw error }
         if removeIfEmpty && history.buckets.isEmpty {
             try removeFileIfPresent(historyURL(for: deviceID), label: "history.json")
             return
@@ -692,6 +699,7 @@ private final class StoreIO: @unchecked Sendable {
         if let expectedGeneration, expectedGeneration != currentGeneration(for: kind) {
             return
         }
+        if let error = protectedFiles[batteryURL(for: deviceID)] { throw error }
         if removeIfEmpty && battery.segments.isEmpty && battery.lastReading == nil {
             try removeFileIfPresent(batteryURL(for: deviceID), label: "battery.json")
             return
@@ -727,6 +735,21 @@ private final class StoreIO: @unchecked Sendable {
     }
 
     private func readVersionedJSON<T: Decodable>(
+        from url: URL,
+        label: String,
+        supportedVersion: Int,
+        versionKeyPath: KeyPath<T, Int>
+    ) throws -> T {
+        if let error = protectedFiles[url] { throw error }
+        do {
+            return try decodeFile(from: url, label: label, supportedVersion: supportedVersion, versionKeyPath: versionKeyPath)
+        } catch let error as MetricsStoreError {
+            protectedFiles[url] = error
+            throw error
+        }
+    }
+
+    private func decodeFile<T: Decodable>(
         from url: URL,
         label: String,
         supportedVersion: Int,

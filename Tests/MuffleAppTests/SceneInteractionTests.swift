@@ -32,7 +32,8 @@ struct SceneInteractionTests {
         let controller = try await setup()
         defer { controller.stop() }
         let size = PanelSize()
-        size.available = 1050
+        size.prepareForOpen(resetPosition: true, windowHeight: 404, targetHeight: 1094)
+        #expect(size.available == 1050)
         let host = NSHostingController(rootView: SizedPanel(size: size, controller: controller))
         host.safeAreaRegions = []
         host.sizingOptions = [.minSize, .intrinsicContentSize, .maxSize]
@@ -47,20 +48,47 @@ struct SceneInteractionTests {
         #expect(roomy.width == 320)
         #expect(roomy.height < 800)
         #expect(roomy.height > 450)
-        size.available = 360
+        size.prepareForOpen(resetPosition: false, windowHeight: 404, targetHeight: 1094)
+        #expect(size.available == 360)
         try await Task.sleep(for: .milliseconds(50))
         host.view.layoutSubtreeIfNeeded()
         let compact = host.sizeThatFits(in: CGSize(width: 320, height: 1500))
         #expect(compact.height == 380)
         controller.showHistory = true
         await Task.yield()
-        size.available = 1050
+        size.prepareForOpen(resetPosition: true, windowHeight: 404, targetHeight: 1094)
+        #expect(size.available == 1050)
         try await settled {
             window.layoutIfNeeded()
             let h = host.sizeThatFits(in: CGSize(width: 320, height: 1500)).height
             return h > 380 && h < roomy.height
         }
         #expect(controller.showHistory)
+    }
+
+    @Test("A global hold reports a competing Scene without starting a second operation")
+    func busyShortcut() async throws {
+        let headset = SampleHeadset(variant: "default")
+        let transport = try #require(headset.coordinator)
+        let send = try #require(transport.send)
+        let model = HeadsetModel(opener: { headset })
+        let controller = SceneController(model: model, sample: true)
+        defer { controller.stop() }
+        controller.overlay = false
+        controller.start()
+        model.connect()
+        try await settled { model.isConnected }
+        var resume: (() -> Void)?
+        transport.send = { request, complete in resume = { send(request, complete) } }
+        controller.apply(controller.library.scenes[2])
+        try await settled { resume != nil }
+        transport.send = send
+        controller.shortcut("listen", down: true)
+        #expect(controller.issue?.contains("in progress") == true)
+        #expect(controller.quickSource == nil)
+        resume?()
+        try await settled { !controller.busy }
+        #expect(controller.selected == controller.library.scenes[2].id)
     }
 
     @Test("Locking while applying a Scene suppresses every remaining setter", arguments: [0, 1])

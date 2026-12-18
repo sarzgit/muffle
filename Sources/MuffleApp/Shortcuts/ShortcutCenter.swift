@@ -13,7 +13,14 @@ final class ShortcutCenter {
 
     private(set) var actions: [ShortcutAction] = []
     private(set) var bindings: [String: Shortcut]
-    private(set) var unavailable: Set<String> = []
+    private(set) var unavailable: Set<String> = [] {
+        didSet { dismissedUnavailable.formIntersection(unavailable) }
+    }
+    private var dismissedUnavailable: Set<String> = []
+    var needsAttention: Bool { !unavailable.isSubset(of: dismissedUnavailable) }
+
+    func dismissUnavailable() { dismissedUnavailable = unavailable }
+
     private(set) var editing: String?
     private(set) var recording = false
     private(set) var feedback: [String: String] = [:]

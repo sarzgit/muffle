@@ -16,10 +16,9 @@ final class SceneController {
     private(set) var active: UUID?
     private(set) var applying: UUID?
     private var actionIssue: String?
-    private var dismissedUnavailable: Set<String> = []
     var issue: String? {
         if let actionIssue { return actionIssue }
-        guard !shortcuts.unavailable.subtracting(dismissedUnavailable).isEmpty else { return nil }
+        guard shortcuts.needsAttention else { return nil }
         return "A shortcut is unavailable. Change or clear it in Manage > Shortcuts."
     }
     @ObservationIgnored private var sceneTask: Task<Void, Never>?
@@ -83,6 +82,7 @@ final class SceneController {
             metrics.sampleBattery(battery)
         }
         model.onInvalidBatterySample = { [weak self] in self?.metrics.invalidateBatterySample() }
+        metrics.onInvalidateBatteryReads = { [weak self] in self?.model.invalidateBatteryReads() }
         metrics.onCancelBatteryRefresh = { [weak self] in self?.model.cancelBatteryRefresh() }
         metrics.onRefreshBattery = { [weak self] in
             guard let self, supported else { return }
@@ -225,7 +225,7 @@ final class SceneController {
     }
 
     func dismissIssue() {
-        if actionIssue == nil { dismissedUnavailable = shortcuts.unavailable }
+        if actionIssue == nil { shortcuts.dismissUnavailable() }
         actionIssue = nil
         if quickSource == nil { markerDefaults?.removeObject(forKey: Self.interrupted) }
     }
@@ -237,7 +237,7 @@ final class SceneController {
     }
 
     func begin(_ source: HoldSource) {
-        guard !busy, canStart() else { return }
+        guard quickSource == nil, canStart() else { return }
         let id = UUID()
         holdID = id
         quickSource = source

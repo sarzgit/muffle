@@ -104,8 +104,11 @@ struct HeadsetActionTests {
         #expect(!model.quickListenNeedsRecovery)
     }
 
-    @Test("Late Ambient notification must settle before the final mode write")
-    func lateBridgeNotification() async throws {
+    enum BridgeEvent: Sendable { case match, conflict, missing }
+
+    @Test("Late Ambient notification must settle before the final mode write",
+          arguments: [BridgeEvent.match, .conflict, .missing])
+    func lateBridgeNotification(_ event: BridgeEvent) async throws {
         let fake = ActionHeadset()
         let model = await fake.connect()
         try await model.beginQuickListen()
@@ -125,10 +128,22 @@ struct HeadsetActionTests {
         #expect(deferred)
         #expect(fake.state.noise == saved)
         #expect(model.actionBusy)
-        fake.receive([0x69] + saved.command.dropFirst())
-        try await release.value
-        #expect(model.state.noise?.mode == .noiseCancelling)
-        #expect(!model.quickListenNeedsRecovery)
+        if event == .match {
+            fake.receive([0x69] + saved.command.dropFirst())
+            try await release.value
+            #expect(model.state.noise?.mode == .noiseCancelling)
+            #expect(!model.quickListenNeedsRecovery)
+        } else {
+            if event == .conflict {
+                fake.receive([0x69, 0x19, 1, 1, 1, 1, 9, 0, 0])
+                fake.receive([0x69] + saved.command.dropFirst())
+            }
+            await #expect(throws: ActionFailure.self) { try await release.value }
+            // The intercepted Ambient write bypasses fake.sent. No final mode write may follow.
+            #expect(fake.writes == [HeadsetAction.temporary.command])
+            #expect(model.quickListenNeedsRecovery)
+            #expect(!model.actionBusy)
+        }
     }
 
     @Test("A conflicting intermediate confirmation never queues the return to Cancel")
@@ -441,6 +456,54 @@ struct HeadsetActionTests {
         #expect(model.state.noise?.ambientLevel == 9)
         await #expect(throws: ActionFailure.restore) { try await model.beginQuickListen() }
         #expect(fake.writes.count == 2)
+    }
+
+    @Test("Wake always gets a fresh sample after a pre-sleep read on the same session",
+          arguments: [false, true])
+    func wakeDuringBatteryRead(panel: Bool) async throws {
+        let fake = ActionHeadset()
+        let model = await fake.connect()
+        var samples: [Int] = []
+        model.onBatterySample = { samples.append($0.percent) }
+        var resume: CheckedContinuation<Void, Never>?
+        fake.transport.refresh(panel ? .live : .battery) {
+            await withCheckedContinuation { resume = $0 }
+            fake.receive([0x23, 0, 50, 0])
+        }
+        await settle()
+        let pending = try #require(resume)
+        model.invalidateBatteryReads()
+        model.refreshBattery()
+        model.refreshBattery()
+        #expect(fake.background.isEmpty)
+        pending.resume()
+        await settle()
+        #expect(samples.isEmpty)
+        #expect(fake.background == ["battery"])
+        fake.receive([0x23, 0, 50, 0])
+        #expect(samples == [50])
+    }
+
+    @Test("A connection opened across sleep requests new live data before crediting battery")
+    func wakeWhileOpening() async throws {
+        let fake = ActionHeadset()
+        var resume: CheckedContinuation<Void, Never>?
+        let model = HeadsetModel(opener: {
+            await withCheckedContinuation { resume = $0 }
+            return fake
+        })
+        var samples: [Int] = []
+        model.onBatterySample = { samples.append($0.percent) }
+        model.connect()
+        await settle()
+        let pending = try #require(resume)
+        model.invalidateBatteryReads()
+        pending.resume()
+        await settle()
+        #expect(samples.isEmpty)
+        #expect(fake.background == ["panel"])
+        fake.receive([0x23, 0, 50, 0])
+        #expect(samples == [50])
     }
 
     @Test("Device callbacks include valid unchanged samples, reject invalid flags and ignore stale sessions")

@@ -35,6 +35,9 @@ public final class HeadsetCoordinator {
 
     private var deferred: [Refresh: () async -> Void] = [:]
     private var refreshing: Refresh?
+    // A pre-sleep read must settle before we can use the channel again, but
+    // its response cannot count as a new measurement or satisfy a wake poll.
+    private var staleBatteryRead = false
     private var scheduled = false
     private var manualWriters = 0
     private var closed = false
@@ -52,14 +55,20 @@ public final class HeadsetCoordinator {
 
     /// Keep only one request of each kind. A pending panel refresh already includes battery.
     func refresh(_ kind: Refresh, work: @escaping () async -> Void) {
-        guard !closed, refreshing != kind else { return }
-        if kind == .battery, refreshing == .live || deferred[.live] != nil { return }
+        guard !closed else { return }
+        if refreshing == kind && !staleBatteryRead { return }
+        if kind == .battery, (refreshing == .live && !staleBatteryRead) || deferred[.live] != nil { return }
         if kind == .live { deferred[.battery] = nil }
         deferred[kind] = work
         scheduleRefresh()
     }
 
     func cancelBatteryRefresh() { deferred[.battery] = nil }
+
+    func invalidateBatteryReads() {
+        cancelBatteryRefresh()
+        if refreshing == .live || refreshing == .battery { staleBatteryRead = true }
+    }
 
     private func scheduleRefresh() {
         guard !closed, intent == nil, !scheduled, refreshing == nil, !deferred.isEmpty else { return }
@@ -72,6 +81,7 @@ public final class HeadsetCoordinator {
                   let work = deferred.removeValue(forKey: next) else { return }
             refreshing = next
             await work()
+            staleBatteryRead = false
             refreshing = nil
             didSettle()
             scheduleRefresh()
@@ -127,6 +137,7 @@ public final class HeadsetCoordinator {
             let body = packet.body
             liveFirmware = body.count >= 3 && body.count == 3 + Int(body[2]) ? Firmware.version(body: body) : nil
         case 0x23, 0x25:
+            guard !staleBatteryRead else { return }
             onSample?(packet.body.count == 4 ? Battery(body: packet.body) : nil)
         case 0x67, 0x69:
             if let noise = XM6Noise(body: packet.body) { onNoise?(noise, packet.opcode == 0x69) }

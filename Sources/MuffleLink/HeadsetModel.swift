@@ -73,6 +73,7 @@ public final class HeadsetModel {
     @ObservationIgnored private var connectTask: Task<Void, Never>?
     /// Bumped on every new session, so work started for an old session never touches a new one.
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var batteryEpoch = 0
     @ObservationIgnored private var bluetoothDenied = false
     /// A device connected while an attempt was already running. That attempt may have looked at the
     /// devices before the new one appeared, so one more background attempt follows if it fails.
@@ -118,8 +119,9 @@ public final class HeadsetModel {
         connectTask = Task { [weak self] in
             guard let self else { return }
             do {
+                let epoch = self.batteryEpoch
                 let opened = try await self.opener()
-                self.adopt(opened)
+                self.adopt(opened, freshBattery: epoch == self.batteryEpoch)
             } catch HeadsetError.notSupported(let model) {
                 self.bluetoothDenied = false
                 self.connection = .notSupported(model)
@@ -159,11 +161,16 @@ public final class HeadsetModel {
     /// Drop an unsent polling request on pause, opt-out or sleep. Panel reads remain independent.
     public func cancelBatteryRefresh() { coordinator.cancelBatteryRefresh() }
 
+    public func invalidateBatteryReads() {
+        batteryEpoch &+= 1
+        coordinator.invalidateBatteryReads()
+    }
+
     public func disconnect() {
         session?.close()
     }
 
-    private func adopt(_ opened: any HeadsetControl) {
+    private func adopt(_ opened: any HeadsetControl, freshBattery: Bool) {
         generation += 1
         let owner = generation
         session = opened
@@ -207,7 +214,12 @@ public final class HeadsetModel {
         guard generation == owner else { return }
         guard !opened.isClosed else { return closed(.disconnected) }
         onDeviceChange?(deviceAddress)
-        if generation == owner, profile == .wh1000xm6, let sample = state.battery { onBatterySample?(sample) }
+        guard generation == owner, profile == .wh1000xm6 else { return }
+        if !freshBattery {
+            refresh(force: true)
+        } else if let sample = state.battery {
+            onBatterySample?(sample)
+        }
     }
 
     private func rememberFocus(_ noise: NoiseControl?) {

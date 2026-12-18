@@ -15,6 +15,7 @@ final class ListeningMetrics {
     /// Parent routes this through MuffleLink's session coordinator so it defers to control operations.
     @ObservationIgnored var onRefreshBattery: (() -> Void)?
     @ObservationIgnored var onCancelBatteryRefresh: (() -> Void)?
+    @ObservationIgnored var onInvalidateBatteryReads: (() -> Void)?
 
     /// Short duration for today (e.g. "2h", "45m"), or empty string when unavailable, opted out, paused, or 0m.
     private(set) var todayLabel: String = ""
@@ -302,6 +303,7 @@ final class ListeningMetrics {
     func handleWillSleep() {
         guard !stopped else { return }
         isSleeping = true
+        onInvalidateBatteryReads?()
 
         if let deviceID = connectedDeviceID {
             if let tracker = historyTrackers[deviceID], tracker.endActiveInterval() {
@@ -324,6 +326,7 @@ final class ListeningMetrics {
     func handleDidWake() {
         guard !stopped else { return }
         isSleeping = false
+        onInvalidateBatteryReads?()
 
         // Keep live battery freshness invalidated at wake until a new valid post-wake reading arrives.
         for learner in batteryLearners.values {
@@ -1077,18 +1080,14 @@ final class ListeningMetrics {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleWillSleep()
-            }
+            MainActor.assumeIsolated { self?.handleWillSleep() }
         }
         let wakeObs = center.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleDidWake()
-            }
+            MainActor.assumeIsolated { self?.handleDidWake() }
         }
         sleepObserverBag.replace(with: [sleepObs, wakeObs])
     }
