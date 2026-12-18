@@ -391,4 +391,14 @@ struct MetricsHistoryValidationTests {
         #expect(tracker.todayTotalSeconds() == 1)
         #expect(tracker.snapshotBucketsIncludingActive() == tracker.buckets)
     }
+
+    @Test("Retention keeps the exact hour end and rejects the first instant after it")
+    func preciseRetentionBoundary() throws {
+        let key = HourBucketKey(year: 2025, month: 12, day: 18, hour: 11, utcOffsetSeconds: 0)
+        let bucket = HourBucket(key: key, seconds: 90)
+        let end = try #require(key.utcStartDate).addingTimeInterval(3600)
+        let justAfter = Date(timeIntervalSinceReferenceDate: end.timeIntervalSinceReferenceDate.nextUp)
+        #expect(bucket.isValid(endingOnOrAfter: end))
+        #expect(!bucket.isValid(endingOnOrAfter: justAfter))
+    }
 }

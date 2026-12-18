@@ -162,9 +162,10 @@ struct HourBucket: Codable, Equatable, Sendable {
 
     /// A bucket straddling the retention boundary still belongs in history.
     func isValid(endingOnOrAfter cutoff: Date? = nil) -> Bool {
-        guard seconds.isFinite, seconds > 0, let start = key.utcStartEpochSeconds else { return false }
+        guard seconds.isFinite, seconds > 0, let start = key.utcStartDate else { return false }
         guard let cutoff else { return true }
-        return start + Self.maxSecondsPerHour >= cutoff.timeIntervalSince1970
+        // Converting the cutoff to Unix seconds can round an expired hour back into range.
+        return start.addingTimeInterval(Self.maxSecondsPerHour) >= cutoff
     }
 }
 
