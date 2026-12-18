@@ -13,13 +13,20 @@ import MuffleWire
 /// - Pools eligible flat and discharging short runs chronologically into independent groups of at least
 ///   `minDropPerGroupPercent` (default 10 percentage points).
 /// - Resets expired groups on 30-day data expiry rather than retaining expired observations.
-/// - Suppresses hour-range forecasts until held-out XM6 calibration passes (`config.calibration.isValidated`).
+/// - Suppresses hour-range forecasts until predictions have been checked against later observations.
 @MainActor
 final class BatteryLearner {
     private struct ActiveRunAnchor {
         var percent: Int
         var uptime: Double
     }
+
+    // Only completed checks persist. A partial run cannot cross a session boundary.
+    private struct PendingCheck {
+        let startUptime: Double
+        let range: ClosedRange<Int>
+    }
+    private var pendingCheck: PendingCheck?
 
     private let clock: any MetricsClock
     var config: BatteryForecastConfig
@@ -28,7 +35,9 @@ final class BatteryLearner {
     private(set) var lastReading: BatteryReadingRecord?
     /// Monotonic uptime of `lastReading` within the current live session; nil for persisted readings from prior runs.
     private var lastReadingUptime: Double?
-    private var activeAnchor: ActiveRunAnchor?
+    private var activeAnchor: ActiveRunAnchor? {
+        didSet { if activeAnchor == nil { pendingCheck = nil } }
+    }
 
     init(
         clock: any MetricsClock,
@@ -134,40 +143,78 @@ final class BatteryLearner {
         )
         lastReadingUptime = uptime
 
-        // Charging splits any discharge run.
-        if observation.charging {
-            activeAnchor = nil
+        guard !observation.charging else {
+            splitRun()
             return true
         }
 
-        guard let anchor = activeAnchor else {
-            activeAnchor = ActiveRunAnchor(percent: observation.percent, uptime: uptime)
-            return true
+        let percent = observation.percent
+        if let anchor = activeAnchor, uptime > anchor.uptime,
+           uptime - anchor.uptime <= config.maxUnobservedInterval, percent <= anchor.percent {
+            var segment = DischargeSegment(recordedAt: now, durationSeconds: uptime - anchor.uptime,
+                                           dropPercent: anchor.percent - percent)
+            if let check = pendingCheck, percent <= config.targetEndpointPercent {
+                segment.calibrationCheck = BatteryHeldOutRun(
+                    predictedLowHours: check.range.lowerBound, predictedHighHours: check.range.upperBound,
+                    actualHoursToEndpoint: (uptime - check.startUptime) / 3600
+                )
+                pendingCheck = nil
+            }
+            segments.append(segment)
+        } else {
+            // Rebound, clock reset, gap or first sample. Never score an interrupted run.
+            pendingCheck = nil
         }
+        activeAnchor = ActiveRunAnchor(percent: percent, uptime: uptime)
 
-        let dt = uptime - anchor.uptime
-
-        // Split on non-monotonic uptime, excessive unobserved gap, or percentage increase.
-        guard dt > 0, dt <= config.maxUnobservedInterval else {
-            activeAnchor = ActiveRunAnchor(percent: observation.percent, uptime: uptime)
-            return true
+        // Predict once from data available now. Re-estimating as the battery drains
+        // would let the observations being checked leak into their own prediction.
+        let remaining = percent - config.targetEndpointPercent
+        if pendingCheck == nil, (10...20).contains(remaining),
+           case .range(let range) = prediction(for: percent) {
+            pendingCheck = PendingCheck(startUptime: uptime, range: range)
         }
-
-        if observation.percent > anchor.percent {
-            // Battery increased (brief charge or gauge rebound): split run and start fresh anchor.
-            activeAnchor = ActiveRunAnchor(percent: observation.percent, uptime: uptime)
-            return true
-        }
-
-        let drop = anchor.percent - observation.percent
-        // Accumulate this monotonic interval exactly once and advance anchor to prevent double counting.
-        segments.append(DischargeSegment(
-            recordedAt: now,
-            durationSeconds: dt,
-            dropPercent: drop
-        ))
-        activeAnchor = ActiveRunAnchor(percent: observation.percent, uptime: uptime)
         return true
+    }
+
+    private var calibration: BatteryCalibrationReport {
+        let now = clock.now
+        let cutoff = now.addingTimeInterval(-Double(config.sampleRetentionDays) * 86400)
+        let recent = segments.reversed().lazy.compactMap { segment -> BatteryHeldOutRun? in
+            guard segment.recordedAt >= cutoff, segment.recordedAt <= now else { return nil }
+            return segment.calibrationCheck
+        }.prefix(BatteryCalibrationReport.requiredRuns)
+        return BatteryCalibrationReport(runs: Array(recent), maxWidthToMidpointRatio: config.maxWidthToMidpointRatio)
+    }
+
+    private enum Prediction {
+        case range(ClosedRange<Int>)
+        case suppressed(BatteryForecastSuppressionReason, String)
+    }
+
+    /// The identical rate and width checks apply to hidden predictions and displayed estimates.
+    private func prediction(for percent: Int) -> Prediction {
+        let groups = completedGroups()
+        guard groups.count >= config.requiredGroupCount else {
+            return .suppressed(.learning(completedGroups: groups.count, requiredGroups: config.requiredGroupCount),
+                               "Learning discharge rate (\(groups.count)/\(config.requiredGroupCount))")
+        }
+        let rates = groups.compactMap(\.ratePercentPerHour).sorted()
+        guard rates.count >= config.requiredGroupCount,
+              let slowest = rates.first, let fastest = rates.last, slowest > 0 else {
+            return .suppressed(.nonPositiveRate, "Not enough discharge data")
+        }
+        guard fastest / slowest <= config.maxRateVariationRatio else {
+            return .suppressed(.highVariation, "Discharge rate varies too much")
+        }
+        let remaining = Double(percent - config.targetEndpointPercent)
+        guard let low = Int(exactly: floor(remaining / fastest)),
+              let high = Int(exactly: ceil(remaining / slowest)),
+              low >= 1, high >= low,
+              Double(high - low) <= (Double(low) + Double(high)) / 2 * config.maxWidthToMidpointRatio else {
+            return .suppressed(.excessiveUncertainty, "Estimate range too wide")
+        }
+        return .range(low...high)
     }
 
     /// Builds independent chronological discharge groups, each accumulating at least `minDropPerGroupPercent`
@@ -318,10 +365,21 @@ final class BatteryLearner {
             )
         }
 
+        let report = calibration
+        let calibrated = config.calibration.isValidated || report.passes
+        let total = BatteryCalibrationReport.requiredRuns
+        let progress = report.runs.count < total
+            ? "Calibrating \(report.runs.count)/\(total)"
+            : "Rechecking · \(report.withinRangeCount)/\(total) accurate"
+        func statusDetail(_ status: String) -> String {
+            if calibrated { return makeDetail("\(status) · Calibration complete") }
+            return makeDetail(report.runs.isEmpty ? status : "\(status) · \(progress)")
+        }
+
         if reading.charging {
             return BatteryForecastEvaluation(
                 label: "Charging",
-                detail: makeDetail("Charging"),
+                detail: statusDetail("Charging"),
                 rangeHours: nil,
                 suppressionReason: .charging,
                 lastPercent: reading.percent,
@@ -333,7 +391,7 @@ final class BatteryLearner {
         if reading.percent <= config.targetEndpointPercent {
             return BatteryForecastEvaluation(
                 label: "Low battery",
-                detail: makeDetail("Low battery"),
+                detail: statusDetail("Low battery"),
                 rangeHours: nil,
                 suppressionReason: .lowBattery,
                 lastPercent: reading.percent,
@@ -342,119 +400,30 @@ final class BatteryLearner {
             )
         }
 
-        let groups = completedGroups()
-        guard groups.count >= config.requiredGroupCount else {
+        let range: ClosedRange<Int>
+        switch prediction(for: reading.percent) {
+        case .suppressed(let reason, let message):
+            let label: String?
+            if case .learning = reason { label = "Learning" } else { label = nil }
             return BatteryForecastEvaluation(
-                label: "Learning",
-                detail: makeDetail("Learning discharge rate (\(groups.count)/\(config.requiredGroupCount))"),
-                rangeHours: nil,
-                suppressionReason: .learning(completedGroups: groups.count, requiredGroups: config.requiredGroupCount),
-                lastPercent: reading.percent,
-                isCharging: false,
-                isFresh: true
+                label: label, detail: statusDetail(message), rangeHours: nil, suppressionReason: reason,
+                lastPercent: reading.percent, isCharging: false, isFresh: true
+            )
+        case .range(let estimate): range = estimate
+        }
+
+        guard calibrated else {
+            let next = pendingCheck == nil ? "Stay connected from 20-30% to 10% for a check." : "Checking this run until 10%."
+            return BatteryForecastEvaluation(
+                label: report.runs.isEmpty ? nil : progress,
+                detail: makeDetail("\(progress) · \(next)"), rangeHours: nil,
+                suppressionReason: .calibrationPending, lastPercent: reading.percent,
+                isCharging: false, isFresh: true
             )
         }
 
-        let rates = groups.compactMap(\.ratePercentPerHour).sorted()
-        guard rates.count >= config.requiredGroupCount,
-              let slowest = rates.first,
-              let fastest = rates.last,
-              slowest > 0,
-              fastest > 0
-        else {
-            return BatteryForecastEvaluation(
-                label: nil,
-                detail: makeDetail("Not enough discharge data"),
-                rangeHours: nil,
-                suppressionReason: .nonPositiveRate,
-                lastPercent: reading.percent,
-                isCharging: false,
-                isFresh: true
-            )
-        }
-
-        if fastest / slowest > config.maxRateVariationRatio {
-            return BatteryForecastEvaluation(
-                label: nil,
-                detail: makeDetail("Discharge rate varies too much"),
-                rangeHours: nil,
-                suppressionReason: .highVariation,
-                lastPercent: reading.percent,
-                isCharging: false,
-                isFresh: true
-            )
-        }
-
-        let remainingPoints = Double(reading.percent - config.targetEndpointPercent)
-        let medianRate: Double = {
-            let mid = rates.count / 2
-            if rates.count.isMultiple(of: 2) {
-                return (rates[mid - 1] + rates[mid]) / 2.0
-            }
-            return rates[mid]
-        }()
-        guard medianRate > 0 else {
-            return BatteryForecastEvaluation(
-                label: nil,
-                detail: makeDetail("Not enough discharge data"),
-                rangeHours: nil,
-                suppressionReason: .nonPositiveRate,
-                lastPercent: reading.percent,
-                isCharging: false,
-                isFresh: true
-            )
-        }
-
-        let rawMinHours = remainingPoints / fastest
-        let rawMaxHours = remainingPoints / slowest
-        let medianHours = remainingPoints / medianRate
-        guard rawMinHours.isFinite, rawMaxHours.isFinite, medianHours.isFinite, medianHours > 0 else {
-            return BatteryForecastEvaluation(
-                label: nil,
-                detail: makeDetail("Not enough discharge data"),
-                rangeHours: nil,
-                suppressionReason: .nonPositiveRate,
-                lastPercent: reading.percent,
-                isCharging: false,
-                isFresh: true
-            )
-        }
-
-        // Round outwards using fastest and slowest valid group rates.
-        let lowHours = Int(floor(rawMinHours))
-        let highHours = Int(ceil(rawMaxHours))
-        let midpoint = Double(lowHours + highHours) / 2.0
-        let width = Double(highHours - lowHours)
-
-        guard lowHours >= 1,
-              highHours >= lowHours,
-              midpoint > 0,
-              width <= midpoint * config.maxWidthToMidpointRatio
-        else {
-            return BatteryForecastEvaluation(
-                label: nil,
-                detail: makeDetail("Estimate range too wide"),
-                rangeHours: nil,
-                suppressionReason: .excessiveUncertainty,
-                lastPercent: reading.percent,
-                isCharging: false,
-                isFresh: true
-            )
-        }
-
-        // Calibration gate: do not publish an hour-range forecast until held-out XM6 validation passes.
-        guard config.calibration.isValidated else {
-            return BatteryForecastEvaluation(
-                label: nil,
-                detail: makeDetail("Forecast pending calibration"),
-                rangeHours: nil,
-                suppressionReason: .calibrationPending,
-                lastPercent: reading.percent,
-                isCharging: false,
-                isFresh: true
-            )
-        }
-
+        let lowHours = range.lowerBound
+        let highHours = range.upperBound
         let rangeString = lowHours == highHours ? "\(lowHours)h" : "\(lowHours)-\(highHours)h"
         let shortText = "\(rangeString) until \(config.targetEndpointPercent)%"
         return BatteryForecastEvaluation(

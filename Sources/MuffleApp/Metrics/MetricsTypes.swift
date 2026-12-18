@@ -280,6 +280,9 @@ struct DischargeSegment: Codable, Equatable, Sendable {
     var recordedAt: Date
     var durationSeconds: Double
     var dropPercent: Int
+    /// Only present on the first interval crossing 10% after a frozen prediction.
+    /// Old files have no checks. Retention and clearing follow the enclosing segment.
+    var calibrationCheck: BatteryHeldOutRun? = nil
 }
 
 /// An independent discharge group accumulating at least `minDropPerGroupPercent` points across runs.
@@ -310,6 +313,7 @@ struct BatteryHeldOutRun: Codable, Equatable, Sendable {
 }
 
 struct BatteryCalibrationReport: Codable, Equatable, Sendable {
+    static let requiredRuns = 5
     var runs: [BatteryHeldOutRun]
     var maxWidthToMidpointRatio: Double
 
@@ -330,7 +334,8 @@ struct BatteryCalibrationReport: Codable, Equatable, Sendable {
             guard run.predictedLowHours > 0, run.predictedHighHours >= run.predictedLowHours else {
                 return false
             }
-            let midpoint = Double(run.predictedLowHours + run.predictedHighHours) / 2.0
+            guard run.actualHoursToEndpoint.isFinite, run.actualHoursToEndpoint > 0 else { return false }
+            let midpoint = (Double(run.predictedLowHours) + Double(run.predictedHighHours)) / 2.0
             let width = Double(run.predictedHighHours - run.predictedLowHours)
             return midpoint > 0 && width <= midpoint * maxWidthToMidpointRatio
         }
@@ -339,7 +344,7 @@ struct BatteryCalibrationReport: Codable, Equatable, Sendable {
     /// Requires at least 5 held-out runs, at least 4 of 5 (80%) actual times inside displayed ranges,
     /// and every displayed range width at most half its midpoint.
     var passes: Bool {
-        guard runs.count >= 5 else { return false }
+        guard runs.count >= Self.requiredRuns else { return false }
         guard widthsWithinBound else { return false }
         return withinRangeCount * 5 >= runs.count * 4
     }
