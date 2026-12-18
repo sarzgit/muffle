@@ -6,6 +6,18 @@ enum ManageTab: String, CaseIterable {
     case shortcuts = "Shortcuts"
     case overlay = "Overlay"
     case data = "Data"
+
+    @MainActor
+    mutating func open(_ destination: ManageTab?, metrics: ListeningMetrics) {
+        guard let destination else { return }
+        // Only the panel battery popover requests Data explicitly. Reopening
+        // Manage normally must keep the user's saved-headset selection.
+        if destination == .data {
+            guard let connected = metrics.connectedDeviceID else { return }
+            metrics.selectedDeviceID = connected
+        }
+        self = destination
+    }
 }
 
 struct ManageView: View {

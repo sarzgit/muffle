@@ -800,6 +800,38 @@ struct MetricsStoreAndPrivacyTests {
         #expect(metrics.devices.count == 2)
     }
 
+    @Test("Only Battery settings follows the connected headset when History selected another device")
+    func batterySettingsRoute() throws {
+        let dir = try makeTempMetricsDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let metrics = ListeningMetrics(store: MetricsStore(baseDirectory: dir),
+                                       clock: FakeMetricsClock(), audioBackend: FakeCoreAudioBackend())
+        defer { metrics.stop() }
+        metrics.connect(address: "saved-headset")
+        let saved = try #require(metrics.connectedDeviceID)
+        metrics.setHistoryEnabled(true, for: saved)
+        metrics.setBatteryEnabled(true, for: saved)
+        metrics.connect(address: "connected-headset")
+        let connected = try #require(metrics.connectedDeviceID)
+        try #require(saved != connected)
+        metrics.selectedDeviceID = saved
+        let original = metrics.devices
+        var tab = ManageTab.data
+        tab.open(nil, metrics: metrics)
+        #expect(tab == .data)
+        #expect(metrics.activeDevice?.id == saved)
+        tab.open(.scenes, metrics: metrics)
+        #expect(tab == .scenes)
+        #expect(metrics.activeDevice?.id == saved)
+        tab.open(.data, metrics: metrics)
+        #expect(tab == .data)
+        #expect(metrics.activeDevice?.id == connected)
+        #expect(metrics.devices == original)
+        metrics.setBatteryEnabled(true, for: try #require(metrics.activeDevice?.id))
+        #expect(metrics.devices.first { $0.id == connected }?.batteryEnabled == true)
+        #expect(metrics.devices.first { $0.id == saved } == original.first { $0.id == saved })
+    }
+
     @Test("Switching directly between two headsets keeps history, battery, and opt-ins isolated per device")
     func directDeviceSwitchIsolation() async throws {
         let dir = try makeTempMetricsDirectory()

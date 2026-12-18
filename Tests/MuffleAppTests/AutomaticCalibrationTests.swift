@@ -79,6 +79,30 @@ struct AutomaticCalibrationTests {
         #expect(forecast(learner).label == "Learning")
     }
 
+    @Test("Impossible cached drops cannot count toward early estimates or calibration")
+    func malformedDrops() throws {
+        let clock = FakeMetricsClock()
+        let invalid = [-1, 101, Int.max / 2 + 1, Int.max / 2 + 1, Int.max]
+        let segments = invalid.map {
+            DischargeSegment(recordedAt: clock.now, durationSeconds: 1200, dropPercent: $0,
+                             calibrationCheck: BatteryHeldOutRun(predictedLowHours: 3, predictedHighHours: 4,
+                                                                 actualHoursToEndpoint: 3.5))
+        }
+        let bytes = try JSONEncoder().encode(BatteryStoreFile(segments: segments))
+        let cached = try JSONDecoder().decode(BatteryStoreFile.self, from: bytes)
+        let learner = BatteryLearner(clock: clock, initialFile: cached)
+        try #require(learner.segments.isEmpty)
+        observe(learner, 75)
+        #expect(forecast(learner).rangeHours == nil)
+        #expect(forecast(learner).label == "Learning")
+        let mixed = BatteryStoreFile(segments: segments + seed(clock).segments)
+        learner.load(file: mixed)
+        observe(learner, 70)
+        #expect(learner.completedGroups().count == 3)
+        #expect(forecast(learner).label == "Early estimate · 20h until 10%")
+        #expect(forecast(learner).detail?.contains("0/5") == true)
+    }
+
     @Test("Uneven gauge steps count toward thirty points without splitting a single reading")
     func unevenSteps() {
         let clock = FakeMetricsClock()

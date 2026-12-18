@@ -224,6 +224,7 @@ private struct PanelHeader: View, Equatable {
                                     Text(controller.metrics.batteryDetail ?? "Manage battery learning in Data.")
                                         .fixedSize(horizontal: false, vertical: true)
                                     Button("Battery settings…") { batteryInfo = false; controller.manage(.data) }
+                                        .disabled(controller.metrics.connectedDeviceID == nil)
                                 }.padding(14).frame(width: 230)
                             }
                     } else { batteryLabel(battery, title: nil) }

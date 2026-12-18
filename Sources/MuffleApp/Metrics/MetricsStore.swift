@@ -360,7 +360,8 @@ final class MetricsStore {
     nonisolated static func pruneBatterySegments(_ segments: [DischargeSegment], retentionDays: Int = 30, relativeTo now: Date) -> [DischargeSegment] {
         let cutoff = now.addingTimeInterval(-Double(retentionDays) * 86_400.0)
         return segments.filter { segment in
-            segment.recordedAt >= cutoff && segment.durationSeconds > 0 && segment.dropPercent >= 0
+            segment.recordedAt >= cutoff && segment.durationSeconds.isFinite && segment.durationSeconds > 0
+                && (0...100).contains(segment.dropPercent)
         }
     }
 

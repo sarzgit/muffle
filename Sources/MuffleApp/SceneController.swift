@@ -315,8 +315,8 @@ final class SceneController {
     }
 
     func manage(_ destination: ManageTab? = nil) {
-        if let destination, manageWindow?.attachedSheet == nil {
-            manageTab = destination
+        if manageWindow?.attachedSheet == nil {
+            manageTab.open(destination, metrics: metrics)
         }
         if manageWindow == nil {
             let root = ManageView(controller: self)

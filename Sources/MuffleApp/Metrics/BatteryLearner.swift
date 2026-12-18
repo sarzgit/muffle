@@ -243,7 +243,6 @@ final class BatteryLearner {
         var latest: Date?
 
         for seg in validSegments {
-            guard seg.durationSeconds > 0, seg.dropPercent >= 0 else { continue }
             if earliest == nil { earliest = seg.recordedAt }
             latest = seg.recordedAt
             accDrop += seg.dropPercent
