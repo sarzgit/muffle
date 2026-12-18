@@ -21,10 +21,10 @@ public final class HeadsetCoordinator {
 
     func useHardwareRestorePolicy() {
         supportsRestore = { [weak self] report in
-            // See docs/xm6-capture.md. Cancel and Off retain the temporary Ambient
-            // level and voice bit, so a single write cannot restore those starting states.
+            // Verified on 3.1.5 using a confirmed Ambient step before returning to
+            // Cancel or Off. See docs/xm6-capture.md for the measured transitions.
             guard let self, !restoreDisabled, liveFirmware == "3.1.5" else { return false }
-            return report.mode == .ambient && report.reproducible != nil
+            return report.reproducible != nil
         }
     }
 

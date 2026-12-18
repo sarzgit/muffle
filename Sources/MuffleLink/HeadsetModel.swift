@@ -187,7 +187,8 @@ public final class HeadsetModel {
             guard let self, generation == owner, report.mode == .ambient else { return }
             if action?.hold == true {
                 // A different, valid Ambient notification reflects an independent choice.
-                guard notification, let value = report.reproducible, value != HeadsetAction.temporary else { return }
+                guard notification, let value = report.reproducible, value != HeadsetAction.temporary,
+                      value != action?.restoringAmbient else { return }
                 lastFocusOnVoice = value.focusOnVoice
             } else if !suppressTemporaryEcho || !report.voice || report.level != HeadsetAction.temporary.ambientLevel {
                 lastFocusOnVoice = report.voice

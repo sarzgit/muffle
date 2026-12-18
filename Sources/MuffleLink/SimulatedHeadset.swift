@@ -10,13 +10,18 @@ extension HeadsetCoordinator {
         coordinator.send = { [weak coordinator] request, complete in
             guard let coordinator else { return complete(.failure(HeadsetError.disconnected)) }
             var sample = state()
-            let body: [UInt8]
+            var body: [UInt8]
             switch request.body[0] {
             case 0x66:
                 guard let noise = sample.noise else { return complete(.failure(HeadsetError.notConfirmed)) }
                 body = [0x67] + noise.command.dropFirst()
+                body[5] = noise.focusOnVoice ? 1 : 0
             case 0x68:
                 body = [0x69] + request.body.dropFirst()
+                if body[4] == 0, let prior = sample.noise {
+                    body[5] = prior.focusOnVoice ? 1 : 0
+                    body[6] = UInt8(prior.ambientLevel)
+                }
             case 0x50:
                 guard let capability = sample.equalizerCapability, let count = UInt8(exactly: capability.presets.count)
                 else { return complete(.failure(HeadsetError.notConfirmed)) }

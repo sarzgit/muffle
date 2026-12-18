@@ -59,4 +59,11 @@ A WH-1000XM6 on firmware 3.1.5 reported these results using the existing gated 9
 | Cancel, stored level 12, voice off | Ambient 20, voice on | Cancel, stored level 12, voice off | Cancel, stored level 20, voice on |
 | Off, stored level 12, voice off | Ambient 20, voice on | Off, stored level 12, voice off | Off, stored level 20, voice on |
 
-In Cancel and Off the stored voice flag can be 1. It has no effect on the active mode. The headset retained the temporary level and voice flag in those modes, so Quick Listen must refuse those starting modes before writing. Never retry a failed restoration automatically. For recovery during the test, setting the desired level and voice while in Ambient and then choosing Cancel restored the original full report. Keep other firmware gated until independently verified.
+In Cancel and Off the stored voice flag can be 1. It has no effect on the active mode. The headset retained the temporary level and voice flag in those modes, so a direct return cannot restore the full state. Never retry a failed restoration automatically. For recovery during the test, setting the desired level and voice while in Ambient and then choosing Cancel restored the original full report. Keep other firmware gated until independently verified.
+
+
+### Verified staged restoration
+
+On the same firmware, a planned two-step return restored the complete report in both Cancel and Off. For each mode we tried a stored level of 3 with voice disabled and 12 with voice enabled. From Ambient 20 with voice enabled, first set the saved Ambient level and voice flag while still in Ambient. Wait for confirmed readback before requesting the original mode. The final notification and fresh read agreed in all four trials, including the retained voice bit when it was on.
+
+The integrated controller also returned to the exact pre-hold state from each of Cancel, Off and Ambient with a panel refresh and battery poll requested during the hold. The remembered voice preference, EQ and DSEE remained unchanged. If the saved Ambient pair already matches, skip its write. If a reply conflicts, the session changes or the first step cannot be verified, never send the next step. No failed write is retried.

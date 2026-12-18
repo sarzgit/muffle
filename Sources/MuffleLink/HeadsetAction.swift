@@ -12,7 +12,7 @@ struct ActionFailure: LocalizedError, Equatable {
     static let conflict = Self(reason: "Headphone settings changed during the action. Check them before retrying.")
     static let adaptive = Self(reason: "In Sound Connect, turn off Auto Ambient Sound and choose Standard sensitivity. Then close it and reconnect.")
     static let level = Self(reason: "Choose an explicit Ambient level from 1 to 20 first.")
-    static let restore = Self(reason: "Quick Listen needs Ambient Sound on verified XM6 firmware. Use the manual noise controls.")
+    static let restore = Self(reason: "Quick Listen requires a verified XM6 connection on firmware 3.1.5. Check the noise setting and reconnect.")
     static let preset = Self(reason: "Choose a preset supported by these headphones.")
 }
 
@@ -76,7 +76,8 @@ final class HeadsetAction {
     private var noise: NoiseControl?
     private let preset: UInt8?
     private let dsee: Bool?
-    private var original: NoiseControl?
+    private var original: XM6Noise?
+    private(set) var restoringAmbient: NoiseControl?
     private var latestNoise: XM6Noise?
     private var expected: [Field: Reading] = [:]
     private var selectingPreset: UInt8?
@@ -163,6 +164,11 @@ final class HeadsetAction {
                 latestNoise = nil
                 var body = request.body
                 body[0] = 0x67
+                // Cancel and Off only change the mode. Their setter must still send
+                // a zero voice byte, while the headset reports its retained value.
+                if body[4] == 0, case .noise(let prior) = expected[.noise] {
+                    body[5] = prior.voice ? 1 : 0
+                }
                 expected[.noise] = try Field.noise.decode(body)
             } else if request.body.first == 0x58 {
                 selectingPreset = request.body[2]
@@ -213,9 +219,9 @@ final class HeadsetAction {
             if report.autoAmbient != 0 || report.sensitivity != 0 { throw ActionFailure.adaptive }
             if report.reproducible != target {
                 if hold {
-                    guard let restorable = report.reproducible else { throw ActionFailure.level }
+                    guard report.reproducible != nil else { throw ActionFailure.level }
                     guard coordinator.supportsRestore(report) else { throw ActionFailure.restore }
-                    original = restorable
+                    original = report
                 }
                 try await write(target.command, confirm: .noise)
             }
@@ -242,7 +248,22 @@ final class HeadsetAction {
         try coordinator.check(self)
         try await read(.noise)
         if let original {
-            try await write(original.command, confirm: .noise)
+            guard coordinator.supportsRestore(original), let target = original.reproducible else {
+                throw ActionFailure.restore
+            }
+            // The XM6 ignores level and voice on non-Ambient writes. Restore those
+            // fields while still in Ambient, and require a fresh match before the
+            // final mode change. No retry or compensating write on any discrepancy.
+            let ambient = NoiseControl(mode: .ambient, focusOnVoice: original.voice, ambientLevel: original.level)
+            if ambient != Self.temporary {
+                restoringAmbient = ambient
+                try await write(ambient.command, confirm: .noise)
+            }
+            if target.mode != .ambient {
+                guard coordinator.supportsRestore(original) else { throw ActionFailure.restore }
+                try await write(target.command, confirm: .noise)
+            }
+            guard expected[.noise] == .noise(original) else { throw ActionFailure.conflict }
         }
         try coordinator.check(self)
     }

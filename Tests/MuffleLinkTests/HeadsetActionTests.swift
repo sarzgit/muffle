@@ -84,16 +84,51 @@ private final class ActionHeadset: HeadsetControl {
 @MainActor
 @Suite("Coordinated headphone actions")
 struct HeadsetActionTests {
-    @Test("XM6 3.1.5 retains the voice flag outside Ambient without enabling a hold from Cancel or Off")
-    func liveRestorePolicy() async throws {
-        let fake = ActionHeadset()
+    @Test("A 3.1.5 hold restores the stored Ambient pair before the mode, independently of app memory",
+          arguments: [NoiseMode.off, .noiseCancelling], [false, true])
+    func fullReturn(_ mode: NoiseMode, _ voice: Bool) async throws {
+        let initial = NoiseControl(mode: mode, focusOnVoice: voice, ambientLevel: 12)
+        let fake = ActionHeadset(noise: initial)
         fake.transport.useHardwareRestorePolicy()
         let model = await fake.connect()
         fake.receive([5, 2, 5] + Array("3.1.5".utf8))
-        fake.replace = { _ in [0x67, 0x19, 1, 1, 0, 1, 12, 0, 0] }
-        try await model.applyScene(noise: .init(mode: .noiseCancelling), preset: nil, dsee: nil)
-        await #expect(throws: ActionFailure.restore) { try await model.beginQuickListen() }
+        try await model.applyScene(noise: .init(mode: mode), preset: nil, dsee: nil)
         #expect(fake.writes.isEmpty)
+        try await model.beginQuickListen()
+        #expect(model.quickListening)
+        try await model.endQuickListen()
+        let bridge = NoiseControl(mode: .ambient, focusOnVoice: voice, ambientLevel: 12)
+        #expect(fake.writes == [HeadsetAction.temporary.command, bridge.command, initial.command])
+        #expect(model.state.noise == initial)
+        #expect(!model.lastFocusOnVoice)
+        #expect(!model.quickListenNeedsRecovery)
+    }
+
+    @Test("A conflicting intermediate confirmation never queues the return to Cancel")
+    func interruptedBridge() async throws {
+        let fake = ActionHeadset()
+        let model = await fake.connect()
+        try await model.beginQuickListen()
+        fake.after = { [weak fake] index in
+            guard index == 6 else { return }
+            fake?.receive([0x69, 0x19, 1, 1, 1, 1, 9, 0, 0])
+            fake?.receive([0x69, 0x19, 1, 1, 1, 0, 12, 0, 0])
+        }
+        await #expect(throws: ActionFailure.self) { try await model.endQuickListen() }
+        #expect(fake.writes == [HeadsetAction.temporary.command, NoiseControl(mode: .ambient, ambientLevel: 12).command])
+        #expect(model.quickListenNeedsRecovery)
+        #expect(!model.actionBusy)
+    }
+
+    @Test("A matching stored pair only needs the original mode command")
+    func unchangedPair() async throws {
+        let initial = NoiseControl(mode: .off, focusOnVoice: true, ambientLevel: 20)
+        let fake = ActionHeadset(noise: initial)
+        let model = await fake.connect()
+        try await model.beginQuickListen()
+        try await model.endQuickListen()
+        #expect(fake.writes == [HeadsetAction.temporary.command, initial.command])
+        #expect(model.state.noise == initial)
     }
 
     @Test("Quick Listen requires a live 3.1.5 firmware reply and restores Ambient with full voice and level")
@@ -258,7 +293,7 @@ struct HeadsetActionTests {
         try await start.value
         try await release.value
         try await repeated.value
-        #expect(fake.writes.count == (step == 1 ? 0 : 2))
+        #expect(fake.writes.count == (step == 1 ? 0 : 3))
         #expect(!model.quickListening && !model.actionBusy && !model.quickListenNeedsRecovery)
         #expect(model.state.noise?.mode == .noiseCancelling)
     }
@@ -283,7 +318,7 @@ struct HeadsetActionTests {
         try await end.value
         await settle()
         #expect(fake.background == ["battery"])
-        #expect(fake.writes == [HeadsetAction.temporary.command, original.command])
+        #expect(fake.writes == [HeadsetAction.temporary.command, NoiseControl(mode: .ambient, ambientLevel: 12).command, original.command])
         #expect(model.state.noise == original)
         fake.receive([0x67] + temporary.dropFirst())
         fake.receive(temporary)
@@ -451,7 +486,8 @@ extension HeadsetActionTests {
         try await task.value
         await settle()
         #expect(fake.background.isEmpty)
-        #expect(fake.writes.count == 2)
+        #expect(fake.writes == [HeadsetAction.temporary.command, NoiseControl(mode: .ambient, ambientLevel: 12).command,
+                                NoiseControl(mode: .noiseCancelling, ambientLevel: 12).command])
         #expect(!model.actionBusy && !model.quickListening && !model.quickListenNeedsRecovery)
     }
 
@@ -473,7 +509,7 @@ extension HeadsetActionTests {
         await #expect(throws: ActionFailure.disconnected) { try await action.value }
         #expect(model.quickListening && model.actionBusy && second.transport.reserved)
         try await model.endQuickListen()
-        #expect(first.writes.isEmpty && second.writes.count == 2)
+        #expect(first.writes.isEmpty && second.writes.count == 3)
     }
 
     @Test("Panel refresh, metadata and polling resume only after verified restoration")
@@ -494,7 +530,7 @@ extension HeadsetActionTests {
         try await end.value
         await settle()
         #expect(fake.background == ["panel", "metadata"])
-        #expect(fake.writes.count == 2)
+        #expect(fake.writes.count == 3)
     }
 }
 

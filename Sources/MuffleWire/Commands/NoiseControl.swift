@@ -73,8 +73,8 @@ package struct XM6Noise: Equatable, Sendable {
               body[3] == 1 || body[4] == 0 else { return nil }
         mode = decoded.mode
         // Firmware 3.1.5 retains the last Ambient voice bit in Cancel and Off reports.
-        // Validate the flag above, but it only affects the active sound in Ambient.
-        voice = decoded.mode == .ambient && decoded.focusOnVoice
+        // Keep it for exact restoration even when it has no audible effect.
+        voice = decoded.focusOnVoice
         level = Int(body[6])
         autoAmbient = body[7]
         sensitivity = body[8]
@@ -82,6 +82,6 @@ package struct XM6Noise: Equatable, Sendable {
 
     package var reproducible: NoiseControl? {
         guard NoiseControl.levels.contains(level), autoAmbient == 0, sensitivity == 0 else { return nil }
-        return NoiseControl(mode: mode, focusOnVoice: voice, ambientLevel: level)
+        return NoiseControl(mode: mode, focusOnVoice: mode == .ambient && voice, ambientLevel: level)
     }
 }
