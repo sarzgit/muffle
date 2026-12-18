@@ -14,8 +14,24 @@ public final class HeadsetCoordinator {
     var incompleteFrame: () -> Bool = { false }
     var onSample: ((Battery?) -> Void)?
     var onNoise: ((XM6Noise, Bool) -> Void)?
-    // No production firmware and starting state have passed the restoration proof yet.
+    // Only fresh firmware reports from this connection count, never the panel cache.
+    private var liveFirmware: String?
+    private var restoreDisabled = false
     var supportsRestore: (XM6Noise) -> Bool = { _ in false }
+
+    func useHardwareRestorePolicy() {
+        supportsRestore = { [weak self] report in
+            // See docs/xm6-capture.md. Cancel and Off retain the temporary Ambient
+            // level and voice bit, so a single write cannot restore those starting states.
+            guard let self, !restoreDisabled, liveFirmware == "3.1.5" else { return false }
+            return report.mode == .ambient && report.reproducible != nil
+        }
+    }
+
+    func disableRestoration() {
+        restoreDisabled = true
+        supportsRestore = { _ in false }
+    }
 
     private var deferred: [Refresh: () async -> Void] = [:]
     private var refreshing: Refresh?
@@ -107,6 +123,8 @@ public final class HeadsetCoordinator {
     func received(_ packet: Packet) {
         guard packet.kind == .command else { return }
         switch packet.opcode {
+        case 0x05 where packet.body.dropFirst().first == 0x02:
+            liveFirmware = Firmware.version(body: packet.body)
         case 0x23, 0x25:
             onSample?(packet.body.count == 4 ? Battery(body: packet.body) : nil)
         case 0x67, 0x69:

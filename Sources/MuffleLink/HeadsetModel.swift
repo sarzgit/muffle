@@ -423,7 +423,7 @@ extension HeadsetModel {
             finish(operation)
         } catch {
             let failure = await operation.describeFailure(error)
-            if operation.changed { operation.coordinator.supportsRestore = { _ in false } }
+            if operation.changed { operation.coordinator.disableRestoration() }
             finish(operation, failure: failure)
             throw failure
         }

@@ -109,6 +109,7 @@ public final class HeadsetSession: NSObject {
         self.deviceName = device.name ?? "Headphones"
         self.address = device.addressString ?? ""
         super.init()
+        control.useHardwareRestorePolicy()
         control.idle = { [weak self] in
             guard let self else { return false }
             return !closed && !conversation.isBroken && waiting.isEmpty && conversation.pendingCount == 0

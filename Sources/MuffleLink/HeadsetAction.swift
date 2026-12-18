@@ -12,7 +12,7 @@ struct ActionFailure: LocalizedError, Equatable {
     static let conflict = Self(reason: "Headphone settings changed during the action. Check them before retrying.")
     static let adaptive = Self(reason: "In Sound Connect, turn off Auto Ambient Sound and choose Standard sensitivity. Then close it and reconnect.")
     static let level = Self(reason: "Choose an explicit Ambient level from 1 to 20 first.")
-    static let restore = Self(reason: "Quick Listen can't verify safe restoration on these headphones. Use manual noise controls.")
+    static let restore = Self(reason: "Quick Listen needs Ambient Sound on verified XM6 firmware. Use the manual noise controls.")
     static let preset = Self(reason: "Choose a preset supported by these headphones.")
 }
 

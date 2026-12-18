@@ -84,6 +84,37 @@ private final class ActionHeadset: HeadsetControl {
 @MainActor
 @Suite("Coordinated headphone actions")
 struct HeadsetActionTests {
+    @Test("XM6 3.1.5 retains the voice flag outside Ambient without enabling a hold from Cancel or Off")
+    func liveRestorePolicy() async throws {
+        let fake = ActionHeadset()
+        fake.transport.useHardwareRestorePolicy()
+        let model = await fake.connect()
+        fake.receive([5, 2, 5] + Array("3.1.5".utf8))
+        fake.replace = { _ in [0x67, 0x19, 1, 1, 0, 1, 12, 0, 0] }
+        try await model.applyScene(noise: .init(mode: .noiseCancelling), preset: nil, dsee: nil)
+        await #expect(throws: ActionFailure.restore) { try await model.beginQuickListen() }
+        #expect(fake.writes.isEmpty)
+    }
+
+    @Test("Quick Listen requires a live 3.1.5 firmware reply and restores Ambient with full voice and level")
+    func verifiedAmbient() async throws {
+        let initial = NoiseControl(mode: .ambient, focusOnVoice: false, ambientLevel: 12)
+        let fake = ActionHeadset(noise: initial)
+        fake.state.firmware = "3.1.5"
+        fake.transport.useHardwareRestorePolicy()
+        let model = await fake.connect()
+        await #expect(throws: ActionFailure.restore) { try await model.beginQuickListen() }
+        fake.receive([5, 2, 5] + Array("3.1.6".utf8))
+        await #expect(throws: ActionFailure.restore) { try await model.beginQuickListen() }
+        #expect(fake.writes.isEmpty)
+        fake.receive([5, 2, 5] + Array("3.1.5".utf8))
+        try await model.beginQuickListen()
+        #expect(model.state.noise == HeadsetAction.temporary)
+        try await model.endQuickListen()
+        #expect(model.state.noise == initial)
+        #expect(fake.writes == [HeadsetAction.temporary.command, initial.command])
+    }
+
     private let ambient = NoiseControl(mode: .ambient, focusOnVoice: true, ambientLevel: 16)
     private let temporary: [UInt8] = [0x69, 0x19, 1, 1, 1, 1, 20, 0, 0]
 
@@ -128,7 +159,7 @@ struct HeadsetActionTests {
         [UInt8](arrayLiteral: 0x67, 0x19, 1, 1, 0, 0, 12, 0, 1),
         [0x67, 0x19, 1, 1, 0, 0, 12, 1, 0],
         [0x67, 0x19, 1, 1, 0, 0, 12],
-        [0x67, 0x19, 1, 1, 0, 1, 12, 0, 0],
+        [0x67, 0x19, 1, 1, 0, 2, 12, 0, 0],
         [0x67, 0x19, 1, 1, 1, 2, 12, 0, 0],
         [0x67, 0x19, 1, 0, 1, 0, 12, 0, 0],
         [0x67, 0x19, 1, 1, 0, 0, 21, 0, 0],

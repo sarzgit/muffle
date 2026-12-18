@@ -70,10 +70,11 @@ package struct XM6Noise: Equatable, Sendable {
 
     package init?(body: [UInt8]) {
         guard body.count == 9, let decoded = NoiseControl(body: body),
-              body[3] == 1 || body[4] == 0,
-              decoded.mode == .ambient || body[5] == 0 else { return nil }
+              body[3] == 1 || body[4] == 0 else { return nil }
         mode = decoded.mode
-        voice = decoded.focusOnVoice
+        // Firmware 3.1.5 retains the last Ambient voice bit in Cancel and Off reports.
+        // Validate the flag above, but it only affects the active sound in Ambient.
+        voice = decoded.mode == .ambient && decoded.focusOnVoice
         level = Int(body[6])
         autoAmbient = body[7]
         sensitivity = body[8]

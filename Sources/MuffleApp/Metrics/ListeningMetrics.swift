@@ -14,6 +14,7 @@ final class ListeningMetrics {
     /// Invoked when battery notifications are sparse while opted in, awake, connected, and unpaused.
     /// Parent routes this through MuffleLink's session coordinator so it defers to control operations.
     @ObservationIgnored var onRefreshBattery: (() -> Void)?
+    @ObservationIgnored var onCancelBatteryRefresh: (() -> Void)?
 
     /// Short duration for today (e.g. "2h", "45m"), or empty string when unavailable, opted out, paused, or 0m.
     private(set) var todayLabel: String = ""
@@ -228,7 +229,12 @@ final class ListeningMetrics {
         recordBatteryObservation(BatteryObservation(battery: battery))
     }
 
-    /// Internal entry point allowing tests to exercise invalid flags directly.
+    func invalidateBatterySample() {
+        guard !stopped, let id = connectedDeviceID else { return }
+        batteryLearners[id]?.splitRun(clearLiveFreshness: true)
+        recomputePublishedState()
+    }
+
     func recordBatteryObservation(_ observation: BatteryObservation) {
         guard !stopped, !isSleeping, let deviceID = connectedDeviceID else { return }
         guard let device = deviceRecord(for: deviceID), device.batteryEnabled, !device.batteryPaused else {
@@ -698,6 +704,7 @@ final class ListeningMetrics {
     }
 
     private func cancelBatteryTimers() {
+        onCancelBatteryRefresh?()
         batteryPollTask?.cancel()
         batteryPollTask = nil
         batteryFreshnessTask?.cancel()

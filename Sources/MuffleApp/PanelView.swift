@@ -13,21 +13,69 @@ struct PanelView: View {
     var updates: UpdateController?
     /// Snapshots show the button without creating an updater.
     var showUpdatesButton = false
+    let controller: SceneController
+    @State private var history = false
+    @State private var batteryInfo = false
+
+    init(model: HeadsetModel, loginItem: LoginItem, updates: UpdateController? = nil,
+         showUpdatesButton: Bool = false, controller: SceneController? = nil) {
+        self.model = model
+        self.loginItem = loginItem
+        self.updates = updates
+        self.showUpdatesButton = showUpdatesButton
+        self.controller = controller ?? SceneController(model: model, sample: true)
+    }
 
     static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.gap) {
-            if model.isConnected {
+            if history {
+                HistoryView(metrics: controller.metrics, onBack: { history = false })
+            } else if model.isConnected {
                 header
-                if let noise = model.state.noise { NoiseSection(noise: noise, model: model) }
-                if model.state.equalizer != nil { equalizer }
-                if model.state.dsee != nil { extras }
+                if controller.supported { SceneStrip(controller: controller) }
+                Group {
+                    if let noise = model.state.noise {
+                        NoiseSection(noise: noise, model: model)
+                    }
+                    if model.state.equalizer != nil { equalizer }
+                    if model.state.dsee != nil { extras }
+                }
+                .id(model.controlRevision)
+                .disabled(controller.busy)
+                if controller.supported { ListenButtons(controller: controller) }
             } else if case .notSupported(let name) = model.connection {
                 notSupported(name)
             } else {
                 unavailable
             }
+            if let issue = controller.issue ?? controller.library.storageError {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(issue).fixedSize(horizontal: false, vertical: true).foregroundStyle(Theme.warning)
+                    if controller.issue != nil {
+                        Spacer()
+                        Button("Dismiss") { controller.dismissIssue() }.buttonStyle(.link)
+                    }
+                }.font(.system(size: 11))
+            }
+            HStack {
+                if !history {
+                    Button {
+                        history = true
+                    } label: {
+                        let today = controller.metrics.todayLabel
+                        Label(today.isEmpty ? "History" : "History · \(today)", systemImage: "chart.bar")
+                    }
+                }
+                Spacer()
+                Button("Manage…") { controller.manage() }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Theme.accent)
+            .padding(.horizontal, 4)
+            Divider()
             footer
         }
         .padding(Theme.gutter)
@@ -66,7 +114,24 @@ struct PanelView: View {
                         .help("Not yet tested with this model. Click to report how it works.")
                 }
                 Spacer(minLength: 8)
-                if let battery = model.state.battery { batteryLabel(battery, title: nil) }
+                if let battery = model.state.battery {
+                    if controller.supported {
+                        Button { batteryInfo.toggle() } label: { batteryLabel(battery, title: nil) }
+                            .buttonStyle(.plain)
+                            .popover(isPresented: $batteryInfo) {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text(controller.metrics.batteryDetail ?? "Manage battery learning in Data.")
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    Button("Manage…") { batteryInfo = false; controller.manage() }
+                                }.padding(14).frame(width: 230)
+                            }
+                    } else { batteryLabel(battery, title: nil) }
+                }
+            }
+            if controller.supported, let label = controller.metrics.batteryLabel {
+                Text(label).font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(Theme.secondary)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
             if let buds = model.state.earbuds {
                 HStack(spacing: 14) {
@@ -250,33 +315,45 @@ struct PanelView: View {
                     .foregroundStyle(Theme.warning)
                     .lineLimit(2)
             }
-            HStack {
-                Toggle("Open at login", isOn: Binding(get: { loginItem.isEnabled }, set: { loginItem.set($0) }))
-                    .toggleStyle(.checkbox)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.secondary)
-                if loginItem.needsApproval {
-                    Button("Allow in Settings") { loginItem.openSettings() }
-                        .buttonStyle(.link)
-                        .font(.system(size: 11))
+            ViewThatFits(in: .horizontal) {
+                HStack { loginControls; Spacer(minLength: 6); appControls }
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack { loginControls }
+                    HStack { appControls }
                 }
-                Spacer()
-                if updates != nil || showUpdatesButton {
-                    let available = updates?.updateAvailable ?? false
-                    Button(available ? "Update available" : "Updates…") { updates?.check() }
-                        .buttonStyle(.borderless)
-                        .font(.system(size: 11, weight: available ? .semibold : .regular))
-                        .foregroundStyle(available ? Theme.accent : Theme.secondary)
-                        .help(available ? "A new version of Muffle is ready to install" : "Muffle \(Self.appVersion). Check for updates")
-                }
-                Button("Quit") { NSApplication.shared.terminate(nil) }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Theme.secondary)
-                    .keyboardShortcut("q")
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 4)
+    }
+
+    @ViewBuilder private var loginControls: some View {
+        Toggle("Open at login", isOn: Binding(get: { loginItem.isEnabled }, set: { loginItem.set($0) }))
+            .toggleStyle(.checkbox)
+            .disabled(controller.sample)
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.secondary)
+        if loginItem.needsApproval && !controller.sample {
+            Button("Allow in Settings") { loginItem.openSettings() }
+                .buttonStyle(.link)
+                .font(.system(size: 11))
+        }
+    }
+
+    @ViewBuilder private var appControls: some View {
+        if updates != nil || showUpdatesButton {
+            let available = updates?.updateAvailable ?? false
+            Button(available ? "Update available" : "Updates…") { updates?.check() }
+                .buttonStyle(.borderless)
+                .font(.system(size: 11, weight: available ? .semibold : .regular))
+                .foregroundStyle(available ? Theme.accent : Theme.secondary)
+                .help(available ? "A new version of Muffle is ready to install" : "Muffle \(Self.appVersion). Check for updates")
+        }
+        Button("Quit") { NSApplication.shared.terminate(nil) }
+            .buttonStyle(.borderless)
+            .font(.system(size: 11))
+            .foregroundStyle(Theme.secondary)
+            .keyboardShortcut("q")
     }
 }
 

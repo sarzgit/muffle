@@ -363,8 +363,11 @@ struct MetricsBatteryTests {
         // Opt in -> poll timer starts and invokes onRefreshBattery.
         metrics.setBatteryEnabled(true, for: deviceID)
         #expect(metrics.isBatteryPollTimerScheduled)
-        try await Task.sleep(for: .milliseconds(120))
-        await settleMainActor()
+        // The shared main actor may still be mounting a panel when the timer task starts.
+        let deadline = ContinuousClock.now + .seconds(2)
+        while refreshCount == 0 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(refreshCount >= 1)
 
         // Pause -> timer stops, no further refreshes.
