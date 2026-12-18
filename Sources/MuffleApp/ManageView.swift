@@ -1,30 +1,43 @@
 import MuffleWire
 import SwiftUI
 
+enum ManageTab: String, CaseIterable {
+    case scenes = "Scenes"
+    case shortcuts = "Shortcuts"
+    case overlay = "Overlay"
+    case data = "Data"
+}
+
 struct ManageView: View {
     @Bindable var controller: SceneController
-    @State private var tab = "Scenes"
 
     var body: some View {
         VStack(spacing: 14) {
-            Picker("Manage", selection: $tab) {
-                ForEach(["Scenes", "Shortcuts", "Overlay", "Data"], id: \.self) { Text($0) }
+            HStack(spacing: 14) {
+                Picker("Manage", selection: $controller.manageTab) {
+                    ForEach(ManageTab.allCases, id: \.self) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                Button("Done") { controller.closeManage() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut("w", modifiers: .command)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            switch tab {
-            case "Scenes":
+            switch controller.manageTab {
+            case .scenes:
                 SceneManager(controller: controller)
-            case "Shortcuts":
+            case .shortcuts:
                 if controller.sample {
                     Text("Shortcuts are unavailable in the offline sample.")
                 } else {
                     ScrollView { ShortcutSettingsView(center: controller.shortcuts) }
                 }
-            case "Overlay":
+            case .overlay:
                 Toggle("Show quick controls overlay", isOn: $controller.overlay)
                     .toggleStyle(.switch).field()
-            default:
+            case .data:
                 ScrollView { MetricsSettingsView(metrics: controller.metrics) }
             }
             Spacer(minLength: 0)
@@ -70,10 +83,13 @@ private struct SceneManager: View {
                     }
                 }
             }
-            Button("New Scene") {
+            Button {
                 draft = ListeningScene(name: "", glyph: .focus, pinned: scenes.filter(\.pinned).count < 3)
+            } label: {
+                Label("New Scene", systemImage: "plus")
             }
             .keyboardShortcut("n", modifiers: .command)
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .disabled(controller.busy)
         .sheet(item: $draft) { scene in

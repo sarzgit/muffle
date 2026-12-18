@@ -223,7 +223,7 @@ private struct PanelHeader: View, Equatable {
                                 VStack(alignment: .leading, spacing: 10) {
                                     Text(controller.metrics.batteryDetail ?? "Manage battery learning in Data.")
                                         .fixedSize(horizontal: false, vertical: true)
-                                    Button("Manage…") { batteryInfo = false; controller.manage() }
+                                    Button("Battery settings…") { batteryInfo = false; controller.manage(.data) }
                                 }.padding(14).frame(width: 230)
                             }
                     } else { batteryLabel(battery, title: nil) }
@@ -406,7 +406,17 @@ private struct PanelAuxRow: View {
                 }
             }
             Spacer()
-            Button("Manage…") { controller.manage() }
+            Button {
+                controller.manage()
+            } label: {
+                Label("Manage", systemImage: "slider.horizontal.3")
+                    .padding(.horizontal, 10)
+                    .frame(minHeight: 28)
+                    .background(Theme.fieldRaised, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Theme.rule))
+                    .contentShape(Rectangle())
+            }
+            .help("Manage Scenes, shortcuts, overlay and data")
         }
         .buttonStyle(.plain)
         .font(.system(size: 11, weight: .medium))

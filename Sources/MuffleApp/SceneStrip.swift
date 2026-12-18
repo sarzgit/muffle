@@ -16,7 +16,7 @@ struct SceneStrip: View {
                 Theme.label("Scenes")
                 Spacer()
                 if scenes.isEmpty {
-                    Button("Create a Scene…") { controller.manage() }
+                    Button("Create a Scene…") { controller.manage(.scenes) }
                         .buttonStyle(.plain).foregroundStyle(Theme.accent)
                 } else if !extra.isEmpty {
                     Menu {
@@ -32,7 +32,7 @@ struct SceneStrip: View {
                             .disabled(busy)
                         }
                         Divider()
-                        Button("Manage…") { controller.manage() }
+                        Button("Manage…") { controller.manage(.scenes) }
                     } label: {
                         if let match = extra.first(where: { $0.id == selected }) {
                             Label(match.name, systemImage: "checkmark").lineLimit(1)

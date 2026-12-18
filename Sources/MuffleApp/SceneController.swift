@@ -13,6 +13,7 @@ final class SceneController {
     private let markerDefaults: UserDefaults?
     let sample: Bool
     var showHistory = false
+    var manageTab: ManageTab = .scenes
     private(set) var active: UUID?
     private(set) var applying: UUID?
     private var actionIssue: String?
@@ -308,17 +309,30 @@ final class SceneController {
         return await recovery?.value ?? true
     }
 
-    func manage() {
+    func closeManage() {
+        guard let window = manageWindow, window.attachedSheet == nil else { return }
+        window.performClose(nil)
+    }
+
+    func manage(_ destination: ManageTab? = nil) {
+        if let destination, manageWindow?.attachedSheet == nil {
+            manageTab = destination
+        }
         if manageWindow == nil {
             let root = ManageView(controller: self)
-            let window = NSWindow(contentViewController: NSHostingController(rootView: root))
+            let host = NSHostingController(rootView: root)
+            host.sizingOptions = [.minSize]
+            let window = NSWindow(contentViewController: host)
             window.title = "Manage Muffle"
             window.appearance = NSAppearance(named: .darkAqua)
             window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
             window.isReleasedWhenClosed = false
+            let available = NSScreen.main?.visibleFrame.height ?? 540
+            window.setContentSize(NSSize(width: 510, height: min(470, max(360, available - 70))))
             window.center()
             manageWindow = window
         }
+        if manageWindow?.isMiniaturized == true { manageWindow?.deminiaturize(nil) }
         manageWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
