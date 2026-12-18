@@ -41,7 +41,11 @@ struct AutomaticCalibrationTests {
             discharge(learner, clock)
             #expect(forecast(learner).suppressionReason == .lowBattery)
             #expect(forecast(learner).detail?.contains("Calibration complete") == (count == 5))
+            clock.advanceBoth(seconds: 600)
             observe(learner, 10)
+            clock.advanceBoth(seconds: 600)
+            observe(learner, 9)
+            #expect(learner.segments.compactMap(\.calibrationCheck).count == count)
             observe(learner, 70, charging: true)
             observe(learner, 70)
             if count < 5 {
@@ -65,6 +69,48 @@ struct AutomaticCalibrationTests {
         #expect(learner.exportFile() == BatteryStoreFile())
     }
 
+    @Test("Active checks keep their progress even when a new estimate would round below one hour")
+    func progressToEndpoint() {
+        let clock = FakeMetricsClock()
+        let learner = BatteryLearner(clock: clock, initialFile: seed(clock))
+        for count in 0...1 {
+            observe(learner, 20, charging: true)
+            for percent in (11...20).reversed() {
+                clock.advanceBoth(seconds: 1200)
+                observe(learner, percent)
+                let status = forecast(learner)
+                #expect(status.suppressionReason == .calibrationPending)
+                #expect(status.detail?.contains("Calibrating \(count)/5 · Checking this run until 10%.") == true)
+                #expect(status.rangeHours == nil)
+                #expect(status.label == "Calibrating \(count)/5")
+            }
+            clock.advanceBoth(seconds: 1200)
+            observe(learner, 10)
+            #expect(forecast(learner).suppressionReason == .lowBattery)
+        }
+    }
+
+    @Test("A new check after a split counts only awake time since the new prediction")
+    func restartInBand() throws {
+        let clock = FakeMetricsClock()
+        let learner = BatteryLearner(clock: clock, initialFile: seed(clock))
+        observe(learner, 30)
+        clock.advanceBoth(seconds: 1200)
+        observe(learner, 29)
+        learner.splitRun(clearLiveFreshness: true)
+        clock.advanceWallOnly(seconds: 8 * 3600)
+        observe(learner, 20)
+        for percent in (10...19).reversed() {
+            clock.advanceBoth(seconds: 1200)
+            observe(learner, percent)
+        }
+        let checks = learner.segments.compactMap(\.calibrationCheck)
+        #expect(checks.count == 1)
+        let check = try #require(checks.first)
+        #expect(check.predictedLowHours == 3 && check.predictedHighHours == 4)
+        #expect(check.actualHoursToEndpoint == 12000.0 / 3600)
+    }
+
     @Test("Sleep, pause, charging, invalid reads, long gaps, rebounds and restarts discard incomplete checks")
     func interrupted() {
         let clock = FakeMetricsClock()
@@ -86,8 +132,9 @@ struct AutomaticCalibrationTests {
         #expect(forecast(learner).detail?.contains("0/5") == true)
     }
 
-    @Test("A missed check counts against accuracy and ages out of the most recent five")
-    func rollingAccuracy() {
+    @Test("Rolling accuracy unlocks, hides unreliable forecasts and recovers",
+          arguments: [false, true])
+    func rollingAccuracy(startCalibrated: Bool) {
         let clock = FakeMetricsClock()
         let learner = BatteryLearner(clock: clock, initialFile: seed(clock))
         // A 30% start predicts 6-7 hours. The first run takes just under six,
@@ -101,12 +148,22 @@ struct AutomaticCalibrationTests {
             }
             observe(learner, 70)
         }
-        for step in [1079.0, 1261.0, 1200.0, 1200.0, 1200.0] { run(step) }
-        #expect(forecast(learner).rangeHours == nil)
-        #expect(forecast(learner).detail?.contains("3/5 accurate") == true)
-        run(1200)
+        if startCalibrated {
+            for _ in 0..<5 { run(1200) }
+            #expect(forecast(learner).rangeHours != nil)
+        }
+        run(1079)
+        if startCalibrated { #expect(forecast(learner).rangeHours != nil) }
+        run(1261)
+        if !startCalibrated { for _ in 0..<3 { run(1200) } }
+        let status = forecast(learner)
+        #expect(status.rangeHours == nil)
+        #expect(status.suppressionReason == .calibrationPending)
+        #expect(status.label == "Rechecking · 3/5 accurate")
+        #expect(status.detail?.contains("Rechecking · 3/5 accurate") == true)
+        for _ in 0..<(startCalibrated ? 4 : 1) { run(1200) }
         #expect(forecast(learner).rangeHours == 17...22)
-        #expect(learner.segments.compactMap(\.calibrationCheck).count == 6)
+        #expect(learner.segments.compactMap(\.calibrationCheck).count == (startCalibrated ? 11 : 6))
     }
 
     @Test("Legacy samples train without counting as checks, and checks expire independently")

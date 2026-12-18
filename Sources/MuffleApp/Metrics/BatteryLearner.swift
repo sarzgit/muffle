@@ -27,6 +27,10 @@ final class BatteryLearner {
         let range: ClosedRange<Int>
     }
     private var pendingCheck: PendingCheck?
+    private var checkStartRange: ClosedRange<Int> {
+        let target = config.targetEndpointPercent
+        return (target + 10)...(target + 20)
+    }
 
     private let clock: any MetricsClock
     var config: BatteryForecastConfig
@@ -169,8 +173,7 @@ final class BatteryLearner {
 
         // Predict once from data available now. Re-estimating as the battery drains
         // would let the observations being checked leak into their own prediction.
-        let remaining = percent - config.targetEndpointPercent
-        if pendingCheck == nil, (10...20).contains(remaining),
+        if pendingCheck == nil, checkStartRange.contains(percent),
            case .range(let range) = prediction(for: percent) {
             pendingCheck = PendingCheck(startUptime: uptime, range: range)
         }
@@ -368,9 +371,14 @@ final class BatteryLearner {
         let report = calibration
         let calibrated = config.calibration.isValidated || report.passes
         let total = BatteryCalibrationReport.requiredRuns
-        let progress = report.runs.count < total
-            ? "Calibrating \(report.runs.count)/\(total)"
-            : "Rechecking · \(report.withinRangeCount)/\(total) accurate"
+        let progress: String
+        if report.runs.count < total {
+            progress = "Calibrating \(report.runs.count)/\(total)"
+        } else if !report.widthsWithinBound {
+            progress = "Rechecking estimates"
+        } else {
+            progress = "Rechecking · \(report.withinRangeCount)/\(total) accurate"
+        }
         func statusDetail(_ status: String) -> String {
             if calibrated { return makeDetail("\(status) · Calibration complete") }
             return makeDetail(report.runs.isEmpty ? status : "\(status) · \(progress)")
@@ -400,6 +408,22 @@ final class BatteryLearner {
             )
         }
 
+        let target = config.targetEndpointPercent
+        func calibrationStatus(_ instruction: String) -> BatteryForecastEvaluation {
+            BatteryForecastEvaluation(
+                label: pendingCheck != nil || !report.runs.isEmpty ? progress : nil,
+                detail: makeDetail("\(progress) · \(instruction)"), rangeHours: nil,
+                suppressionReason: .calibrationPending, lastPercent: reading.percent,
+                isCharging: false, isFresh: true
+            )
+        }
+
+        // The prediction being checked was fixed earlier. A shorter remaining
+        // interval can round below one hour without invalidating that check.
+        if !calibrated, pendingCheck != nil {
+            return calibrationStatus("Checking this run until \(target)%.")
+        }
+
         let range: ClosedRange<Int>
         switch prediction(for: reading.percent) {
         case .suppressed(let reason, let message):
@@ -413,13 +437,8 @@ final class BatteryLearner {
         }
 
         guard calibrated else {
-            let next = pendingCheck == nil ? "Stay connected from 20-30% to 10% for a check." : "Checking this run until 10%."
-            return BatteryForecastEvaluation(
-                label: report.runs.isEmpty ? nil : progress,
-                detail: makeDetail("\(progress) · \(next)"), rangeHours: nil,
-                suppressionReason: .calibrationPending, lastPercent: reading.percent,
-                isCharging: false, isFresh: true
-            )
+            let band = checkStartRange
+            return calibrationStatus("Stay connected from \(band.lowerBound)-\(band.upperBound)% to \(target)% for a check.")
         }
 
         let lowHours = range.lowerBound
