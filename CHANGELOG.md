@@ -6,7 +6,7 @@ All notable changes to Muffle, newest first.
 
 - Added editable Scenes with six original icons, verified settings and an optional signed app launch on WH-1000XM6.
 - Added Quick Listen from Noise Cancelling, Ambient and Off on WH-1000XM6 firmware 3.1.5, configurable global shortcuts and an optional feedback overlay.
-- Added local, opt-in listening history and battery learning. Time remaining unlocks automatically when at least four of the last five local predictions are accurate.
+- Added local, opt-in listening history and battery learning. Early time estimates appear after about 30 percentage points of stable discharge and improve with use.
 - Added an offline demo with sample data.
 
 ## 0.1.1 (2026-12-11)

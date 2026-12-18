@@ -13,7 +13,7 @@ import MuffleWire
 /// - Pools eligible flat and discharging short runs chronologically into independent groups of at least
 ///   `minDropPerGroupPercent` (default 10 percentage points).
 /// - Resets expired groups on 30-day data expiry rather than retaining expired observations.
-/// - Suppresses hour-range forecasts until predictions have been checked against later observations.
+/// - Labels stable estimates as early until independent checks confirm their accuracy.
 @MainActor
 final class BatteryLearner {
     private struct ActiveRunAnchor {
@@ -195,9 +195,15 @@ final class BatteryLearner {
         case suppressed(BatteryForecastSuppressionReason, String)
     }
 
-    /// The identical rate and width checks apply to hidden predictions and displayed estimates.
-    private func prediction(for percent: Int) -> Prediction {
-        let groups = completedGroups()
+    /// The same rate and width checks apply to frozen predictions and displayed estimates.
+    private func prediction(for percent: Int, allowEarlyEstimate: Bool = false) -> Prediction {
+        var groups = completedGroups()
+        if allowEarlyEstimate, groups.count < config.requiredGroupCount {
+            // A coarse gauge can cross 10, 20 and 30 points at 12, 21 and 30.
+            // Use those real intervals for a preliminary range only. Never split
+            // one observation into multiple samples or relax the calibration gate.
+            groups = completedGroups(cumulativeThresholds: true)
+        }
         guard groups.count >= config.requiredGroupCount else {
             return .suppressed(.learning(completedGroups: groups.count, requiredGroups: config.requiredGroupCount),
                                "Learning discharge rate (\(groups.count)/\(config.requiredGroupCount))")
@@ -220,9 +226,9 @@ final class BatteryLearner {
         return .range(low...high)
     }
 
-    /// Builds independent chronological discharge groups, each accumulating at least `minDropPerGroupPercent`
-    /// percentage points across pooled short and flat runs.
-    func completedGroups() -> [DischargeGroup] {
+    /// Normal groups require a full drop each. The early fallback counts overshoot
+    /// toward the next threshold while still assigning each interval exactly once.
+    func completedGroups(cumulativeThresholds: Bool = false) -> [DischargeGroup] {
         let validSegments = MetricsStore.pruneBatterySegments(
             segments,
             retentionDays: config.sampleRetentionDays,
@@ -230,6 +236,7 @@ final class BatteryLearner {
         )
 
         var result: [DischargeGroup] = []
+        var totalDrop = 0
         var accDrop = 0
         var accDuration: Double = 0
         var earliest: Date?
@@ -240,9 +247,13 @@ final class BatteryLearner {
             if earliest == nil { earliest = seg.recordedAt }
             latest = seg.recordedAt
             accDrop += seg.dropPercent
+            totalDrop += seg.dropPercent
             accDuration += seg.durationSeconds
 
-            if accDrop >= config.minDropPerGroupPercent,
+            let thresholdMet = cumulativeThresholds
+                ? totalDrop >= (result.count + 1) * config.minDropPerGroupPercent
+                : accDrop >= config.minDropPerGroupPercent
+            if thresholdMet, accDrop > 0,
                accDuration > 0,
                let firstDate = earliest,
                let lastDate = latest
@@ -418,15 +429,19 @@ final class BatteryLearner {
             )
         }
 
-        // The prediction being checked was fixed earlier. A shorter remaining
-        // interval can round below one hour without invalidating that check.
-        if !calibrated, pendingCheck != nil {
-            return calibrationStatus("Checking this run until \(target)%.")
+        // A shortage of checks permits an early estimate. Evidence that our
+        // estimates are unreliable still withholds hours until accuracy recovers.
+        let checking = "Checking this run until \(target)%."
+        if !calibrated && (report.runs.count >= total || !report.widthsWithinBound) {
+            return calibrationStatus(pendingCheck == nil ? "Waiting for more reliable readings." : checking)
         }
 
         let range: ClosedRange<Int>
-        switch prediction(for: reading.percent) {
+        switch prediction(for: reading.percent, allowEarlyEstimate: !calibrated) {
         case .suppressed(let reason, let message):
+            // Rounding close to the endpoint can hide hours, but the original
+            // prediction is still being checked against actual elapsed time.
+            if !calibrated, pendingCheck != nil { return calibrationStatus(checking) }
             let label: String?
             if case .learning = reason { label = "Learning" } else { label = nil }
             return BatteryForecastEvaluation(
@@ -436,19 +451,22 @@ final class BatteryLearner {
         case .range(let estimate): range = estimate
         }
 
-        guard calibrated else {
-            let band = checkStartRange
-            return calibrationStatus("Stay connected from \(band.lowerBound)-\(band.upperBound)% to \(target)% for a check.")
-        }
-
         let lowHours = range.lowerBound
         let highHours = range.upperBound
         let rangeString = lowHours == highHours ? "\(lowHours)h" : "\(lowHours)-\(highHours)h"
         let shortText = "\(rangeString) until \(config.targetEndpointPercent)%"
+        let label = calibrated ? shortText : "Early estimate · \(shortText)"
+        let detail: String
+        if calibrated {
+            detail = "About \(shortText)"
+        } else {
+            let suffix = pendingCheck == nil ? "" : " · \(checking)"
+            detail = "\(label) · \(progress)\(suffix)"
+        }
         return BatteryForecastEvaluation(
-            label: shortText,
-            detail: makeDetail("About \(shortText)"),
-            rangeHours: lowHours...highHours,
+            label: label,
+            detail: makeDetail(detail),
+            rangeHours: range,
             suppressionReason: nil,
             lastPercent: reading.percent,
             isCharging: false,

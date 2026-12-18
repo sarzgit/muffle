@@ -33,7 +33,74 @@ struct AutomaticCalibrationTests {
         }
     }
 
-    @Test("Five independent forecasts unlock a real estimate, survive restart and expire")
+    @Test("Thirty points across short sessions show early hours without a low battery run")
+    func earlyHours() {
+        let clock = FakeMetricsClock()
+        let learner = BatteryLearner(clock: clock)
+        for start in [95, 90, 85] {
+            observe(learner, start)
+            for drop in 1...10 {
+                clock.advanceBoth(seconds: 1200)
+                observe(learner, start - drop)
+                if start != 85 || drop < 10 {
+                    #expect(forecast(learner).rangeHours == nil)
+                }
+            }
+            if start != 85 {
+                learner.splitRun(clearLiveFreshness: true)
+                clock.advanceBoth(seconds: 3600)
+            }
+        }
+        let result = forecast(learner)
+        #expect(result.rangeHours == 21...22)
+        #expect(result.label == "Early estimate · 21-22h until 10%")
+        #expect(result.detail?.contains("Early estimate") == true)
+        #expect(result.suppressionReason == nil)
+        #expect(learner.segments.compactMap(\.calibrationCheck).isEmpty)
+        #expect(learner.evaluate(enabled: false, paused: false, connected: true).rangeHours == nil)
+        #expect(learner.evaluate(enabled: true, paused: true, connected: true).rangeHours == nil)
+        #expect(learner.evaluate(enabled: true, paused: false, connected: false).rangeHours == nil)
+        clock.advanceBoth(seconds: 1000)
+        #expect(forecast(learner).rangeHours == nil)
+        // A slightly faster observed group updates the bounds without reaching 10%.
+        learner.splitRun(clearLiveFreshness: true)
+        observe(learner, 75)
+        for percent in (65...74).reversed() {
+            clock.advanceBoth(seconds: 1080)
+            observe(learner, percent)
+        }
+        observe(learner, 75, charging: true)
+        #expect(forecast(learner).rangeHours == nil)
+        observe(learner, 75)
+        #expect(forecast(learner).rangeHours == 19...22)
+        #expect(forecast(learner).label?.hasPrefix("Early estimate") == true)
+        learner.clear()
+        observe(learner, 75)
+        #expect(forecast(learner).label == "Learning")
+    }
+
+    @Test("Uneven gauge steps count toward thirty points without splitting a single reading")
+    func unevenSteps() {
+        let clock = FakeMetricsClock()
+        let learner = BatteryLearner(clock: clock)
+        observe(learner, 90)
+        // Ten drops of 3 points, with ten minutes of flat polls between changes.
+        for drop in 1...10 {
+            clock.advanceBoth(seconds: 600)
+            observe(learner, 90 - (drop - 1) * 3)
+            clock.advanceBoth(seconds: 1800)
+            observe(learner, 90 - drop * 3)
+            if drop < 10 { #expect(forecast(learner).rangeHours == nil) }
+        }
+        #expect(forecast(learner).label == "Early estimate · 11-12h until 10%")
+        learner.clear()
+        observe(learner, 90)
+        clock.advanceBoth(seconds: 600)
+        observe(learner, 60)
+        #expect(forecast(learner).rangeHours == nil)
+    }
+
+    @Test("Five independent checks promote the early estimate, survive restart and expire")
     func unlock() throws {
         let clock = FakeMetricsClock()
         let learner = BatteryLearner(clock: clock, initialFile: seed(clock))
@@ -49,11 +116,13 @@ struct AutomaticCalibrationTests {
             observe(learner, 70, charging: true)
             observe(learner, 70)
             if count < 5 {
-                #expect(forecast(learner).rangeHours == nil)
+                #expect(forecast(learner).rangeHours == 20...20)
+                #expect(forecast(learner).label == "Early estimate · 20h until 10%")
                 #expect(forecast(learner).detail?.contains("\(count)/5") == true)
             }
         }
         #expect(forecast(learner).rangeHours == 20...20)
+        #expect(forecast(learner).label == "20h until 10%")
         let data = try JSONEncoder().encode(learner.exportFile())
         let restored = BatteryLearner(clock: clock, initialFile: try JSONDecoder().decode(BatteryStoreFile.self, from: data))
         #expect(forecast(restored).rangeHours == nil)
@@ -62,9 +131,11 @@ struct AutomaticCalibrationTests {
         clock.advanceBoth(seconds: 31 * 86400)
         #expect(restored.pruneExpired())
         #expect(restored.exportFile() == BatteryStoreFile())
-        restored.load(file: seed(clock))
         observe(restored, 70)
         #expect(forecast(restored).rangeHours == nil)
+        restored.load(file: seed(clock))
+        observe(restored, 70)
+        #expect(forecast(restored).label == "Early estimate · 20h until 10%")
         learner.clear()
         #expect(learner.exportFile() == BatteryStoreFile())
     }
@@ -79,10 +150,16 @@ struct AutomaticCalibrationTests {
                 clock.advanceBoth(seconds: 1200)
                 observe(learner, percent)
                 let status = forecast(learner)
-                #expect(status.suppressionReason == .calibrationPending)
                 #expect(status.detail?.contains("Calibrating \(count)/5 · Checking this run until 10%.") == true)
-                #expect(status.rangeHours == nil)
-                #expect(status.label == "Calibrating \(count)/5")
+                if [11, 12, 14, 15].contains(percent) {
+                    #expect(status.rangeHours == nil)
+                    #expect(status.suppressionReason == .calibrationPending)
+                    #expect(status.label == "Calibrating \(count)/5")
+                } else {
+                    #expect(status.rangeHours != nil)
+                    #expect(status.suppressionReason == nil)
+                    #expect(status.label?.hasPrefix("Early estimate") == true)
+                }
             }
             clock.advanceBoth(seconds: 1200)
             observe(learner, 10)
@@ -128,7 +205,8 @@ struct AutomaticCalibrationTests {
             }
         }
         observe(learner, 70)
-        #expect(forecast(learner).rangeHours == nil)
+        #expect(learner.segments.compactMap(\.calibrationCheck).isEmpty)
+        #expect(forecast(learner).label?.hasPrefix("Early estimate") == true)
         #expect(forecast(learner).detail?.contains("0/5") == true)
     }
 
@@ -182,7 +260,7 @@ struct AutomaticCalibrationTests {
         #expect(changed)
         #expect(kept.segments.compactMap(\.calibrationCheck).count == 4)
         observe(learner, 70)
-        #expect(forecast(learner).rangeHours == nil)
+        #expect(forecast(learner).label == "Early estimate · 20h until 10%")
         #expect(forecast(learner).detail?.contains("4/5") == true)
     }
 

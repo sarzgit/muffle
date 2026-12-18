@@ -271,7 +271,7 @@ struct MetricsBatteryTests {
         #expect(afterExpiry.suppressionReason == .learning(completedGroups: 2, requiredGroups: 3))
     }
 
-    @Test("Unvalidated calibration suppresses forecast by default; validator enforces >= 4/5 runs and <= 0.5 width ratio")
+    @Test("Early estimates use the same bounds and calibration requires 4/5 accurate checks")
     func calibrationGate() {
         let clock = FakeMetricsClock()
         let base = clock.now
@@ -284,14 +284,14 @@ struct MetricsBatteryTests {
             lastReading: nil
         )
 
-        // Default config has .unvalidated calibration -> must NOT publish forecast even with 3 clean groups.
         let unvalidated = BatteryLearner(clock: clock, config: .default, initialFile: file)
         unvalidated.record(BatteryObservation(percent: 62, charging: false))
-        let blocked = unvalidated.evaluate(enabled: true, paused: false, connected: true)
-        #expect(blocked.label == nil)
-        #expect(blocked.rangeHours == nil)
-        #expect(blocked.suppressionReason == .calibrationPending)
-        #expect(blocked.detail?.contains("62%") == true)
+        let early = unvalidated.evaluate(enabled: true, paused: false, connected: true)
+        #expect(early.label == "Early estimate · 14-17h until 10%")
+        #expect(early.rangeHours == 14...17)
+        #expect(early.suppressionReason == nil)
+        #expect(early.detail?.contains("62%") == true)
+        #expect(early.detail?.contains("Calibrating 0/5") == true)
 
         // Failing report: only 3 of 5 actual times inside range -> does NOT pass.
         let failingAccuracy = BatteryCalibrationReport(runs: [
