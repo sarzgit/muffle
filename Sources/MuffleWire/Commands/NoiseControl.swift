@@ -6,7 +6,7 @@
 ///     RET     67 <t> 01 <on> <ambient> <focusOnVoice> <level> [<autoAmbient> <sensitivity> on 0x19]
 ///     SET     68 <t> 01 <on> <ambient> <focusOnVoice> <level> [00 00 on 0x19: Muffle always sends Off, Standard]
 ///     NOTIFY  69 <t> ...
-public enum NoiseMode: String, Sendable, CaseIterable {
+public enum NoiseMode: String, Sendable, CaseIterable, Codable {
     case off
     case noiseCancelling
     case ambient
@@ -56,5 +56,32 @@ public struct NoiseControl: Equatable, Sendable {
         guard on <= 1, ambient <= 1, voice <= 1, (0...Self.levels.upperBound).contains(level) else { return nil }
         let mode: NoiseMode = on == 0 ? .off : (ambient == 1 ? .ambient : .noiseCancelling)
         self.init(mode: mode, focusOnVoice: voice == 1, ambientLevel: level)
+    }
+}
+
+/// A complete XM6 report for actions that must reproduce the original settings.
+/// The panel's NoiseControl alone loses zero and the two adaptive fields.
+package struct XM6Noise: Equatable, Sendable {
+    package let mode: NoiseMode
+    package let voice: Bool
+    package let level: Int
+    package let autoAmbient: UInt8
+    package let sensitivity: UInt8
+
+    package init?(body: [UInt8]) {
+        guard body.count == 9, let decoded = NoiseControl(body: body),
+              body[3] == 1 || body[4] == 0 else { return nil }
+        mode = decoded.mode
+        // Firmware 3.1.5 retains the last Ambient voice bit in Cancel and Off reports.
+        // Keep it for exact restoration even when it has no audible effect.
+        voice = decoded.focusOnVoice
+        level = Int(body[6])
+        autoAmbient = body[7]
+        sensitivity = body[8]
+    }
+
+    package var reproducible: NoiseControl? {
+        guard NoiseControl.levels.contains(level), autoAmbient == 0, sensitivity == 0 else { return nil }
+        return NoiseControl(mode: mode, focusOnVoice: mode == .ambient && voice, ambientLevel: level)
     }
 }

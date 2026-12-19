@@ -30,9 +30,18 @@ enum Symbols {
     }
 }
 
-/// Standalone draggable panel window with traffic-light buttons blended into the dark background.
+/// Standalone draggable panel window with lightweight custom traffic-light chrome
+/// (avoiding macOS titled-window CoreUI/Glass framework overhead while preserving
+/// drag, close button, keyboard shortcuts, and window accessibility).
 @MainActor
-private final class PanelWindow: NSWindow {
+final class PanelWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
+    override func performClose(_ sender: Any?) {
+        close()
+    }
+
     override func cancelOperation(_ sender: Any?) {
         close()
     }
@@ -56,7 +65,14 @@ private final class PanelWindow: NSWindow {
 
 /// Owns the menu bar status item and Muffle's single draggable panel window.
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private lazy var controls = SceneController(model: Self.model)
+    private var sleeping = false
+    private var screenLocked = false
+    private var inactiveSession = false
+    private var terminating = false
+    private let panelSize = PanelSize()
+
     static let model = HeadsetModel()
     static let loginItem = LoginItem()
     /// Checks the feed in Info.plist (SUFeedURL) and installs updates signed with the key in
@@ -65,6 +81,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static let watcher = BluetoothWatcher()
     private var statusItem: NSStatusItem?
     private var window: NSWindow?
+    private var panelController: NativePanelViewController?
+    private var lastStatusSymbol: String?
+    private var lastStatusLabel: String?
     /// Read before launch finishes, while the launch event is still current.
     private var launchedAtLogin = false
 
@@ -77,6 +96,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Opened from Downloads or a disk image: offer to install into Applications first.
         if AppMover.offerIfNeeded() { return }
+        controls.start()
+        observeWorkspace()
         setupStatusItem()
         // Start connecting immediately.
         Self.watcher.start(
@@ -112,6 +133,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    private func observeWorkspace() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification,
+                     NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            workspace.addObserver(self, selector: #selector(workspaceChanged), name: name, object: nil)
+        }
+        for name in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
+            DistributedNotificationCenter.default().addObserver(
+                self, selector: #selector(workspaceChanged), name: Notification.Name(name), object: nil)
+        }
+    }
+
+    @objc private func workspaceChanged(_ note: Notification) {
+        switch note.name {
+        case NSWorkspace.willSleepNotification: sleeping = true
+        case NSWorkspace.didWakeNotification: sleeping = false
+        case NSWorkspace.sessionDidResignActiveNotification: inactiveSession = true
+        case NSWorkspace.sessionDidBecomeActiveNotification: inactiveSession = false
+        case Notification.Name("com.apple.screenIsLocked"): screenLocked = true
+        case Notification.Name("com.apple.screenIsUnlocked"): screenLocked = false
+        default: return
+        }
+        controls.setLocked(sleeping || screenLocked || inactiveSession || terminating)
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !terminating else { return .terminateLater }
+        terminating = true
+        controls.setLocked(true)
+        guard controls.quickSource != nil else { return .terminateNow }
+        Task {
+            _ = await controls.finishHold()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        controls.stop()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+        DistributedNotificationCenter.default().removeObserver(self)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if let closed = notification.object as? NSWindow, closed === window {
+            panelController?.handleWindowClose()
+        }
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if let key = notification.object as? NSWindow, key === window {
+            panelController?.setWindowKeyState(true)
+        }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if let resigned = notification.object as? NSWindow, resigned === window {
+            panelController?.setWindowKeyState(false)
+        }
+        if controls.quickSource == .panel { controls.release() }
+    }
+
+    func windowDidChangeScreen(_ notification: Notification) {
+        panelSize.update(window?.screen)
+    }
+
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        panelSize.update(window?.screen)
+    }
+
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let button = item.button {
@@ -136,11 +227,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem?.button else { return }
         let connected = Self.model.isConnected
         let label = connected ? "Muffle, connected" : "Muffle, not connected"
-        let symbol = Symbols.headphones(connected: connected)
+        let attention = !controls.locked && controls.issue != nil && !controls.overlay
+        let symbol = attention ? "exclamationmark.triangle" : Symbols.headphones(connected: connected)
+        let accessibilityLabel = attention ? "Muffle needs attention" : label
+        guard symbol != lastStatusSymbol || accessibilityLabel != lastStatusLabel else { return }
+        lastStatusSymbol = symbol
+        lastStatusLabel = accessibilityLabel
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
         image?.isTemplate = true
         button.image = image
-        button.setAccessibilityLabel(label)
+        button.setAccessibilityLabel(accessibilityLabel)
     }
 
     @objc private func toggleWindow() {
@@ -152,61 +248,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showWindow(resetPosition: Bool = true) {
+        let placement = resetPosition ? statusItemOnScreen() : nil
+        panelSize.prepareForOpen(resetPosition: resetPosition,
+                                 windowHeight: window?.screen?.visibleFrame.height,
+                                 targetHeight: (placement?.screen ?? NSScreen.main)?.visibleFrame.height)
         let panel: NSWindow
         if let existing = window {
             panel = existing
+            panelController?.prepareForDisplay()
         } else {
-            // Extend the dark ground under the transparent titlebar so traffic lights blend seamlessly
-            // into the panel, with a clean drag area across the top.
-            let content = VStack(spacing: 0) {
-                Color.clear.frame(height: 20)
-                PanelView(model: Self.model, loginItem: Self.loginItem, updates: Self.updates)
-            }
-            .background(Theme.ground)
+            // Borderless rounded panel with lightweight native drag strip and close button avoids
+            // macOS titled-window CoreUI/Glass overhead while preserving drag, close, and AX semantics.
+            let controller = NativePanelViewController(
+                size: panelSize,
+                model: Self.model,
+                loginItem: Self.loginItem,
+                updates: Self.updates,
+                controller: controls,
+                showWindowChrome: true
+            )
+            _ = controller.view
 
-            let host = NSHostingController(rootView: content)
-            host.safeAreaRegions = []
-            // Bind min, intrinsic, and max sizes so the window grows/shrinks cleanly as content
-            // changes (Connecting -> Connected -> Ambient slider).
-            host.sizingOptions = [.minSize, .intrinsicContentSize, .maxSize]
-
-            let created = PanelWindow(contentViewController: host)
-            created.styleMask = [.titled, .closable, .fullSizeContentView]
+            let created = PanelWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 320, height: controller.fittedWindowHeight),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
             created.title = "Muffle"
-            created.titleVisibility = .hidden
-            created.titlebarAppearsTransparent = true
-            created.titlebarSeparatorStyle = .none
-            created.backgroundColor = NSColor(srgbRed: 0.090, green: 0.094, blue: 0.102, alpha: 1)
+            created.isOpaque = false
+            created.backgroundColor = .clear
+            created.hasShadow = true
+            created.isMovable = true
             created.isReleasedWhenClosed = false
+            created.animationBehavior = .none
             created.appearance = NSAppearance(named: .darkAqua)
+            created.delegate = self
+            created.contentViewController = controller
+            created.setContentSize(NSSize(width: 320, height: controller.fittedWindowHeight))
             window = created
+            panelController = controller
+            controller.prepareForDisplay()
             panel = created
         }
         if resetPosition {
-            positionWindow(panel)
+            positionWindow(panel, placement: placement)
+        }
+        // Activate before ordering so WindowServer presents the panel directly as active/key in one pass.
+        if !NSApp.isActive {
+            NSApp.activate(ignoringOtherApps: true)
         }
         panel.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        // Paint the window on frame 1 before clearing initial focus or kicking off background refreshes.
-        DispatchQueue.main.async {
+        // Clear initial automatic focus synchronously before frame 1 commits (Tab still focuses controls).
+        if panel.firstResponder !== panel {
             panel.makeFirstResponder(nil)
+        }
+        // Kick off background refreshes after frame 1 commits.
+        DispatchQueue.main.async {
+            self.controls.metrics.refreshDisplayState()
             Self.model.refresh()
             Self.loginItem.reload()
         }
     }
 
-    private func positionWindow(_ panel: NSWindow) {
-        panel.layoutIfNeeded()
+    private func positionWindow(_ panel: NSWindow, placement: (frame: NSRect, screen: NSScreen)?) {
         let width = max(panel.frame.width, 320)
         let margin: CGFloat = 12
-        if let (iconFrame, screen) = statusItemOnScreen() {
+        let targetTopLeft: NSPoint?
+        if let (iconFrame, screen) = placement {
             let area = screen.visibleFrame
             let idealX = iconFrame.midX - width / 2
             let x = min(max(idealX, area.minX + margin), area.maxX - width - margin)
-            panel.setFrameTopLeftPoint(NSPoint(x: x, y: area.maxY - 8))
+            targetTopLeft = NSPoint(x: x, y: area.maxY - 8)
         } else if let screen = NSScreen.main {
             let area = screen.visibleFrame
-            panel.setFrameTopLeftPoint(NSPoint(x: area.maxX - width - margin, y: area.maxY - 8))
+            targetTopLeft = NSPoint(x: area.maxX - width - margin, y: area.maxY - 8)
+        } else {
+            targetTopLeft = nil
+        }
+        if let target = targetTopLeft {
+            let currentTopLeft = NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
+            if abs(currentTopLeft.x - target.x) > 0.5 || abs(currentTopLeft.y - target.y) > 0.5 {
+                panel.setFrameTopLeftPoint(target)
+            }
         } else {
             panel.center()
         }
@@ -218,7 +342,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let frame = buttonWindow.frame
         // Before WindowServer lays out a newly created status item, its frame can sit at (0, 0, 0, 0).
         guard frame.width > 0, frame.height > 0, frame.minY > 0 else { return nil }
-        guard let screen = NSScreen.screens.first(where: { $0.frame.intersects(frame) }) else { return nil }
+        guard let screen = buttonWindow.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(frame) }) else { return nil }
         guard let right = screen.auxiliaryTopRightArea, let left = screen.auxiliaryTopLeftArea else {
             return (frame, screen)  // no notch
         }
@@ -230,6 +354,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// False when the status item sits under the notch (outside the areas beside it) or off screen.
     private func statusItemIsVisible() -> Bool {
         statusItemOnScreen() != nil
+    }
+}
+
+@MainActor @Observable
+final class PanelSize {
+    var available: CGFloat = 680
+    func update(_ screen: NSScreen?) {
+        updateHeight(screen?.visibleFrame.height)
+    }
+
+    func prepareForOpen(resetPosition: Bool, windowHeight: CGFloat?, targetHeight: CGFloat?) {
+        updateHeight(resetPosition ? targetHeight ?? windowHeight : windowHeight ?? targetHeight)
+    }
+
+    private func updateHeight(_ height: CGFloat?) {
+        guard let height else { return }
+        let next = max(120, height - 44)
+        if available != next { available = next }
+    }
+}
+
+struct SizedPanel: View {
+    let size: PanelSize
+    let controller: SceneController
+    @State private var naturalHeight: CGFloat = 0
+    private var bodyContent: some View {
+        PanelView(model: controller.model, loginItem: AppDelegate.loginItem,
+                  updates: AppDelegate.updates, controller: controller)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Color.clear.frame(height: 20)
+            // Keep a single panel identity as the display height changes. In
+            // particular, resizing must not restart a hold or discard a chart selection.
+            ScrollView {
+                bodyContent.fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { naturalHeight = $0 }
+            }
+            .scrollDisabled(naturalHeight <= size.available)
+            .frame(width: 320, height: min(naturalHeight > 0 ? naturalHeight : 180, size.available))
+        }
+        .background(Theme.ground)
     }
 }
 

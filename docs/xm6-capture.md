@@ -47,3 +47,25 @@ The WH-1000XM6 noise-control setter is 9 bytes:
 Earlier development builds sent only the first 7 bytes. On 2026-12-10, a 7-byte Ambient set was echoed in a `69 19` notification, but the immediate `67 19` readback came back as Off (`67 19 01 00 01 00 14 00 00`).
 
 Muffle sends all 9 bytes with the final two bytes set to `00 00` (Auto Ambient Sound off, adaptive sensitivity Standard). On the same WH-1000XM6, Off, Noise Cancelling, Ambient Sound, and ambient levels 1, 12, 16, and 20 all read back in both `69 19` and `67 19` exactly as sent.
+
+## Temporary noise control on firmware 3.1.5 (2026-12-18)
+
+A WH-1000XM6 on firmware 3.1.5 reported these results using the existing gated 9-byte setter. Each observation below compared the notification with a fresh noise query. No new command is needed.
+
+| Start | Temporary mode | Requested return | Observed return |
+| --- | --- | --- | --- |
+| Ambient 3, voice off | Ambient 20, voice on | Ambient 3, voice off | Both fields restored |
+| Ambient 12, voice off | Ambient 20, voice on | Ambient 12, voice off | Both fields restored |
+| Cancel, stored level 12, voice off | Ambient 20, voice on | Cancel, stored level 12, voice off | Cancel, stored level 20, voice on |
+| Off, stored level 12, voice off | Ambient 20, voice on | Off, stored level 12, voice off | Off, stored level 20, voice on |
+
+In Cancel and Off the stored voice flag can be 1. It has no effect on the active mode. The headset retained the temporary level and voice flag in those modes, so a direct return cannot restore the full state. Never retry a failed restoration automatically. For recovery during the test, setting the desired level and voice while in Ambient and then choosing Cancel restored the original full report. Keep other firmware gated until independently verified.
+
+
+### Verified staged restoration
+
+On the same firmware, a planned two-step return restored the complete report in both Cancel and Off. For each mode we tried a stored level of 3 with voice disabled and 12 with voice enabled. From Ambient 20 with voice enabled, first set the saved Ambient level and voice flag while still in Ambient. Wait for confirmed readback before requesting the original mode. The final notification and fresh read agreed in all four trials, including the retained voice bit when it was on.
+
+The integrated controller also returned to the exact pre-hold state from each of Cancel, Off and Ambient with a panel refresh and battery poll requested during the hold. The remembered voice preference, EQ and DSEE remained unchanged. If the saved Ambient pair already matches, skip its write. If a reply conflicts, the session changes or the first step cannot be verified, never send the next step. No failed write is retried.
+
+A matching notification can arrive after the read reply. On a 3.1.5 hold, one level-20 notification followed the matching full reply by 34 ms. Before a subsequent noise write, the controller waits for the outstanding Ambient notification and repeats the fresh read if it had to wait. Missing or conflicting confirmation stops the sequence and surfaces manual recovery. The headset has no conditional write, so the final physical-button race remains possible.

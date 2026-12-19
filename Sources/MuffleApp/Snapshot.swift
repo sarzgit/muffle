@@ -9,9 +9,10 @@ import SwiftUI
 enum Snapshot {
     static func runIfRequested() {
         let args = CommandLine.arguments
-        guard let flag = args.firstIndex(of: "--snapshot"), flag + 1 < args.count else { return }
-        let path = args[flag + 1]
-        let variant = flag + 2 < args.count ? args[flag + 2] : "default"
+        let demo = args.contains("--demo")
+        let flag = args.firstIndex(of: "--snapshot")
+        guard demo || (flag.map { $0 + 1 < args.count } ?? false) else { return }
+        let variant = flag.flatMap { $0 + 2 < args.count ? args[$0 + 2] : nil } ?? "default"
 
         let sample = SampleHeadset(variant: variant)
         let model = HeadsetModel(opener: {
@@ -22,16 +23,53 @@ enum Snapshot {
         model.connect()
         RunLoop.main.run(until: Date().addingTimeInterval(0.3))
 
-        let host = NSHostingView(rootView: PanelView(model: model, loginItem: LoginItem(), showUpdatesButton: true))
-        host.frame.size = host.fittingSize
-        let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        let controls = SceneController(model: model, sample: true)
+        controls.start()
+        if demo {
+            let size = PanelSize()
+            let vc = NativePanelViewController(size: size, model: model, loginItem: LoginItem(), controller: controls)
+            _ = vc.view
+            let window = NSWindow(contentViewController: vc)
+            window.title = "Muffle · Offline demo"
+            window.styleMask = [.titled, .closable, .fullSizeContentView]
+            window.titleVisibility = .hidden
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
+            window.backgroundColor = Theme.nsGround
+            window.isReleasedWhenClosed = false
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.setContentSize(NSSize(width: 320, height: vc.fittedWindowHeight))
+            vc.prepareForDisplay()
+            window.center()
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            let observer = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: window, queue: .main
+            ) { _ in MainActor.assumeIsolated { NSApp.terminate(nil) } }
+            withExtendedLifetime(observer) { NSApp.run() }
+            exit(0)
+        }
+        guard let flag else { exit(1) }
+        let path = args[flag + 1]
+        let size = PanelSize()
+        size.available = 2000
+        let vc = NativePanelViewController(size: size, model: model, loginItem: LoginItem(),
+                                           showUpdatesButton: true, controller: controls)
+        let panelSize = vc.layoutForSnapshot()
+        let contentView = vc.snapshotContentView
+        contentView.removeFromSuperview()
+        contentView.wantsLayer = true
+        contentView.layer?.backgroundColor = Theme.nsGround.cgColor
+        contentView.frame = NSRect(origin: .zero, size: panelSize)
+        let window = NSWindow(contentRect: contentView.frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: .darkAqua)
-        window.contentView = host
-        host.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        window.backgroundColor = Theme.nsGround
+        window.contentView = contentView
+        contentView.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
 
-        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { exit(1) }
-        host.cacheDisplay(in: host.bounds, to: rep)
+        guard let rep = contentView.bitmapImageRepForCachingDisplay(in: contentView.bounds) else { exit(1) }
+        contentView.cacheDisplay(in: contentView.bounds, to: rep)
         guard let png = rep.representation(using: .png, properties: [:]) else { exit(1) }
         do {
             try png.write(to: URL(fileURLWithPath: path))
@@ -45,13 +83,21 @@ enum Snapshot {
 
 /// The captured XM6 state offline, or sample states for the six-band models.
 @MainActor
-private final class SampleHeadset: HeadsetControl {
+final class SampleHeadset: HeadsetControl {
     var state = HeadsetState()
     let deviceName: String
     let profile: DeviceProfile
     var onStateChange: ((HeadsetState) -> Void)?
     var onClose: ((HeadsetError) -> Void)?
     let isClosed = false
+    let address = "snapshot-device"
+    lazy var coordinator: HeadsetCoordinator? = HeadsetCoordinator.simulated(
+        state: { [unowned self] in state },
+        publish: { [unowned self] in
+            state = $0
+            onStateChange?($0)
+        }
+    )
 
     init(variant: String) {
         switch variant {
@@ -79,7 +125,7 @@ private final class SampleHeadset: HeadsetControl {
             }
             return
         }
-        state.battery = Battery(percent: 50, charging: false)
+        state.battery = Battery(percent: 62, charging: false)
         state.codec = .aac
         state.firmware = "3.1.5"
         state.noise = variant == "ambient"

@@ -13,7 +13,7 @@ public struct PacketStream: Sendable {
     public private(set) var droppedFrames = 0
 
     /// Unescaped bytes of the frame in progress, valid only while `inFrame` is true.
-    private var inFrame = false
+    package private(set) var inFrame = false
     private var buffer: [UInt8] = []
     private var pendingEscape = false
     private var currentIsCorrupt = false

@@ -126,17 +126,35 @@ public struct Conversation: Sendable {
         return (id, pump(now: now))
     }
 
-    public mutating func receive<S: Sequence<UInt8>>(_ bytes: S, now: Double) -> [Event] {
+    /// The observer sees every decoded non-ACK before retransmission filtering. The flag is
+    /// true only for the first fresh reply eligible to satisfy the request in flight.
+    package mutating func receiveObserved<S: Sequence<UInt8>>(
+        _ bytes: S, now: Double, observe: (Packet, Bool) -> Void
+    ) -> [Event] {
         // A deadline that passed before these bytes arrived wins: a late reply must not succeed.
         if let current = inFlight, now >= current.deadline { return breakDown(.timedOut) + [.broken] }
         // The whole read is decoded before any of it is handled, so a request sent while handling it
         // sees every frame of this read as older than itself.
         var events: [Event] = []
         for (packet, start) in stream.feedWithStarts(bytes) {
+            if packet.needsAck {
+                let expected = inFlight.map {
+                    start > $0.startsSeenAtSend && $0.earlyReply == nil
+                        && $0.request.reply?.matches(packet) == true && packet != lastDelivered
+                } ?? false
+                observe(packet, expected)
+            }
             events += handle(packet, start: start, now: now)
         }
         return events
     }
+
+    public mutating func receive<S: Sequence<UInt8>>(_ bytes: S, now: Double) -> [Event] {
+        receiveObserved(bytes, now: now) { _, _ in }
+    }
+
+    package var droppedFrames: Int { stream.droppedFrames }
+    package var incompleteFrame: Bool { stream.inFrame }
 
     /// Call regularly. Fails the in-flight request once its deadline passes.
     public mutating func tick(now: Double) -> [Event] {

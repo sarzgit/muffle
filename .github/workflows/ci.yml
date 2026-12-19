@@ -19,6 +19,7 @@ jobs:
       matrix:
         os: [macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
 
@@ -28,7 +29,9 @@ jobs:
           swift --version
 
       - name: Unit tests
-        run: swift test
+        timeout-minutes: 10
+        # Panel layout and timer tests share the main actor on macOS.
+        run: swift test --no-parallel
 
       - name: Build the release disk image (universal Muffle.app)
         run: scripts/package-release.sh

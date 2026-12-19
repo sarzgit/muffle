@@ -29,5 +29,6 @@ let package = Package(
             linkerSettings: [.unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])]),
         .testTarget(name: "MuffleWireTests", dependencies: ["MuffleWire"]),
         .testTarget(name: "MuffleLinkTests", dependencies: ["MuffleLink", "MuffleWire"]),
+        .testTarget(name: "MuffleAppTests", dependencies: ["MuffleApp", "MuffleLink", "MuffleWire"]),
     ]
 )
