@@ -6,9 +6,9 @@
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-blue)
 [![License: MIT](https://img.shields.io/github/license/sarzgit/muffle)](LICENSE)
 
-A native macOS menu bar app for Sony wireless headphones. Check battery, switch Noise Cancelling and Ambient Sound, drag your equalizer curve, and toggle DSEE Extreme without reaching for your phone.
+Control your Sony headphones from the Mac menu bar. On the WH-1000XM6, **Quick Listen** lets voices through for 10 seconds, then restores your previous noise mode. Save noise control, EQ and DSEE settings together as **Scenes**.
 
-<img src="docs/panel.png" alt="Muffle menu bar panel showing battery, noise control, equalizer, and DSEE Extreme" width="320">
+<img src="docs/panel.png" alt="Muffle’s WH-1000XM6 panel with Coding, Music and Walking Scenes, noise cancelling selected, and Quick Listen controls" width="320">
 
 > **Status:** Verified on the **WH-1000XM6**. Other Sony models are either built in as untested or detected automatically — if you own any wireless Sony headphones or earbuds, [help test Muffle](https://github.com/sarzgit/muffle/issues/new?template=model-support.yml).
 >
@@ -29,7 +29,7 @@ Muffle does not switch Bluetooth codecs (macOS chooses the codec, so LDAC is not
 
 On a WH-1000XM6, choose **Coding**, **Music** or **Walking** to apply noise control and an EQ preset together. In **Manage > Scenes**, choose from six custom icons, pin up to three Scenes, and set noise control, EQ and DSEE individually. Unchanged settings stay as they are. A Scene can open a signed local Mac app once the headphones confirm the settings. A failed change can leave earlier settings applied. Check the panel before retrying.
 
-- **Quick Listen** temporarily switches Ambient Sound to level 20 with Focus on Voice. Hold the button or use **10 sec**. On XM6 firmware 3.1.5, start from Noise Cancelling, Off or Ambient. Muffle restores the saved Ambient level and Focus on Voice first, then returns to your original mode. Other firmware needs verification. If interrupted, check the current noise setting. See the [hardware checks](docs/xm6-capture.md#temporary-noise-control-on-firmware-315-2026-12-18).
+- **Quick Listen** temporarily switches Ambient Sound to level 20 with Focus on Voice. Click **10 sec** or hold **Quick Listen** for up to 30 seconds. On XM6 firmware 3.1.5, start from Noise Cancelling, Off or Ambient. Muffle restores the saved Ambient level and Focus on Voice first, then returns to your original mode. Other firmware needs verification. If interrupted, check the current noise setting. See the [hardware checks](docs/xm6-capture.md#temporary-noise-control-on-firmware-315-2026-12-18).
 - **Manage > Shortcuts** assigns global combinations to Scenes, noise modes and Quick Listen. No keys are assigned by default. **Overlay** controls visual feedback.
 - **Manage > Data** has separate opt-ins for Listening History and battery learning. You can pause or clear either while offline. History estimates active audio output to the connected headset on this Mac while Muffle runs. It needs macOS 14.2 or later. Calls, silent streams and short pauses can count. It cannot see phone playback.
 - **Battery learning** shows an **Early estimate** of time until 10% once Muffle observes about 30 percentage points of stable discharge. Enable **Learn discharge rate** in **Manage > Data**. Short sessions count, and you can recharge whenever you like.
