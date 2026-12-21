@@ -6,6 +6,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <link>https://raw.githubusercontent.com/sarzgit/muffle/main/appcast.xml</link>
         <language>en</language>
         <item>
+            <title>Muffle 0.2.0</title>
+            <pubDate>Mon, 21 Dec 2026 16:40:59 GMT</pubDate>
+            <sparkle:version>3</sparkle:version>
+            <sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description>&lt;ul&gt;&lt;li&gt;Added editable Scenes with six original icons, verified settings and an optional signed app launch on WH-1000XM6.&lt;/li&gt;&lt;li&gt;Added Quick Listen from Noise Cancelling, Ambient and Off on WH-1000XM6 firmware 3.1.5, configurable global shortcuts and an optional feedback overlay.&lt;/li&gt;&lt;li&gt;Added local, opt-in listening history and battery learning. Early time estimates appear after about 30 percentage points of stable discharge and improve with use.&lt;/li&gt;&lt;li&gt;Added an offline demo with sample data.&lt;/li&gt;&lt;/ul&gt;</description>
+            <sparkle:fullReleaseNotesLink>https://github.com/sarzgit/muffle/releases/tag/v0.2.0</sparkle:fullReleaseNotesLink>
+            <enclosure url="https://github.com/sarzgit/muffle/releases/download/v0.2.0/Muffle-0.2.0.dmg" type="application/octet-stream" sparkle:edSignature="KD0OSW6qspqan+50/I2s140HdrN1Vels5ZS4kg6xEEepaEbrztXbaYUIu/xJ9CTaJaribWpWQ5LHtL78MwXRBQ==" length="4970235"></enclosure>
+        </item>
+        <item>
             <title>Muffle 0.1.1</title>
             <pubDate>Fri, 11 Dec 2026 04:18:00 GMT</pubDate>
             <sparkle:version>2</sparkle:version>
@@ -27,6 +37,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: nEsytfJBhrF35E7q4SLSrcXln5GYkjoQzokAiWBUE9mlXUcjq7dWltql07wTQeObfuYVO+JZEMY5dW24xjJNBw==
-length: 4693
+edSignature: HEzYQtH2uifkgLLZAGR2h7vu78bYg4sNzP5gj1R1NxSDazcZdUBHJwVWMm+hIkyXFt9EdGOjjebz2R8HaPbLBQ==
+length: 6042
 -->
