@@ -25,7 +25,7 @@ A native macOS menu bar app for Sony wireless headphones. Check battery, switch 
 
 Muffle does not switch Bluetooth codecs (macOS chooses the codec, so LDAC is not supported), update firmware, or show Now Playing.
 
-### Scenes and listening tools (unreleased)
+### Scenes and listening tools
 
 On a WH-1000XM6, choose **Coding**, **Music** or **Walking** to apply noise control and an EQ preset together. In **Manage > Scenes**, choose from six custom icons, pin up to three Scenes, and set noise control, EQ and DSEE individually. Unchanged settings stay as they are. A Scene can open a signed local Mac app once the headphones confirm the settings. A failed change can leave earlier settings applied. Check the panel before retrying.
 
