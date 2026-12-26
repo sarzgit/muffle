@@ -510,20 +510,10 @@ final class ListeningMetrics {
     // MARK: - Chart & Diagnostics Queries
 
     func historySummary(for period: HistoryPeriod, deviceID: String? = nil) -> HistorySummary {
-        let targetID = deviceID ?? activeDevice?.id
-        let buckets: [HourBucket]
-        if let targetID {
-            ensureLoaded(deviceID: targetID)
-            buckets = historyTrackers[targetID]?.snapshotBucketsIncludingActive() ?? []
-        } else {
-            buckets = []
+        if let targetID = deviceID ?? activeDevice?.id {
+            return historyTracker(for: targetID).summary(for: period)
         }
-        return HistoryAggregator.summary(
-            for: period,
-            buckets: buckets,
-            now: clock.now,
-            timeZone: clock.timeZone
-        )
+        return HistoryAggregator.summary(for: period, buckets: [], now: clock.now, timeZone: clock.timeZone)
     }
 
     func evaluateBattery(for deviceID: String? = nil) -> BatteryForecastEvaluation {

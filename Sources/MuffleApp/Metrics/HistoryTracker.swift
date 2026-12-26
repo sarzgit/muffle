@@ -150,6 +150,46 @@ final class HistoryTracker {
         return MetricsStore.pruneHistoryBuckets(Self.sortedBuckets(snapshot), relativeTo: now, calendar: calendar)
     }
 
+    /// Read only the chart's civil days, then sort them together in UTC order as in a full snapshot.
+    func summary(for period: HistoryPeriod, locale: Locale = Locale(identifier: "en_US_POSIX")) -> HistorySummary {
+        let now = clock.now
+        let zone = clock.timeZone
+        let elapsed = activeStartUptime.map { clock.monotonicSeconds - $0 }
+        let calendar = HistoryAggregator.gregorianCalendar(timeZone: zone)
+        var snapshot: Days = [:]
+        for day in Self.chartDays(for: period, now: now, calendar: calendar) {
+            // An empty day can still receive time from the open interval.
+            snapshot[day] = bucketsByDay[day] ?? [:]
+        }
+        if let elapsed {
+            Self.accumulate(duration: elapsed, endingAt: now, timeZone: zone) { key, slice in
+                let day = CivilDay(year: key.year, month: key.month, day: key.day)
+                guard snapshot[day] != nil else { return }
+                Self.merge(key, seconds: slice, into: &snapshot[day, default: [:]])
+            }
+        }
+        let buckets = MetricsStore.pruneHistoryBuckets(Self.sortedBuckets(snapshot), relativeTo: now, calendar: calendar)
+        return HistoryAggregator.summary(for: period, buckets: buckets, now: now, timeZone: zone, locale: locale)
+    }
+
+    private static func chartDays(for period: HistoryPeriod, now: Date, calendar: Calendar) -> [CivilDay] {
+        func civilDay(_ date: Date) -> CivilDay {
+            let parts = calendar.dateComponents([.year, .month, .day], from: date)
+            return CivilDay(year: parts.year ?? 0, month: parts.month ?? 0, day: parts.day ?? 0)
+        }
+
+        switch period {
+        case .day:
+            return [civilDay(now)]
+        case .week:
+            let start = HistoryAggregator.weekStart(containing: now, calendar: calendar)
+            return (0..<7).map { civilDay(calendar.date(byAdding: .day, value: $0, to: start) ?? start) }
+        case .month:
+            let (year, month, count) = HistoryAggregator.monthComponents(for: now, calendar: calendar)
+            return (1...count).map { CivilDay(year: year, month: month, day: $0) }
+        }
+    }
+
     private static func merge(_ key: HourBucketKey, seconds: Double, into hours: inout Hours) {
         hours[key] = min((hours[key] ?? 0) + seconds, HourBucket.maxSecondsPerHour)
     }
@@ -310,6 +350,14 @@ enum HistoryAggregator {
 
     // MARK: Week (Monday through Sunday containing `now`)
 
+    fileprivate static func weekStart(containing now: Date, calendar cal: Calendar) -> Date {
+        let todayStart = cal.startOfDay(for: now)
+        // Weekday: 1 = Sun, 2 = Mon, ..., 7 = Sat -> offset from Monday: (weekday + 5) % 7
+        let weekday = cal.component(.weekday, from: todayStart)
+        let offsetFromMonday = (weekday + 5) % 7
+        return cal.date(byAdding: .day, value: -offsetFromMonday, to: todayStart) ?? todayStart
+    }
+
     private static func weekSummary(
         buckets: [HourBucket],
         now: Date,
@@ -317,11 +365,7 @@ enum HistoryAggregator {
         locale: Locale
     ) -> HistorySummary {
         let cal = gregorianCalendar(timeZone: timeZone)
-        let todayStart = cal.startOfDay(for: now)
-        // Weekday: 1 = Sun, 2 = Mon, ..., 7 = Sat -> offset from Monday: (weekday + 5) % 7
-        let weekday = cal.component(.weekday, from: todayStart)
-        let offsetFromMonday = (weekday + 5) % 7
-        let weekStart = cal.date(byAdding: .day, value: -offsetFromMonday, to: todayStart) ?? todayStart
+        let weekStart = Self.weekStart(containing: now, calendar: cal)
 
         let tickLetters = ["M", "T", "W", "T", "F", "S", "S"]
         let dayNameFormatter = DateFormatter()
@@ -366,6 +410,12 @@ enum HistoryAggregator {
 
     // MARK: Month (1-7, 8-14, 15-21, 22-28, [29-end])
 
+    fileprivate static func monthComponents(for now: Date, calendar: Calendar) -> (year: Int, month: Int, days: Int) {
+        let parts = calendar.dateComponents([.year, .month], from: now)
+        let days = calendar.range(of: .day, in: .month, for: now)?.count ?? 31
+        return (parts.year ?? 2026, parts.month ?? 1, days)
+    }
+
     private static func monthSummary(
         buckets: [HourBucket],
         now: Date,
@@ -373,10 +423,7 @@ enum HistoryAggregator {
         locale: Locale
     ) -> HistorySummary {
         let cal = gregorianCalendar(timeZone: timeZone)
-        let comps = cal.dateComponents([.year, .month, .day], from: now)
-        let year = comps.year ?? 2026
-        let month = comps.month ?? 1
-        let daysInMonth = cal.range(of: .day, in: .month, for: now)?.count ?? 31
+        let (year, month, daysInMonth) = monthComponents(for: now, calendar: cal)
 
         var ranges: [ClosedRange<Int>] = [1...7, 8...14, 15...21, 22...28]
         if daysInMonth > 28 {
