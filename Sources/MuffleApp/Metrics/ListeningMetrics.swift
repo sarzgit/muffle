@@ -446,7 +446,7 @@ final class ListeningMetrics {
 
     func hasHistoryData(for deviceID: String) -> Bool {
         ensureLoaded(deviceID: deviceID)
-        return !(historyTrackers[deviceID]?.snapshotBucketsIncludingActive().isEmpty ?? true)
+        return historyTrackers[deviceID]?.hasUnexpiredData == true
             || canClearProtected(.history(deviceID: deviceID))
     }
 

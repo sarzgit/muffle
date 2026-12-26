@@ -118,6 +118,26 @@ final class HistoryTracker {
         return changed
     }
 
+    /// A positive live slice can add a retained hour, but cannot invalidate a stored one.
+    var hasUnexpiredData: Bool {
+        guard !bucketsByDay.isEmpty || activeStartUptime != nil else { return false }
+        let now = clock.now
+        let zone = clock.timeZone
+        let duration = activeStartUptime.map { clock.monotonicSeconds - $0 }
+        let calendar = HistoryAggregator.gregorianCalendar(timeZone: zone)
+        let cutoff = MetricsStore.historyCutoff(relativeTo: now, calendar: calendar)
+
+        func retained(_ key: HourBucketKey, _ seconds: Double) -> Bool {
+            HourBucket(key: key, seconds: seconds).isValid(endingOnOrAfter: cutoff)
+        }
+
+        for hours in bucketsByDay.values {
+            if hours.contains(where: { retained($0.key, $0.value) }) { return true }
+        }
+        guard let duration else { return false }
+        return Self.containsSlice(duration: duration, endingAt: now, timeZone: zone, where: retained)
+    }
+
     /// Merge live time into a copy of today's hours only. Offsets remain distinct on repeated hours.
     func todayTotalSeconds() -> Double {
         let now = clock.now
@@ -223,7 +243,19 @@ final class HistoryTracker {
         timeZone: TimeZone,
         apply: (HourBucketKey, Double) -> Void
     ) {
-        guard duration > 0, duration.isFinite else { return }
+        _ = containsSlice(duration: duration, endingAt: wallEnd, timeZone: timeZone) { key, slice in
+            apply(key, slice)
+            return false
+        }
+    }
+
+    private static func containsSlice(
+        duration: Double,
+        endingAt wallEnd: Date,
+        timeZone: TimeZone,
+        where matches: (HourBucketKey, Double) -> Bool
+    ) -> Bool {
+        guard duration > 0, duration.isFinite else { return false }
         var cursor = wallEnd.addingTimeInterval(-duration)
         let endEpoch = wallEnd.timeIntervalSince1970
 
@@ -271,12 +303,11 @@ final class HistoryTracker {
                 hour: hour,
                 utcOffsetSeconds: offset
             )
-            if key.utcStartEpochSeconds != nil {
-                apply(key, slice)
-            }
+            if key.utcStartEpochSeconds != nil, matches(key, slice) { return true }
 
             cursor = cursor.addingTimeInterval(slice)
         }
+        return false
     }
 }
 
