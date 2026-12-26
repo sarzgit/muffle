@@ -225,7 +225,6 @@ class ActionBoxView: FlippedView {
     }
 }
 
-/// Zero-CoreUI lightweight text/icon button replacing heavy macOS 27 NSButton widgets.
 @MainActor
 final class NativeTextButton: ActionBoxView {
     enum IconSide { case leading, trailing }
@@ -349,7 +348,6 @@ final class NativeTextButton: ActionBoxView {
     }
 }
 
-/// GPU-composited lightweight checkbox matching macOS dark style with crisp disabled visibility.
 @MainActor
 final class NativeCheckboxView: ActionBoxView {
     var onToggle: ((Bool) -> Void)?
@@ -397,17 +395,16 @@ final class NativeCheckboxView: ActionBoxView {
             guard let self else { return }
             self.onToggle?(!self.checked)
         }
-        updateVisuals(force: true)
+        updateVisuals()
     }
 
     func setChecked(_ value: Bool) {
         guard checked != value else { return }
         checked = value
-        updateVisuals(force: false)
+        updateVisuals()
     }
 
-    private func updateVisuals(force: Bool) {
-        _ = force
+    private func updateVisuals() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if checked {
@@ -424,7 +421,6 @@ final class NativeCheckboxView: ActionBoxView {
     }
 }
 
-/// GPU-composited small switch (26x15pt) avoiding macOS 27 CoreUI Liquid Glass widget overhead.
 @MainActor
 final class NativeToggleSwitch: ActionBoxView {
     static let switchSize = CGSize(width: 26, height: 15)
@@ -477,7 +473,6 @@ final class NativeToggleSwitch: ActionBoxView {
     }
 }
 
-/// GPU-composited continuous Ambient slider (1...20) avoiding CoreUI NSSlider widget overhead.
 @MainActor
 final class NativeAmbientSlider: FlippedView {
     var onDragChange: ((Double) -> Void)?
@@ -486,6 +481,7 @@ final class NativeAmbientSlider: FlippedView {
 
     var isEnabled: Bool = true {
         didSet {
+            setAccessibilityEnabled(isEnabled)
             let next: CGFloat = isEnabled ? 1.0 : 0.5
             if alphaValue != next { alphaValue = next }
         }
@@ -506,6 +502,7 @@ final class NativeAmbientSlider: FlippedView {
         setAccessibilityElement(true)
         setAccessibilityRole(.slider)
         setAccessibilityLabel("Ambient level")
+        setAccessibilityValue("\(Int(value))")
 
         trackLayer.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
         trackLayer.cornerRadius = 2
@@ -687,7 +684,7 @@ final class NativeEqualizerGraphView: FlippedView {
         range: Int,
         controlRevision: Int
     ) {
-        let reset = self.preset != preset
+        let reset = self.preset != preset || self.bands.count != bands.count || self.labels != labels
             || self.presetSelections != presetSelections
             || self.controlRevision != controlRevision
         self.bands = bands
@@ -874,10 +871,12 @@ final class NativeEqualizerGraphView: FlippedView {
         updateLayers()
     }
 
-    func nudgeBand(_ index: Int, by step: Int) {
-        guard isEnabled, bands.indices.contains(index) else { return }
+    @discardableResult
+    func nudgeBand(_ index: Int, by step: Int) -> Bool {
+        guard isEnabled, !isHiddenOrHasHiddenAncestor, bands.indices.contains(index) else { return false }
         focusedBand = index
         nudge(step)
+        return true
     }
 
     private func nudge(_ step: Int) {
@@ -895,7 +894,7 @@ final class NativeEqualizerGraphView: FlippedView {
             if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
             guard let self, !Task.isCancelled else { return }
             self.commitTask = nil
-            if self.draft != self.bands {
+            if self.isEnabled, !self.isHiddenOrHasHiddenAncestor, self.draft != self.bands {
                 self.onCommit?(self.draft)
             }
         }
@@ -934,13 +933,11 @@ private final class EqualizerBandAXView: NSView {
     }
 
     override func accessibilityPerformIncrement() -> Bool {
-        owner?.nudgeBand(index, by: 1)
-        return true
+        owner?.nudgeBand(index, by: 1) ?? false
     }
 
     override func accessibilityPerformDecrement() -> Bool {
-        owner?.nudgeBand(index, by: -1)
-        return true
+        owner?.nudgeBand(index, by: -1) ?? false
     }
 }
 
@@ -1022,7 +1019,6 @@ private final class QuickListenHoldView: FlippedView {
     private var mouseHolding = false
     private var keyboardHold = false
     private var isDisabled = false
-    private var isFocused = false
 
     override var acceptsFirstResponder: Bool { !isDisabled }
 
@@ -1081,13 +1077,11 @@ private final class QuickListenHoldView: FlippedView {
     }
 
     override func becomeFirstResponder() -> Bool {
-        isFocused = true
         focusLayer.isHidden = false
         return super.becomeFirstResponder()
     }
 
     override func resignFirstResponder() -> Bool {
-        isFocused = false
         focusLayer.isHidden = true
         if keyboardHold { releaseHold() }
         return super.resignFirstResponder()
@@ -1454,9 +1448,11 @@ final class NativeHistoryPanelView: FlippedView {
     }
 
     private func updateReadoutAndChart(device: MetricsDeviceRecord?, summary: HistorySummary) {
-        if summary.isEmpty {
-            selectedBarIndex = nil
-            hoveredBarIndex = nil
+        if let selectedBarIndex, summary.isEmpty || !summary.bars.indices.contains(selectedBarIndex) {
+            self.selectedBarIndex = nil
+        }
+        if let hoveredBarIndex, summary.isEmpty || !summary.bars.indices.contains(hoveredBarIndex) {
+            self.hoveredBarIndex = nil
         }
         let activeBarIndex = selectedBarIndex ?? hoveredBarIndex
         let inspectedBar: HistoryBarItem? = activeBarIndex.flatMap { summary.bars.indices.contains($0) ? summary.bars[$0] : nil }

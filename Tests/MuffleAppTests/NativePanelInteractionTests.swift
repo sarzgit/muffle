@@ -19,7 +19,7 @@ struct NativePanelInteractionTests {
     private func makePanel(_ controller: SceneController) -> NativePanelViewController {
         let size = PanelSize()
         size.prepareForOpen(resetPosition: true, windowHeight: nil, targetHeight: 1000)
-        let panel = NativePanelViewController(size: size, model: controller.model, loginItem: LoginItem(), controller: controller)
+        let panel = NativePanelViewController(size: size, model: controller.model, loginItem: .offline(), controller: controller)
         _ = panel.view
         panel.prepareForDisplay()
         return panel
@@ -68,6 +68,95 @@ struct NativePanelInteractionTests {
         #expect(slider.accessibilityValue() as? String == String(original), action)
     }
 
+    @Test("An invalid EQ update cancels keyboard edits even after the graph returns")
+    func invalidEQ() async throws {
+        async let bands: Void = checkEQ(invalid: .bands)
+        async let labels: Void = checkEQ(invalid: .labels)
+        async let missing: Void = checkEQ(invalid: .setting)
+        async let valid: Void = checkEQ(invalid: nil)
+        _ = try await (bands, labels, missing, valid)
+    }
+
+    private enum InvalidEQ { case bands, labels, setting }
+
+    private func checkEQ(invalid: InvalidEQ?) async throws {
+        let headset = SampleHeadset(variant: "default")
+        let model = HeadsetModel(opener: { headset })
+        let controller = SceneController(model: model, sample: true)
+        defer { controller.stop() }
+        model.connect()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !model.isConnected, ContinuousClock.now < deadline { await Task.yield() }
+        try #require(model.isConnected)
+        let panel = makePanel(controller)
+        let graph = try #require(panel.view.descendants.compactMap { $0 as? NativeEqualizerGraphView }.first)
+        let band = try #require(graph.subviews.first { $0.accessibilityRole() == .slider })
+        let initial = try #require(headset.state.equalizer)
+        try #require(band.accessibilityPerformDecrement())
+        if let invalid {
+            var changed = headset.state
+            switch invalid {
+            case .bands: changed.equalizer?.bands.removeLast()
+            case .labels: changed.bandFrequencies?.removeLast()
+            case .setting: changed.equalizer = nil
+            }
+            headset.onStateChange?(changed)
+            _ = panel.layoutForSnapshot()
+            try #require(graph.isHiddenOrHasHiddenAncestor)
+            #expect(!band.accessibilityPerformDecrement())
+            headset.onStateChange?(headset.state)
+            _ = panel.layoutForSnapshot()
+            try #require(!graph.isHiddenOrHasHiddenAncestor)
+        }
+        try await Task.sleep(for: .milliseconds(600))
+        if invalid != nil {
+            #expect(headset.state.equalizer == initial)
+        } else {
+            var expected = initial.bands
+            expected[0] -= 1
+            #expect(headset.state.equalizer?.bands == expected)
+        }
+    }
+
+    @Test func accessibleSliders() throws {
+        let slider = NativeAmbientSlider()
+        slider.setValue(10)
+        #expect(slider.accessibilityValue() as? String == "10")
+        slider.isEnabled = false
+        #expect(!slider.isAccessibilityEnabled())
+        #expect(!slider.accessibilityPerformIncrement())
+
+        let graph = NativeEqualizerGraphView()
+        graph.update(bands: [0], preset: 0, presetSelections: 0, labels: ["31"], range: 6, controlRevision: 0)
+        let band = try #require(graph.subviews.first { $0.accessibilityRole() == .slider })
+        graph.isEnabled = false
+        #expect(!band.accessibilityPerformIncrement())
+        #expect(!band.accessibilityPerformDecrement())
+    }
+
+    @Test("A reused Scene tile reflows as other pinned Scenes are added")
+    func sceneTileWidth() async throws {
+        let model = HeadsetModel(opener: { SampleHeadset(variant: "default") })
+        let controller = SceneController(model: model, sample: true)
+        defer { controller.stop() }
+        model.connect()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !model.isConnected, ContinuousClock.now < deadline { await Task.yield() }
+        try #require(model.isConnected)
+        var scenes = controller.library.scenes
+        scenes[0].name = "Deep focus project"
+        try #require(controller.save([scenes[0]]))
+        let panel = makePanel(controller)
+        let label = try #require(panel.view.descendants.compactMap { $0 as? NSTextField }.first {
+            $0.stringValue == scenes[0].name
+        })
+        let wide = label.frame
+        try #require(controller.save(scenes))
+        _ = panel.layoutForSnapshot()
+        #expect(label.frame.width < wide.width)
+        #expect(label.frame.height > wide.height)
+    }
+
     @Test("Opening History releases a panel Quick Listen hold")
     func historyReleasesPanelHold() async throws {
         let headset = SampleHeadset(variant: "default")
@@ -81,6 +170,10 @@ struct NativePanelInteractionTests {
         try #require(model.isConnected)
         let panel = makePanel(controller)
         controller.begin(.panel)
+        while !model.quickListening, ContinuousClock.now < deadline { await Task.yield() }
+        try #require(model.quickListening)
+        try #require(model.state.noise?.mode == .ambient)
+        try #require(model.state.noise?.ambientLevel == 20)
         try #require(controller.quickSource == .panel)
         let history = try #require(panel.view.descendants.first {
             $0.accessibilityLabel()?.hasPrefix("History") == true && $0.accessibilityRole() == .button

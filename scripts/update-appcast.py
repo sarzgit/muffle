@@ -53,9 +53,13 @@ else:
     tree = ET.ElementTree(rss)
 channel = rss.find("channel")
 
-# Drop an earlier entry for this version or build.
+# Sparkle compares build numbers. A rebuild may reuse its own current number only.
 for item in channel.findall("item"):
-    if item.findtext(f"{S}shortVersionString") == version or item.findtext(f"{S}version") == build:
+    same_version = item.findtext(f"{S}shortVersionString") == version
+    previous = int(item.findtext(f"{S}version"))
+    if previous > int(build) or (previous == int(build) and not same_version):
+        sys.exit(f"Build {build} must be newer than existing build {previous}")
+    if same_version:
         channel.remove(item)
 
 item = ET.Element("item")

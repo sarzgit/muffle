@@ -7,7 +7,12 @@ import os
 /// Turn on with `defaults write dev.sarzgit.muffle LogTraffic -bool true`, then read with
 /// `log show --predicate 'subsystem == "dev.sarzgit.muffle"'`.
 private let traffic = Logger(subsystem: "dev.sarzgit.muffle", category: "traffic")
-private let logTraffic = UserDefaults.standard.bool(forKey: "LogTraffic")
+
+func logTraffic(_ direction: String, _ bytes: [UInt8], defaults: UserDefaults = .standard,
+                write: (String) -> Void = { traffic.notice("\($0, privacy: .public)") }) {
+    guard defaults.bool(forKey: "LogTraffic") else { return }
+    write("\(direction) \(hexString(bytes))")
+}
 
 private func hexString(_ bytes: [UInt8]) -> String {
     bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
@@ -17,6 +22,7 @@ public enum HeadsetError: Error, Equatable, Sendable, CustomStringConvertible {
     case noHeadphones
     case bluetoothDenied
     case busy
+    case lockUnavailable
     case openFailed(Int32)
     /// The system reported success but returned no channel.
     case channelMissing
@@ -34,6 +40,7 @@ public enum HeadsetError: Error, Equatable, Sendable, CustomStringConvertible {
         case .noHeadphones: return "No connected headphones with the control service. Connect them for audio first."
         case .bluetoothDenied:
             return "Bluetooth access is off for Muffle. Turn it on in System Settings > Privacy & Security > Bluetooth."
+        case .lockUnavailable: return "Could not access Muffle’s control lock in Application Support."
         case .busy: return "Another Muffle process (app or CLI) is already talking to the headphones."
         case .openFailed(let code):
             return String(format: "Couldn't open the control channel (0x%08X). Close other headphone apps "
@@ -127,61 +134,45 @@ public final class HeadsetSession: NSObject {
     /// Nothing but the hello, model and firmware reads is sent until the headphones have proved they
     /// speak the v2 protocol (an exact eight-byte hello reply) and named a model Muffle has a profile for.
     public static func open(device: IOBluetoothDevice? = nil, forPanel: Bool = false) async throws -> HeadsetSession {
-        // Permission first: without it macOS may hide the headphones, which would read as "not connected".
-        guard await BluetoothPermission.ensure() == .allowed else { throw HeadsetError.bluetoothDenied }
-        let candidates: [(device: IOBluetoothDevice, family: HeadphoneFinder.Family)]
-        if let device {
-            candidates = device.isConnected() ? [(device, await HeadphoneFinder.resolve(device))] : []
-        } else {
-            candidates = await HeadphoneFinder.connected()
-        }
-        // Try each v2 headset in turn, so an unsupported or unreachable one doesn't hide a working one.
-        // Older-protocol headsets are only reported, never opened. If none works, report the first
-        // real failure, or else that the headphones aren't supported.
-        var firstUnsupported: HeadsetError?
-        var firstFailure: Error?
-        for candidate in candidates {
-            let name = candidate.device.name ?? "These headphones"
-            guard case .v2(let channel) = candidate.family else {
-                if candidate.family == .legacy { firstUnsupported = firstUnsupported ?? .notSupported(name) }
-                continue
-            }
-            // A failed open earlier in this process may still hold the lock while its channel
-            // drains (a few seconds, or up to the drain limit after a timeout). Wait for it, so this
-            // headset isn't skipped as "busy" because of Muffle's own cleanup.
-            if !Self.draining.isEmpty { await Self.waitForDrains() }
-            let session = HeadsetSession(device: candidate.device, channel: channel)
-            do {
-                try await session.openChannel()
-                try await session.identify(bluetoothName: name)
-                if forPanel {
-                    try await session.refreshForPanel()
-                } else {
-                    try await session.refresh()
-                }
-                return session
-            } catch HeadsetError.notSupported(let model) {
-                session.close()
-                firstUnsupported = firstUnsupported ?? .notSupported(model)
-            } catch HeadsetError.busy {
-                // Drains were waited for above, so this is another Muffle process: the same for
-                // every headset.
-                session.close()
-                throw HeadsetError.busy
-            } catch {
-                // This headset failed (refused, timed out, closed). A timed-out open keeps the lock
-                // until its channel drains; definite open failures release it immediately.
-                session.close()
-                firstFailure = firstFailure ?? error
-            }
-        }
-        if let firstFailure { throw firstFailure }
-        throw firstUnsupported ?? HeadsetError.noHeadphones
+        try await open(device: device, mode: forPanel ? .panel : .full)
     }
 
-    /// Hello and model; then switches the gate to the model's profile. Firmware is the first read of
-    /// the profile's refresh, so it's read once, as before.
-    private func identify(bluetoothName: String) async throws {
+    /// The CLI prints each probe reply as it arrives. Reading the full profile here would
+    /// repeat every request and swallow the first failed read before it could be diagnosed.
+    package static func openForProbe() async throws -> HeadsetSession {
+        try await open(device: nil, mode: .probe)
+    }
+
+    private enum OpenMode { case panel, full, probe }
+
+    private static func open(device: IOBluetoothDevice?, mode: OpenMode) async throws -> HeadsetSession {
+        guard await BluetoothPermission.ensure() == .allowed else { throw HeadsetError.bluetoothDenied }
+        let devices = device.map { $0.isConnected() ? [$0] : [] } ?? HeadphoneFinder.connectedAudioDevices()
+        return try await HeadphoneFinder.firstAvailable(
+            devices.map { ($0, HeadphoneFinder.family(of: $0)) },
+            name: { $0.name ?? "These headphones" }, resolve: HeadphoneFinder.resolve
+        ) { device, channel in
+            // A failed open can still own the lock until its channel finishes draining.
+            if !Self.draining.isEmpty { await Self.waitForDrains() }
+            let session = HeadsetSession(device: device, channel: channel)
+            do {
+                try await session.openChannel()
+                try await session.identify()
+                switch mode {
+                case .full: try await session.refresh()
+                case .panel: try await session.refreshForPanel()
+                case .probe: break
+                }
+                return session
+            } catch {
+                session.close()
+                throw error
+            }
+        }
+    }
+
+    /// The gate stays in discovery mode through both identification reads.
+    private func identify() async throws {
         let (helloQuery, modelQuery) = (DeviceProfile.identifySequence[0], DeviceProfile.identifySequence[1])
         let hello = try await perform(.read(helloQuery))
         guard let hello, Handshake.isV2Reply(hello.body) else { throw HeadsetError.handshakeFailed }
@@ -198,7 +189,7 @@ public final class HeadsetSession: NSObject {
     /// channel then has no owner and blocks the headphones' only control slot until their link drops.
     /// With the async call Muffle always holds the channel object, so a failure can close it.
     private func openChannel() async throws {
-        guard resources.lock.acquire() else { throw HeadsetError.busy }
+        try resources.lock.acquire()
         // While the open is in flight, `finish` must not release the lock: the channel handle only
         // arrives when the call returns, and it has to be closed before anyone else may open.
         openInProgress = true
@@ -275,8 +266,6 @@ public final class HeadsetSession: NSObject {
         closed = true
         drainingOpen = true
         Self.draining[ObjectIdentifier(self)] = self
-        resources.timer?.invalidate()
-        resources.timer = nil
         resources.channel?.close()
         onClose?(reason)
         Task { @MainActor [weak self] in
@@ -393,7 +382,8 @@ public final class HeadsetSession: NSObject {
     /// so only the live state reads block first paint, then refreshes static metadata and firmware
     /// in the background right after the panel appears.
     private func refreshForPanel() async throws {
-        let needsFrequencies = profile.refreshReads.contains { $0.body == Equalizer.frequencyQuery }
+        let reads = profile.refreshReads
+        let needsFrequencies = reads.contains { $0.body == Equalizer.frequencyQuery }
         let cached = StaticHeadsetCache.load(address: address, profile: profile, needsFrequencies: needsFrequencies)
         if let cached {
             state.equalizerCapability = cached.equalizerCapability
@@ -401,20 +391,21 @@ public final class HeadsetSession: NSObject {
             state.firmware = cached.firmware
         }
 
-        let staticQueries: Set<[UInt8]> = cached != nil
-            ? [Firmware.query, SpeakToChat.query, Equalizer.describeQuery, Equalizer.frequencyQuery]
-            : [Firmware.query, SpeakToChat.query]
-        let primary = profile.refreshReads.filter { !staticQueries.contains($0.body) }
+        var primary: [Request] = []
+        var deferred: [Request] = []
+        for request in reads where request.body != SpeakToChat.query {
+            let metadata = request.body == Equalizer.describeQuery || request.body == Equalizer.frequencyQuery
+            if request.body == Firmware.query || (cached != nil && metadata) {
+                deferred.append(request)
+            } else {
+                primary.append(request)
+            }
+        }
         try await performBatch(primary)
-
         if cached == nil {
             StaticHeadsetCache.save(state: state, address: address, profile: profile)
         }
 
-        let deferredQueries: [[UInt8]] = cached != nil
-            ? [Equalizer.describeQuery, Equalizer.frequencyQuery, Firmware.query]
-            : [Firmware.query]
-        let deferred = profile.refreshReads.filter { deferredQueries.contains($0.body) }
         if !deferred.isEmpty {
             control.refresh(.metadata) { [weak self] in
                 guard let self, !self.closed else { return }
@@ -448,8 +439,16 @@ public final class HeadsetSession: NSObject {
         else { throw HeadsetError.notConfirmed }
     }
 
+    package static func presetCode(_ text: String, capability: EqualizerCapability?) -> UInt8? {
+        guard let presets = capability?.presets else { return nil }
+        if let named = presets.first(where: { $0.name.lowercased() == text.lowercased() }) { return named.code }
+        let digits = text.lowercased().hasPrefix("0x") ? String(text.dropFirst(2)) : text
+        guard let code = UInt8(digits, radix: 16), presets.contains(where: { $0.code == code }) else { return nil }
+        return code
+    }
+
     public func selectPreset(_ code: UInt8) async throws {
-        guard state.equalizerCapability?.presets.contains(where: { $0.code == code }) ?? true else {
+        guard state.equalizerCapability?.presets.contains(where: { $0.code == code }) == true else {
             throw HeadsetError.refused(.malformedCommand(0x58))
         }
         let reply = try await performWriteAndRead(Equalizer.selectPreset(code), confirm: Equalizer.query)
@@ -505,7 +504,7 @@ public final class HeadsetSession: NSObject {
 
     private func received(_ bytes: [UInt8]) {
         // Raw, before decoding: ACKs, duplicates and frames the decoder drops all show up.
-        if logTraffic { traffic.notice("in  \(hexString(bytes), privacy: .public)") }
+        logTraffic("in ", bytes)
         let dropped = conversation.droppedFrames
         let events = conversation.receiveObserved(bytes, now: Self.clock(), observe: control.observe)
         if conversation.droppedFrames != dropped { control.corruptFrame() }
@@ -543,7 +542,7 @@ public final class HeadsetSession: NSObject {
 
     private func write(_ bytes: [UInt8]) {
         guard let channel = resources.channel, !closed else { return }
-        if logTraffic { traffic.notice("out \(hexString(bytes), privacy: .public)") }
+        logTraffic("out", bytes)
         var buffer = bytes
         // Non-blocking write so sending commands and ACKs never stalls the main thread on RFCOMM I/O.
         let result = buffer.withUnsafeMutableBytes { raw in
@@ -629,7 +628,8 @@ struct StaticHeadsetCache: Codable, Equatable {
         guard let data = defaults.data(forKey: key(address: address, profileID: profile.id)),
               let cached = try? JSONDecoder().decode(StaticHeadsetCache.self, from: data)
         else { return nil }
-        guard let capability = cached.equalizerCapability, capability.bandCount == layout.bandCount else { return nil }
+        guard let capability = cached.equalizerCapability, capability.bandCount == layout.bandCount,
+              capability.levelSteps == Int(layout.maxLevel) + 1 else { return nil }
         if needsFrequencies, cached.bandFrequencies?.count != layout.bandCount { return nil }
         return cached
     }

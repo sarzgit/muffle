@@ -121,7 +121,7 @@ Speak-to-Chat is read-only (`muffle status`) because writing it shares the `F8` 
   # relaunch Muffle and reproduce the issue, then:
   log show --last 10m --predicate 'subsystem == "dev.sarzgit.muffle"'
   ```
-  Traffic logging records your headphone settings, so it is off by default. Turn it back off when finished:
+  Logging is off by default. Raw Bluetooth bytes can contain private information. Review the log before sharing it. Turn logging off after reproducing the issue:
   ```sh
   defaults delete dev.sarzgit.muffle LogTraffic
   ```
@@ -133,7 +133,7 @@ Requires the Swift 6 toolchain (Xcode Command Line Tools via `xcode-select --ins
 ```sh
 git clone https://github.com/sarzgit/muffle.git
 cd muffle
-scripts/build-app.sh
+MUFFLE_ADHOC=1 scripts/build-app.sh
 open build/Muffle.app
 ```
 
@@ -141,7 +141,9 @@ To explore the interface with sample data without connecting headphones, run `op
 
 Move `build/Muffle.app` to `/Applications` if you want macOS to remember Bluetooth permission across rebuilds.
 
-To build the universal (Apple Silicon + Intel) release disk image:
+For a universal test disk image, run `MUFFLE_ADHOC=1 scripts/package-release.sh`. Test mode forces ad-hoc signing and skips notarization and feed changes. SwiftPM may still need to download dependencies.
+
+The release command uses a Developer ID, submits the app and disk image to Apple, and updates the local Sparkle feed:
 
 ```sh
 scripts/package-release.sh
@@ -161,10 +163,10 @@ Tests run without headphones. They cover frame encoding/decoding (escaping, chec
 | --- | --- |
 | `Sources/MuffleWire` | Frame encoder/decoder, safety gate, link state machine, and command codecs (pure Swift, no Bluetooth) |
 | `Sources/MuffleLink` | IOBluetooth discovery, RFCOMM channel handling, and panel state model |
-| `Sources/MuffleApp` | SwiftUI menu bar app |
+| `Sources/MuffleApp` | AppKit panel and SwiftUI settings |
 | `Sources/muffle` | Command-line tool |
 | `Tests/` | Unit tests and real WH-1000XM6 protocol fixtures |
-| `scripts/build-app.sh` | Builds and ad-hoc signs `build/Muffle.app` |
+| `scripts/build-app.sh` | Builds `build/Muffle.app` with Developer ID when available, or ad-hoc signing |
 | `scripts/package-release.sh` | Builds, signs, notarizes, and packages the universal release DMG |
 | `scripts/make-icon.sh` | Converts `Resources/AppIcon.png` into `Resources/AppIcon.icns` |
 

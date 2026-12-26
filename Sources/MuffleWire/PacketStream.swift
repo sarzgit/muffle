@@ -23,7 +23,6 @@ public struct PacketStream: Sendable {
     /// Number of start delimiters seen so far. Each decoded frame carries the serial of its own start,
     /// so a caller can tell whether a frame began before or after some moment.
     public private(set) var startsSeen: UInt64 = 0
-    private var currentStart: UInt64 = 0
 
     public mutating func feed<S: Sequence<UInt8>>(_ bytes: S) -> [Packet] {
         feedWithStarts(bytes).map(\.packet)
@@ -33,26 +32,21 @@ public struct PacketStream: Sendable {
     public mutating func feedWithStarts<S: Sequence<UInt8>>(_ bytes: S) -> [(packet: Packet, start: UInt64)] {
         var packets: [(packet: Packet, start: UInt64)] = []
         for byte in bytes {
-            if let packet = consume(byte) { packets.append((packet, currentStartOfFinished)) }
+            if let packet = consume(byte) { packets.append((packet, startsSeen)) }
         }
         return packets
     }
-
-    /// Start serial of the frame `consume` just finished.
-    private var currentStartOfFinished: UInt64 = 0
 
     private mutating func consume(_ byte: UInt8) -> Packet? {
         if byte == Delimiter.start {
             if inFrame { droppedFrames += 1 }  // previous frame never finished
             startsSeen += 1
-            currentStart = startsSeen
             begin()
             return nil
         }
         guard inFrame else { return nil }  // noise between frames
 
         if byte == Delimiter.end {
-            currentStartOfFinished = currentStart
             let finished = currentIsCorrupt || pendingEscape ? nil : parse(buffer)
             reset()
             if finished == nil { droppedFrames += 1 }

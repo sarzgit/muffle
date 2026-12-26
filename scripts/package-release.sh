@@ -28,10 +28,14 @@ for binary in "$app"/Contents/MacOS/*; do
     esac
 done
 
-identity=$(codesign -dvv "$app" 2>&1 | sed -n 's/^Authority=\(Developer ID Application: .*\)$/\1/p' | head -n 1)
-# A release must be Developer ID signed, notarized and listed in the update feed. An unsigned
-# image only for checking the packaging (as CI does) needs MUFFLE_ADHOC=1.
-if [ -z "$identity" ] && [ "${MUFFLE_ADHOC:-0}" != "1" ]; then
+signature=$(codesign -dvv "$app" 2>&1)
+identity=$(printf '%s\n' "$signature" | sed -n 's/^Authority=\(Developer ID Application: .*\)$/\1/p' | head -n 1)
+if [ "${MUFFLE_ADHOC:-0}" = 1 ]; then
+    if [ -n "$identity" ] || ! printf '%s\n' "$signature" | grep -qx 'Signature=adhoc'; then
+        echo "Expected an ad-hoc signature for a test image." >&2
+        exit 1
+    fi
+elif [ -z "$identity" ]; then
     echo "No Developer ID signature: refusing to make a release. Set MUFFLE_ADHOC=1 for a test image." >&2
     exit 1
 fi
@@ -66,12 +70,13 @@ if [ -x build/.dmgvenv/bin/dmgbuild ]; then
     build/.dmgvenv/bin/dmgbuild -s scripts/dmg-settings.py -D app="$app" \
         -D background=Resources/dmg-background.tiff "Muffle" "$dmg" >/dev/null
 else
-    staging=$(mktemp -d)/Muffle
+    temp=$(mktemp -d)
+    trap 'rm -rf "$temp"' EXIT
+    staging="$temp/Muffle"
     mkdir -p "$staging"
     ditto "$app" "$staging/Muffle.app"
     ln -s /Applications "$staging/Applications"
     hdiutil create -volname "Muffle" -srcfolder "$staging" -fs HFS+ -format UDZO -ov "$dmg" >/dev/null
-    rm -rf "$staging"
 fi
 
 if [ -n "$identity" ]; then

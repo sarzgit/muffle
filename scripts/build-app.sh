@@ -34,7 +34,8 @@ cp "$bin/muffle" "$app/Contents/MacOS/muffle"
 mkdir -p "$app/Contents/Frameworks"
 ditto "$bin/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
 # (A universal binary lists each path once per architecture; delete_rpath removes it from both.)
-otool -l "$app/Contents/MacOS/MuffleApp" | awk '/LC_RPATH/{getline; getline; print}' \
+load_commands=$(otool -l "$app/Contents/MacOS/MuffleApp")
+printf '%s\n' "$load_commands" | awk '/LC_RPATH/{getline; getline; print}' \
     | sed -e 's/^ *path //' -e 's/ (offset [0-9]*)$//' | sort -u | while IFS= read -r path; do
     case "$path" in
         @* | /usr/lib/*) ;;
@@ -42,10 +43,13 @@ otool -l "$app/Contents/MacOS/MuffleApp" | awk '/LC_RPATH/{getline; getline; pri
     esac
 done
 
-# Signing: a Developer ID certificate in the keychain when there is one (releases), otherwise ad-hoc
-# (CI and other machines). Set MUFFLE_SIGN_IDENTITY to pick a certificate, or "-" to force ad-hoc.
-identity=${MUFFLE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null \
-    | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)}
+# Test builds must never look up or use a release certificate, even on a configured Mac.
+if [ "${MUFFLE_ADHOC:-0}" = 1 ]; then
+    identity=-
+else
+    identity=${MUFFLE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null \
+        | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)}
+fi
 if [ -n "$identity" ] && [ "$identity" != "-" ]; then
     # Hardened runtime and a secure timestamp are what Apple's notary service requires.
     flags="--options runtime --timestamp"

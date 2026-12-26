@@ -32,7 +32,11 @@ enum Capture {
 /// A stand-in for the headphones: decodes what we send, ACKs it with seq = 1 - ours, then answers
 /// reads from a reply table. Its own frames alternate their sequence bit like the real device.
 struct FakeHeadset {
-    var replies: [[UInt8]: [UInt8]] = Capture.replies
+    var replies: [[UInt8]: [UInt8]]
+
+    init(replies: [[UInt8]: [UInt8]] = Capture.replies) {
+        self.replies = replies
+    }
     var received: [Packet] = []
     private var stream = PacketStream()
     private var sequence: UInt8 = 1

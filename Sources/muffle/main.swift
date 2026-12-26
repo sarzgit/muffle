@@ -64,16 +64,6 @@ func hex(_ bytes: [UInt8]) -> String {
     bytes.map { String(format: "%02X", $0) }.joined(separator: " ")
 }
 
-@MainActor
-func presetCode(_ text: String, in session: HeadsetSession) -> UInt8? {
-    let presets = session.state.equalizerCapability?.presets ?? []
-    if let named = presets.first(where: { $0.name.lowercased() == text.lowercased() }) { return named.code }
-    let digits = text.lowercased().hasPrefix("0x") ? String(text.dropFirst(2)) : text
-    guard let code = UInt8(digits, radix: 16) else { return nil }
-    // Only presets the headphones list. Anything else would be a guess.
-    return presets.isEmpty || presets.contains(where: { $0.code == code }) ? code : nil
-}
-
 /// A command, fully checked before the headphones are touched.
 enum Action {
     case status
@@ -133,7 +123,9 @@ func run(_ args: [String]) async throws {
     }
     guard let action = Action(args) else { fail(usage, code: 2) }
 
-    let session = try await HeadsetSession.open()
+    let session: HeadsetSession
+    if case .probe = action { session = try await HeadsetSession.openForProbe() }
+    else { session = try await HeadsetSession.open() }
     defer { session.close() }
 
     switch action {
@@ -153,7 +145,7 @@ func run(_ args: [String]) async throws {
         if let level { target.ambientLevel = level }
         try await session.setNoise(target)
     case .preset(let text):
-        guard let code = presetCode(text, in: session) else {
+        guard let code = HeadsetSession.presetCode(text, capability: session.state.equalizerCapability) else {
             let names = (session.state.equalizerCapability?.presets ?? []).map { "\($0.name) (\(hex([$0.code])))" }
             throw CommandError(description: "Unknown preset \"\(text)\". This headset has: \(names.joined(separator: ", "))")
         }

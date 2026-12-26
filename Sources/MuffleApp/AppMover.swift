@@ -27,7 +27,15 @@ enum AppMover {
 
         do {
             let destination = try move(from: originalURL(of: running))
-            relaunch(at: destination)
+            do {
+                try relaunch(at: destination)
+            } catch {
+                let failed = NSAlert()
+                failed.messageText = "Muffle moved but couldn’t restart"
+                failed.informativeText = "Quit this copy and open \(destination.path)."
+                failed.runModal()
+                return false
+            }
             return true
         } catch {
             let failed = NSAlert()
@@ -56,7 +64,7 @@ enum AppMover {
     }
 
     /// Copies the app into /Applications (or ~/Applications when that isn't writable), replacing an
-    /// older copy only after the new one is safely staged, then puts the downloaded copy in the
+    /// previous copy only after the new one is safely staged, then puts the downloaded copy in the
     /// Trash unless it's on a read-only disk image.
     private static func move(from source: URL) throws -> URL {
         let files = FileManager.default
@@ -80,7 +88,7 @@ enum AppMover {
         removeQuarantine(at: staged)
 
         if files.fileExists(atPath: destination.path) {
-            // Only ever replace an older Muffle, never another app that happens to share the name.
+            // Only replace Muffle, never another app that happens to share the name.
             let existingID = Bundle(url: destination)?.bundleIdentifier
             guard existingID == Bundle.main.bundleIdentifier else { throw MoveError.otherAppInTheWay(destination) }
             // Swap the two in one atomic step (RENAME_SWAP never overwrites anything): the new app
@@ -137,13 +145,13 @@ enum AppMover {
     }
 
     /// Quits first, so this copy lets go of the headphones and the lock, then opens the installed copy.
-    private static func relaunch(at destination: URL) {
-        AppDelegate.model.disconnect()
+    static func relaunch(at destination: URL, run: (Process) throws -> Void = { try $0.run() },
+                         quit: () -> Void = { AppDelegate.model.disconnect(); NSApp.terminate(nil) }) throws {
         let opener = Process()
         opener.executableURL = URL(fileURLWithPath: "/bin/sh")
         opener.arguments = ["-c", "sleep 1; /usr/bin/open \"$0\"", destination.path]
-        try? opener.run()
-        NSApp.terminate(nil)
+        try run(opener)
+        quit()
     }
 
     // MARK: - Translocation

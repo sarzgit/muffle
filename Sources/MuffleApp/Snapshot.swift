@@ -1,18 +1,39 @@
 import AppKit
 import MuffleLink
 import MuffleWire
-import SwiftUI
 
 /// `MuffleApp --snapshot <file.png> [ambient|disconnected|xm5|wfxm5|unsupported]` renders the real panel with sample data
 /// and exits. Used for the README image and for checking the layout without headphones.
 @MainActor
 enum Snapshot {
+    enum Request: Equatable {
+        case live, invalid, demo, image(String, String)
+    }
+
+    static func request(_ arguments: [String]) -> Request {
+        let flags = arguments.indices.filter { arguments[$0].hasPrefix("--snapshot") || arguments[$0].hasPrefix("--demo") }
+        guard let flag = flags.first else { return .live }
+        guard flags.count == 1 else { return .invalid }
+        let values = arguments.dropFirst(flag + 1)
+        if arguments[flag] == "--demo", values.isEmpty { return .demo }
+        guard arguments[flag] == "--snapshot", values.count <= 2, let path = values.first,
+              !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !path.hasPrefix("-") else { return .invalid }
+        let variant = values.dropFirst().first ?? "default"
+        guard ["default", "ambient", "disconnected", "xm5", "wfxm5", "unsupported"].contains(variant) else { return .invalid }
+        return .image(path, variant)
+    }
+
     static func runIfRequested() {
-        let args = CommandLine.arguments
-        let demo = args.contains("--demo")
-        let flag = args.firstIndex(of: "--snapshot")
-        guard demo || (flag.map { $0 + 1 < args.count } ?? false) else { return }
-        let variant = flag.flatMap { $0 + 2 < args.count ? args[$0 + 2] : nil } ?? "default"
+        let mode = request(Array(CommandLine.arguments.dropFirst()))
+        let variant: String
+        switch mode {
+        case .live: return
+        case .invalid:
+            FileHandle.standardError.write(Data("usage: MuffleApp --demo | --snapshot <file.png> [variant]\n".utf8))
+            exit(2)
+        case .demo: variant = "default"
+        case .image(_, let selected): variant = selected
+        }
 
         let sample = SampleHeadset(variant: variant)
         let model = HeadsetModel(opener: {
@@ -21,13 +42,17 @@ enum Snapshot {
             return sample
         })
         model.connect()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        let deadline = ContinuousClock.now + .seconds(3)
+        while model.connection == .connecting, ContinuousClock.now < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        guard model.connection != .connecting else { exit(1) }
 
         let controls = SceneController(model: model, sample: true)
         controls.start()
-        if demo {
+        if mode == .demo {
             let size = PanelSize()
-            let vc = NativePanelViewController(size: size, model: model, loginItem: LoginItem(), controller: controls)
+            let vc = NativePanelViewController(size: size, model: model, loginItem: .offline(), controller: controls)
             _ = vc.view
             let window = NSWindow(contentViewController: vc)
             window.title = "Muffle · Offline demo"
@@ -49,11 +74,10 @@ enum Snapshot {
             withExtendedLifetime(observer) { NSApp.run() }
             exit(0)
         }
-        guard let flag else { exit(1) }
-        let path = args[flag + 1]
+        guard case .image(let path, _) = mode else { exit(1) }
         let size = PanelSize()
         size.available = 2000
-        let vc = NativePanelViewController(size: size, model: model, loginItem: LoginItem(),
+        let vc = NativePanelViewController(size: size, model: model, loginItem: .offline(),
                                            showUpdatesButton: true, controller: controls)
         let panelSize = vc.layoutForSnapshot()
         let contentView = vc.snapshotContentView

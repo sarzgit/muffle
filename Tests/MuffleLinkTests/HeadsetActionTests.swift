@@ -19,6 +19,7 @@ private final class ActionHeadset: HeadsetControl {
     var sent: [[UInt8]] = []
     var writes: [[UInt8]] { sent.filter { OpcodeGate.setters.contains($0[0]) } }
     var background: [String] = []
+    var manualAttempts: [String] = []
     var manual: CheckedContinuation<Void, Never>?
     var holdManual = false
     var pauseAt: Int?
@@ -68,10 +69,11 @@ private final class ActionHeadset: HeadsetControl {
 
     func refreshLive() async throws { background.append("panel") }
     func refreshBattery() async throws { background.append("battery") }
-    func setNoise(_ target: NoiseControl) async throws { state.noise = target }
-    func selectPreset(_ code: UInt8) async throws { state.equalizer?.preset = code }
-    func setManualCurve(_ decibels: [Int]) async throws { state.equalizer?.bands = decibels }
+    func setNoise(_ target: NoiseControl) async throws { manualAttempts.append("noise"); state.noise = target }
+    func selectPreset(_ code: UInt8) async throws { manualAttempts.append("preset"); state.equalizer?.preset = code }
+    func setManualCurve(_ decibels: [Int]) async throws { manualAttempts.append("curve"); state.equalizer?.bands = decibels }
     func setDSEE(_ enabled: Bool) async throws {
+        manualAttempts.append("dsee")
         if holdManual { await withCheckedContinuation { manual = $0 } }
         state.dsee = enabled
     }
@@ -123,17 +125,18 @@ struct HeadsetActionTests {
         try await model.beginQuickListen()
         let send = try #require(fake.transport.send)
         let saved = NoiseControl(mode: .ambient, ambientLevel: 12)
-        var deferred = false
+        var attempts = 0
         fake.transport.send = { [weak fake] request, complete in
             if request.body == saved.command {
                 // The setting already took effect, but the 69 notification is still on its way.
                 fake?.state.noise = saved
-                deferred = true
+                attempts += 1
                 complete(.success(nil))
             } else { send(request, complete) }
         }
         let release = Task { try await model.endQuickListen() }
-        try await waitUntil { deferred }
+        try await waitUntil { attempts > 0 }
+        defer { #expect(attempts == 1) }
         #expect(fake.state.noise == saved)
         #expect(model.actionBusy)
         if event == .match {
@@ -362,6 +365,7 @@ struct HeadsetActionTests {
         try await scene.value
         try await waitUntil { fake.background.count >= 2 }
         #expect(fake.background == ["panel", "metadata"])
+        #expect(fake.manualAttempts == ["dsee"])
         #expect(fake.writes == [ambient.command])
         #expect(model.state.dsee == true)
         #expect(model.state.equalizer?.preset == 0)
@@ -678,6 +682,7 @@ extension HeadsetActionTests {
         try await end.value
         try await waitUntil { fake.background.count >= 2 }
         #expect(fake.background == ["panel", "metadata"])
+        #expect(fake.manualAttempts.isEmpty)
         #expect(fake.writes.count == 3)
     }
 }

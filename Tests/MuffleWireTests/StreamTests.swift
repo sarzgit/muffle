@@ -12,6 +12,16 @@ struct StreamTests {
     static let bandFrame = hex("3E 0C 01 00 00 00 06 5B 00 01 00 3D 2E 80 2D 3C")
     static let bandPacket = Packet(dataType: 0x0C, sequence: 1, body: hex("5B 00 01 00 3E 80"))
 
+    @Test("Serial numbers track starts across discarded, partial and adjacent frames")
+    func frameStarts() {
+        var stream = PacketStream()
+        #expect(stream.feedWithStarts([0x3E] + Self.bandFrame.prefix(4)).isEmpty)
+        let frames = stream.feedWithStarts(Self.bandFrame.dropFirst(4) + Self.noiseReply)
+        #expect(frames.map(\.start) == [2, 3])
+        #expect(frames.map(\.packet) == [Self.bandPacket, Self.noiseReplyPacket])
+        #expect(stream.startsSeen == 3)
+    }
+
     @Test("Decodes a hand-written device frame")
     func decodesFixture() {
         var stream = PacketStream()

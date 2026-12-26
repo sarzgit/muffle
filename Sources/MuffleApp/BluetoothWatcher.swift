@@ -8,7 +8,6 @@ final class BluetoothWatcher: NSObject {
     private var onConnect: (() -> Void)?
     private var onFallback: (() -> Void)?
     private var notification: IOBluetoothUserNotification?
-    private var timer: Timer?
 
     func start(onConnect: @escaping () -> Void, onFallback: @escaping () -> Void) {
         guard self.onConnect == nil else { return }
@@ -19,7 +18,6 @@ final class BluetoothWatcher: NSObject {
             MainActor.assumeIsolated { self?.onFallback?() }
         }
         RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
     }
 
     @objc private func deviceConnected(_ note: IOBluetoothUserNotification, device: IOBluetoothDevice) {
