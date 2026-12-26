@@ -2,6 +2,11 @@
 
 All notable changes to Muffle, newest first.
 
+## 0.2.1 (2026-12-26)
+
+- Listening History opens faster and switches between Day, Week and Month more quickly, especially with a long listening history.
+- Manage > Data now checks for listening history without sorting every saved entry.
+
 ## 0.2.0 (2026-12-21)
 
 - Added editable Scenes with six original icons, verified settings and an optional signed app launch on WH-1000XM6.
