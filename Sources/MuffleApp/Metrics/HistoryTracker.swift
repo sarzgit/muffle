@@ -376,7 +376,7 @@ enum HistoryAggregator {
             )
         }
 
-        let dateString = formatDayMonth(now, timeZone: timeZone, locale: locale)
+        let dateString = formatDayMonth(now, calendar: cal, locale: locale)
         return HistorySummary(
             period: .day,
             rangeLabel: "\(dateString) · This Mac",
@@ -405,11 +405,10 @@ enum HistoryAggregator {
         let weekStart = Self.weekStart(containing: now, calendar: cal)
 
         let tickLetters = ["M", "T", "W", "T", "F", "S", "S"]
-        let dayNameFormatter = DateFormatter()
-        dayNameFormatter.calendar = cal
-        dayNameFormatter.timeZone = timeZone
-        dayNameFormatter.locale = locale
-        dayNameFormatter.dateFormat = "EEE d MMM"
+        let dayNameStyle = labelStyle(
+            "\(weekday: .abbreviated) \(day: .defaultDigits) \(month: .abbreviated)",
+            calendar: cal, locale: locale
+        )
 
         var dayTotals: [String: Double] = [:]
         for bucket in buckets {
@@ -431,12 +430,12 @@ enum HistoryAggregator {
             bars.append(HistoryBarItem(
                 id: "week-\(offset)",
                 tickLabel: tickLetters[offset],
-                detailLabel: dayNameFormatter.string(from: dayDate),
+                detailLabel: dayNameStyle.format(dayDate),
                 seconds: seconds
             ))
         }
 
-        let rangeText = formatDateRange(start: weekStart, end: lastDate, calendar: cal, timeZone: timeZone, locale: locale)
+        let rangeText = formatDateRange(start: weekStart, end: lastDate, calendar: cal, locale: locale)
         return HistorySummary(
             period: .week,
             rangeLabel: "\(rangeText) · This Mac",
@@ -476,19 +475,8 @@ enum HistoryAggregator {
             }
         }
 
-        let monthFormatter = DateFormatter()
-        monthFormatter.calendar = cal
-        monthFormatter.timeZone = timeZone
-        monthFormatter.locale = locale
-        monthFormatter.dateFormat = "MMMM"
-        let monthName = monthFormatter.string(from: now)
-
-        let shortMonthFormatter = DateFormatter()
-        shortMonthFormatter.calendar = cal
-        shortMonthFormatter.timeZone = timeZone
-        shortMonthFormatter.locale = locale
-        shortMonthFormatter.dateFormat = "MMM"
-        let shortMonth = shortMonthFormatter.string(from: now)
+        let monthName = labelStyle("\(month: .wide)", calendar: cal, locale: locale).format(now)
+        let shortMonth = labelStyle("\(month: .abbreviated)", calendar: cal, locale: locale).format(now)
 
         let bars = ranges.enumerated().map { idx, range in
             let tick = range.lowerBound == range.upperBound ? "\(range.lowerBound)" : "\(range.lowerBound)-\(range.upperBound)"
@@ -501,7 +489,7 @@ enum HistoryAggregator {
             )
         }
 
-        let throughDate = formatDayMonth(now, timeZone: timeZone, locale: locale)
+        let throughDate = formatDayMonth(now, calendar: cal, locale: locale)
         return HistorySummary(
             period: .month,
             rangeLabel: "\(monthName) · through \(throughDate) · This Mac",
@@ -510,27 +498,29 @@ enum HistoryAggregator {
         )
     }
 
-    private static func formatDayMonth(_ date: Date, timeZone: TimeZone, locale: Locale) -> String {
-        let f = DateFormatter()
-        f.calendar = gregorianCalendar(timeZone: timeZone)
-        f.timeZone = timeZone
-        f.locale = locale
-        f.dateFormat = "d MMM"
-        return f.string(from: date)
+    private static func labelStyle(
+        _ format: Date.FormatString,
+        calendar: Calendar,
+        locale: Locale
+    ) -> Date.VerbatimFormatStyle {
+        .verbatim(format, locale: locale, timeZone: calendar.timeZone, calendar: calendar)
+    }
+
+    private static func formatDayMonth(_ date: Date, calendar: Calendar, locale: Locale) -> String {
+        labelStyle("\(day: .defaultDigits) \(month: .abbreviated)", calendar: calendar, locale: locale).format(date)
     }
 
     private static func formatDateRange(
         start: Date,
         end: Date,
         calendar: Calendar,
-        timeZone: TimeZone,
         locale: Locale
     ) -> String {
         let startComps = calendar.dateComponents([.day, .month], from: start)
         let endComps = calendar.dateComponents([.day, .month], from: end)
         if startComps.month == endComps.month, let sDay = startComps.day {
-            return "\(sDay)-\(formatDayMonth(end, timeZone: timeZone, locale: locale))"
+            return "\(sDay)-\(formatDayMonth(end, calendar: calendar, locale: locale))"
         }
-        return "\(formatDayMonth(start, timeZone: timeZone, locale: locale))-\(formatDayMonth(end, timeZone: timeZone, locale: locale))"
+        return "\(formatDayMonth(start, calendar: calendar, locale: locale))-\(formatDayMonth(end, calendar: calendar, locale: locale))"
     }
 }
