@@ -22,9 +22,7 @@ struct StreamTests {
     @Test("Restores 0x3E80 from 3D 2E 80")
     func decodes16k() {
         var stream = PacketStream()
-        let packets = stream.feed(Self.bandFrame)
-        #expect(packets == [Self.bandPacket])
-        #expect(Array(packets[0].body.suffix(2)) == [0x3E, 0x80])
+        #expect(stream.feed(Self.bandFrame) == [Self.bandPacket])
     }
 
     @Test("Restores escaped 0x3C, 0x3D and an escaped checksum")

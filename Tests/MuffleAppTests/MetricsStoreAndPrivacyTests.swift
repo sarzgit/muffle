@@ -125,7 +125,7 @@ struct MetricsStoreAndPrivacyTests {
         #expect(backend.activeListenerCount == 0)
     }
 
-    @Test("Sample mode isolates fixtures in memory and supports reset")
+    @Test("Sample mode isolates fixtures, resets data and disconnects before shutdown")
     func sampleModeFixturesIsolated() throws {
         let sample = ListeningMetrics(sample: true)
         defer { sample.stop() }
@@ -145,6 +145,18 @@ struct MetricsStoreAndPrivacyTests {
         sample.resetSampleData()
         #expect(sample.todayLabel == "2h")
         #expect(sample.batteryLabel == "14-17h until 10%")
+
+        let sampleBattery: (Battery) -> Void = sample.sampleBattery
+        let connect: (String?) -> Void = sample.connect
+        let stop: () -> Void = sample.stop
+        sampleBattery(Battery(percent: 62, charging: false))
+        #expect(sample.connectedDeviceID == deviceID)
+        connect(nil)
+        #expect(sample.connectedDeviceID == nil)
+        connect("test-device")
+        #expect(sample.connectedDeviceID == deviceID)
+        stop()
+        #expect(sample.connectedDeviceID == nil)
     }
 
     @Test("Quitting flushes the final reading unless it was cleared", arguments: [true, false])
@@ -357,8 +369,13 @@ struct MetricsStoreAndPrivacyTests {
         try store.saveBattery(BatteryStoreFile(), deviceID: id)
         #expect(try store.loadBattery(deviceID: id).lastReading == nil)
         #expect(try Data(contentsOf: store.historyURL(for: id)) == future)
+        let staleGeneration = store.currentGeneration(for: .history(deviceID: id))
         try store.clearHistory(deviceID: id)
+        // A write queued before the clear must not recreate the deleted file.
+        try store.saveHistory(HistoryStoreFile(), deviceID: id, generation: staleGeneration)
+        #expect(!FileManager.default.fileExists(atPath: store.historyURL(for: id).path))
         try store.saveHistory(HistoryStoreFile(), deviceID: id)
+        #expect(FileManager.default.fileExists(atPath: store.historyURL(for: id).path))
         #expect(try store.loadHistory(deviceID: id).buckets.isEmpty)
     }
 

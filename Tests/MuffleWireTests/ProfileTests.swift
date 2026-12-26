@@ -56,8 +56,9 @@ struct ProfileTests {
 
     // MARK: Per-model commands
 
-    @Test("XM6 reads are unchanged, plus the model read")
+    @Test("XM6 identifies the headset before refreshing and permits exactly the expected reads")
     func xm6Reads() {
+        #expect(DeviceProfile.identifySequence == [hex("00 00"), hex("04 01")])
         #expect(DeviceProfile.wh1000xm6.refreshReads.map(\.body) == [
             hex("04 02"), hex("22 00"), hex("12 02"), hex("66 19"), hex("50 00 01"), hex("5A 00"), hex("56 00"),
             hex("E6 01"), hex("F6 0C"),
@@ -66,15 +67,6 @@ struct ProfileTests {
             hex("00 00"), hex("04 01"), hex("04 02"), hex("12 02"), hex("22 00"), hex("50 00 01"), hex("56 00"),
             hex("5A 00"), hex("66 19"), hex("E6 01"), hex("F6 0C"),
         ])
-    }
-
-    @Test("XM6 startup runs handshake, model query, then refresh reads")
-    func xm6Startup() {
-        let expected: [[UInt8]] = [
-            hex("00 00"), hex("04 01"), hex("04 02"), hex("22 00"), hex("12 02"), hex("66 19"),
-            hex("50 00 01"), hex("5A 00"), hex("56 00"), hex("E6 01"), hex("F6 0C"),
-        ]
-        #expect(DeviceProfile.identifySequence + DeviceProfile.wh1000xm6.refreshReads.map(\.body) == expected)
     }
 
     @Test("XM5 profiles use their own battery, noise and EQ reads")

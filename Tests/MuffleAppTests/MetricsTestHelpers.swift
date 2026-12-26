@@ -41,7 +41,6 @@ final class FakeCoreAudioBackend: CoreAudioSystemBackend, @unchecked Sendable {
     private struct ListenerEntry {
         let objectID: AudioObjectID
         let selector: AudioObjectPropertySelector
-        let scope: AudioObjectPropertyScope
         let queue: DispatchQueue
         let handler: @Sendable () -> Void
     }
@@ -52,8 +51,6 @@ final class FakeCoreAudioBackend: CoreAudioSystemBackend, @unchecked Sendable {
     private var _processes: [CoreAudioProcessOutputInfo] = []
     private var nextTokenID: UInt64 = 1
     private var listeners: [CoreAudioListenerToken: ListenerEntry] = [:]
-    private var _totalRegistered = 0
-    private var _totalRemoved = 0
 
     var supportStatus: HistorySupportStatus {
         get { lock.withLock { _supportStatus } }
@@ -77,9 +74,6 @@ final class FakeCoreAudioBackend: CoreAudioSystemBackend, @unchecked Sendable {
     var registeredSelectors: [AudioObjectPropertySelector] {
         lock.withLock { listeners.values.map(\.selector) }
     }
-
-    var totalRegistrations: Int { lock.withLock { _totalRegistered } }
-    var totalRemovals: Int { lock.withLock { _totalRemoved } }
 
     func checkOutputActivitySupport() -> HistorySupportStatus {
         lock.withLock { _supportStatus }
@@ -110,21 +104,15 @@ final class FakeCoreAudioBackend: CoreAudioSystemBackend, @unchecked Sendable {
             listeners[token] = ListenerEntry(
                 objectID: objectID,
                 selector: selector,
-                scope: scope,
                 queue: queue,
                 handler: handler
             )
-            _totalRegistered += 1
             return token
         }
     }
 
     func removeListener(_ token: CoreAudioListenerToken) {
-        lock.withLock {
-            if listeners.removeValue(forKey: token) != nil {
-                _totalRemoved += 1
-            }
-        }
+        _ = lock.withLock { listeners.removeValue(forKey: token) }
     }
 
     /// Fires all active listeners matching `selector` (and optional `objectID`) synchronously on their queue.

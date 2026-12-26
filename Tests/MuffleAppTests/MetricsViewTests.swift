@@ -1,5 +1,4 @@
 import AppKit
-import MuffleWire
 import SwiftUI
 import Testing
 @testable import MuffleApp
@@ -7,33 +6,6 @@ import Testing
 @MainActor
 @Suite("Metrics SwiftUI views")
 struct MetricsViewTests {
-
-    @Test("Public integration API contract compiles with exact expected signatures")
-    func publicIntegrationAPIContract() {
-        // Compile-time check for init(sample: Bool = false) without touching live host store/CoreAudio.
-        let defaultFactory: @MainActor () -> ListeningMetrics = { ListeningMetrics() }
-        let explicitFalseFactory: @MainActor () -> ListeningMetrics = { ListeningMetrics(sample: false) }
-        _ = (defaultFactory, explicitFalseFactory)
-
-        let sampleMetrics = ListeningMetrics(sample: true)
-        defer { sampleMetrics.stop() }
-
-        let connectFn: (String?) -> Void = sampleMetrics.connect
-        let sampleBatteryFn: (Battery) -> Void = sampleMetrics.sampleBattery
-        let stopFn: () -> Void = sampleMetrics.stop
-        sampleMetrics.onRefreshBattery = {}
-
-        let _: String = sampleMetrics.todayLabel
-        let _: String? = sampleMetrics.batteryLabel
-        let _: String? = sampleMetrics.batteryDetail
-        let _ = HistoryView(metrics: sampleMetrics, onBack: {})
-        let _ = MetricsSettingsView(metrics: sampleMetrics)
-
-        sampleBatteryFn(Battery(percent: 62, charging: false))
-        connectFn(nil)
-        stopFn()
-        #expect(sampleMetrics.connectedDeviceID == nil)
-    }
 
     @Test("HistoryView fits within 296pt width in sample, empty, paused, and unsupported states")
     func historyViewFits296pt() throws {
@@ -77,7 +49,7 @@ struct MetricsViewTests {
         #expect(unsupportedHost.fittingSize.height > 120)
     }
 
-    @Test("MetricsSettingsView lays out cleanly offline with empty and populated devices")
+    @Test("MetricsSettingsView fits both a sample headset and an empty library")
     func settingsViewOfflineLayout() throws {
         // 1. Sample mode (populated device + sample reset)
         let sample = ListeningMetrics(sample: true)

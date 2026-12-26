@@ -47,7 +47,6 @@ import MuffleLink
         registry.occupied.insert(first)
         let next = makeCenter()
         let controller = SceneController(model: HeadsetModel(), sample: true, shortcuts: next)
-        next.update(actions: actions)
         #expect(controller.issue?.contains("Manage > Shortcuts") == true)
         controller.dismissIssue()
         #expect(controller.issue == nil)
