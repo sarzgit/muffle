@@ -367,6 +367,23 @@ struct HeadsetActionTests {
         #expect(model.state.equalizer?.preset == 0)
     }
 
+    private func releaseWhilePaused(_ model: HeadsetModel, requests: Int, reply: () -> Void) async throws {
+        var entered = 0
+        let releases = (0..<requests).map { _ in
+            Task { @MainActor in
+                // The waiter shares this actor. It can observe entry only once the release suspends.
+                entered += 1
+                try await model.endQuickListen()
+            }
+        }
+        do {
+            defer { reply() }
+            try await waitUntil { entered == requests }
+            #expect(model.actionBusy)
+        }
+        for release in releases { try await release.value }
+    }
+
     @Test("Releasing during preflight cancels. Releasing during the setter confirms then restores once",
           arguments: [1, 2, 3])
     func earlyRelease(_ step: Int) async throws {
@@ -375,14 +392,8 @@ struct HeadsetActionTests {
         fake.pauseAt = step
         let start = Task { try await model.beginQuickListen() }
         let reply = try await fake.pausedReply()
-        let release = Task { try await model.endQuickListen() }
-        let repeated = Task { try await model.endQuickListen() }
-        await settle()
-        #expect(model.actionBusy)
-        reply()
+        try await releaseWhilePaused(model, requests: 2, reply: reply)
         try await start.value
-        try await release.value
-        try await repeated.value
         #expect(fake.writes.count == (step == 1 ? 0 : 3))
         #expect(!model.quickListening && !model.actionBusy && !model.quickListenNeedsRecovery)
         #expect(model.state.noise?.mode == .noiseCancelling)
@@ -580,11 +591,8 @@ struct HeadsetActionTests {
         fake.pauseAt = 1
         let begin = Task { try await model.beginQuickListen() }
         let reply = try await fake.pausedReply()
-        let end = Task { try await model.endQuickListen() }
-        await settle()
-        reply()
+        try await releaseWhilePaused(model, requests: 1, reply: reply)
         try await begin.value
-        try await end.value
         #expect(fake.writes.isEmpty)
     }
 }

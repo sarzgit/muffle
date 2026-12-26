@@ -146,13 +146,16 @@ struct MetricsStoreAndPrivacyTests {
         #expect(sample.todayLabel == "2h")
         #expect(sample.batteryLabel == "14-17h until 10%")
 
-        sample.sampleBattery(Battery(percent: 62, charging: false))
+        let sampleBattery: (Battery) -> Void = sample.sampleBattery
+        let connect: (String?) -> Void = sample.connect
+        let stop: () -> Void = sample.stop
+        sampleBattery(Battery(percent: 62, charging: false))
         #expect(sample.connectedDeviceID == deviceID)
-        sample.connect(address: nil)
+        connect(nil)
         #expect(sample.connectedDeviceID == nil)
-        sample.connect(address: "test-device")
+        connect("test-device")
         #expect(sample.connectedDeviceID == deviceID)
-        sample.stop()
+        stop()
         #expect(sample.connectedDeviceID == nil)
     }
 
