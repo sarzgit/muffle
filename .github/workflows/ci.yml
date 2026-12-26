@@ -12,12 +12,18 @@ concurrency:
 
 jobs:
   test-and-build:
-    # Apple Silicon runners are often short of capacity, so the Intel image runs too.
-    # Either one passing shows the code builds and the tests pass with GitHub's default Xcode.
+    # Split the Intel build, but avoid a second queue for scarce Apple Silicon runners.
+    name: ${{ matrix.task }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, macos-15-intel]
+        include:
+          - os: macos-latest
+            task: test-and-build
+          - os: macos-15-intel
+            task: test
+          - os: macos-15-intel
+            task: package
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -29,16 +35,20 @@ jobs:
           swift --version
 
       - name: Unit tests
+        if: matrix.task != 'package'
         timeout-minutes: 10
         # Panel layout and timer tests share the main actor on macOS.
         run: swift test --no-parallel
 
       - name: Build the release disk image (universal Muffle.app)
+        if: matrix.task != 'test'
         run: scripts/package-release.sh
         env:
           MUFFLE_ADHOC: "1"
+          MUFFLE_SIGN_IDENTITY: "-"
 
       - name: Check the bundle
+        if: matrix.task != 'test'
         run: |
           plist=build/Muffle.app/Contents/Info.plist
           test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$plist")" = "true"
@@ -51,6 +61,7 @@ jobs:
           vtool -show-build build/Muffle.app/Contents/MacOS/MuffleApp | grep -E 'minos 14\.0'
 
       - name: Render the panel offline
+        if: matrix.task != 'test'
         run: |
           build/Muffle.app/Contents/MacOS/MuffleApp --snapshot panel.png
           test -s panel.png
