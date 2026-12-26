@@ -6,6 +6,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <link>https://raw.githubusercontent.com/sarzgit/muffle/main/appcast.xml</link>
         <language>en</language>
         <item>
+            <title>Muffle 0.2.1</title>
+            <pubDate>Sat, 26 Dec 2026 14:34:06 GMT</pubDate>
+            <sparkle:version>4</sparkle:version>
+            <sparkle:shortVersionString>0.2.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description>&lt;ul&gt;&lt;li&gt;Listening History opens faster and switches between Day, Week and Month more quickly, especially with a long listening history.&lt;/li&gt;&lt;li&gt;Manage &amp;gt; Data now checks for listening history without sorting every saved entry.&lt;/li&gt;&lt;/ul&gt;</description>
+            <sparkle:fullReleaseNotesLink>https://github.com/sarzgit/muffle/releases/tag/v0.2.1</sparkle:fullReleaseNotesLink>
+            <enclosure url="https://github.com/sarzgit/muffle/releases/download/v0.2.1/Muffle-0.2.1.dmg" type="application/octet-stream" sparkle:edSignature="epj2h8uRVTQ4ENA9NY3602/goWuPQ1xqKIrKE28vv/zjhU6UU1FSapgnbM/FV+Y6MaL0XQaRPC1PTAZKL3L8BQ==" length="4982523"></enclosure>
+        </item>
+        <item>
             <title>Muffle 0.2.0</title>
             <pubDate>Mon, 21 Dec 2026 16:40:59 GMT</pubDate>
             <sparkle:version>3</sparkle:version>
@@ -37,6 +47,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: HEzYQtH2uifkgLLZAGR2h7vu78bYg4sNzP5gj1R1NxSDazcZdUBHJwVWMm+hIkyXFt9EdGOjjebz2R8HaPbLBQ==
-length: 6042
+edSignature: his9Ny65LIFxrApyULMsRAtJIwfAJ0LpjWy3uVG7IoDl48TmyzoA2OTVDY5ViMDQKjbsJ17SCk7pkrXLB9K7CA==
+length: 7099
 -->
