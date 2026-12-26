@@ -194,7 +194,7 @@ class ActionBoxView: FlippedView {
         focusRingType = .exterior
     }
 
-    override var acceptsFirstResponder: Bool { isEnabled }
+    override var acceptsFirstResponder: Bool { isEnabled && !isHiddenOrHasHiddenAncestor }
     override var focusRingMaskBounds: NSRect { bounds }
 
     override func drawFocusRingMask() {
@@ -495,7 +495,7 @@ final class NativeAmbientSlider: FlippedView {
     private let thumbLayer = CALayer()
     private var dragging = false
 
-    override var acceptsFirstResponder: Bool { isEnabled }
+    override var acceptsFirstResponder: Bool { isEnabled && !isHiddenOrHasHiddenAncestor }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -592,7 +592,7 @@ final class NativeAmbientSlider: FlippedView {
     }
 
     override func keyDown(with event: NSEvent) {
-        guard isEnabled else { super.keyDown(with: event); return }
+        guard isEnabled, !isHiddenOrHasHiddenAncestor else { super.keyDown(with: event); return }
         switch Int(event.keyCode) {
         case 123, 125: nudge(-1)
         case 124, 126: nudge(1)
@@ -658,7 +658,7 @@ final class NativeEqualizerGraphView: FlippedView {
     private var labelFields: [NSTextField] = []
     private var bandAXElements: [EqualizerBandAXView] = []
 
-    override var acceptsFirstResponder: Bool { isEnabled }
+    override var acceptsFirstResponder: Bool { isEnabled && !isHiddenOrHasHiddenAncestor }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -806,7 +806,7 @@ final class NativeEqualizerGraphView: FlippedView {
 
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
-        guard isEnabled, bounds.contains(point), point.y < graphHeight else { return }
+        guard isEnabled, !isHiddenOrHasHiddenAncestor, bounds.contains(point), point.y < graphHeight else { return }
         commitTask?.cancel()
         commitTask = nil
         handleDrag(event)
@@ -855,7 +855,7 @@ final class NativeEqualizerGraphView: FlippedView {
     }
 
     override func keyDown(with event: NSEvent) {
-        guard isEnabled else { super.keyDown(with: event); return }
+        guard isEnabled, !isHiddenOrHasHiddenAncestor else { super.keyDown(with: event); return }
         switch Int(event.keyCode) {
         case 123: move(-1)  // Left arrow
         case 124: move(1)   // Right arrow

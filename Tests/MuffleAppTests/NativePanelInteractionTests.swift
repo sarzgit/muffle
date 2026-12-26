@@ -103,7 +103,21 @@ struct NativePanelInteractionTests {
             headset.onStateChange?(changed)
             _ = panel.layoutForSnapshot()
             try #require(graph.isHiddenOrHasHiddenAncestor)
+            #expect(!graph.acceptsFirstResponder)
             #expect(!band.accessibilityPerformDecrement())
+            let downArrow = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: 125
+            ))
+            graph.keyDown(with: downArrow)
             headset.onStateChange?(headset.state)
             _ = panel.layoutForSnapshot()
             try #require(!graph.isHiddenOrHasHiddenAncestor)
