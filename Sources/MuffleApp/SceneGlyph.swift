@@ -79,7 +79,6 @@ enum SceneGlyph: String, CaseIterable, Codable, Identifiable {
     }
 }
 
-/// GPU-composited vector icon for native AppKit panel and HUD views; zero bitmap backing store.
 @MainActor
 final class SceneIconView: NSView {
     private let shapeLayer = CAShapeLayer()
@@ -89,16 +88,12 @@ final class SceneIconView: NSView {
     var iconSize: CGFloat {
         didSet { if oldValue != iconSize { updatePath() } }
     }
-    var tintColor: NSColor {
-        didSet { shapeLayer.strokeColor = tintColor.cgColor }
-    }
 
     override var isFlipped: Bool { true }
 
     init(glyph: SceneGlyph, size: CGFloat = 22, color: NSColor = Theme.nsAccent) {
         self.glyph = glyph
         self.iconSize = size
-        self.tintColor = color
         super.init(frame: NSRect(x: 0, y: 0, width: size, height: size))
         wantsLayer = true
         layerContentsRedrawPolicy = .never
@@ -144,7 +139,6 @@ private struct SceneGlyphShape: Shape {
 
     func path(in rect: CGRect) -> Path {
         let side = min(rect.width, rect.height)
-        guard side > 0 else { return Path() }
         return Path(SceneGlyph.cgPath(for: glyph, size: side))
     }
 }

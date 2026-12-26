@@ -4,8 +4,9 @@ import MuffleWire
 import Observation
 import QuartzCore
 
-/// Native AppKit menu-bar panel controller with 1:1 visual, accessibility, keyboard, and behavioural
-/// parity with `PanelView`, avoiding SwiftUI/AttributeGraph and heavy CoreUI widget overhead on the hot path.
+private let testerFormURL = URL(string: "https://github.com/sarzgit/muffle/issues/new?template=model-support.yml")!
+private let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+
 @MainActor
 final class NativePanelViewController: NSViewController {
     private let panelWidth: CGFloat = 320
@@ -13,16 +14,13 @@ final class NativePanelViewController: NSViewController {
 
     let size: PanelSize
     let model: HeadsetModel
-    let loginItem: LoginItem
-    let updates: UpdateController?
-    let showUpdatesButton: Bool
     let controller: SceneController
     let showWindowChrome: Bool
 
     private let rootView = FlippedView()
     private var titlebarView: NativeWindowTitlebarView?
     private let contentStack = FlippedView()
-    private var scrollView: ConditionalScrollView?
+    private var scrollView: NSScrollView?
     private var usingScrollView = false
 
     // Lazy cards so unused states (e.g. disconnected, Ambient, History, Issue) allocate zero views.
@@ -63,9 +61,6 @@ final class NativePanelViewController: NSViewController {
     ) {
         self.size = size
         self.model = model
-        self.loginItem = loginItem
-        self.updates = updates
-        self.showUpdatesButton = showUpdatesButton
         self.controller = controller
         self.showWindowChrome = showWindowChrome
         self.auxRow = NativeAuxRow(controller: controller)
@@ -421,6 +416,7 @@ final class NativePanelViewController: NSViewController {
                     NativeUI.setFrameIfChanged(eCard, NSRect(x: pad, y: y, width: innerW, height: eqH))
                     y += eqH + gap
                 } else {
+                    eqCard?.dropPendingEdit()
                     setHidden(eqCard, true)
                 }
 
@@ -479,16 +475,13 @@ final class NativePanelViewController: NSViewController {
             setHidden(issueBanner, true)
         }
 
-        // Aux row (History + Manage)
         let auxH = auxRow.syncAndLayout(width: innerW)
         NativeUI.setFrameIfChanged(auxRow, NSRect(x: pad, y: y, width: innerW, height: auxH))
         y += auxH + gap
 
-        // Divider
         NativeUI.setFrameIfChanged(dividerView, NSRect(x: pad, y: y, width: innerW, height: 1))
         y += 1 + gap
 
-        // Footer
         let footerH = footerView.syncAndLayout(width: innerW)
         NativeUI.setFrameIfChanged(footerView, NSRect(x: pad, y: y, width: innerW, height: footerH))
         y += footerH + pad
@@ -504,7 +497,7 @@ final class NativePanelViewController: NSViewController {
         if needsScroll {
             if !usingScrollView {
                 usingScrollView = true
-                let sv = scrollView ?? ConditionalScrollView()
+                let sv = scrollView ?? NSScrollView()
                 sv.drawsBackground = false
                 sv.borderType = .noBorder
                 sv.hasVerticalScroller = true
@@ -512,7 +505,6 @@ final class NativePanelViewController: NSViewController {
                 sv.autohidesScrollers = true
                 sv.verticalScrollElasticity = .none
                 sv.horizontalScrollElasticity = .none
-                sv.isScrollEnabled = true
                 contentStack.removeFromSuperview()
                 sv.documentView = contentStack
                 rootView.addSubview(sv)
@@ -520,7 +512,6 @@ final class NativePanelViewController: NSViewController {
             }
             NativeUI.setFrameIfChanged(contentStack, NSRect(x: 0, y: 0, width: panelWidth, height: naturalHeight))
             if let sv = scrollView {
-                sv.isScrollEnabled = true
                 NativeUI.setFrameIfChanged(sv, NSRect(x: 0, y: titlebarSpacer, width: panelWidth, height: visibleContentH))
             }
         } else {
@@ -550,8 +541,6 @@ final class NativePanelViewController: NSViewController {
     }
 }
 
-/// Lightweight 20pt drag strip + macOS-style traffic-light close button rendered via CALayer,
-/// avoiding NSThemeFrame / CoreUI / Glass titlebar overhead on macOS 26+.
 @MainActor
 private final class NativeWindowTitlebarView: FlippedView {
     private let closeButton = WindowCloseDotView()
@@ -701,17 +690,6 @@ private final class WindowCloseDotView: FlippedView {
     override func accessibilityPerformPress() -> Bool {
         onClose?()
         return true
-    }
-}
-
-@MainActor
-private final class ConditionalScrollView: NSScrollView {
-    var isScrollEnabled = false {
-        didSet { hasVerticalScroller = isScrollEnabled }
-    }
-
-    override func scrollWheel(with event: NSEvent) {
-        if isScrollEnabled { super.scrollWheel(with: event) }
     }
 }
 
@@ -1204,7 +1182,8 @@ private final class NativeSceneTileView: ActionBoxView {
         action: @escaping () -> Void
     ) -> CGFloat {
         onClick = action
-        let changed = lastScene != scene || lastConfirmed != confirmed || lastApplying != applying || lastBusy != busy
+        let changed = lastScene != scene || lastConfirmed != confirmed || lastApplying != applying
+            || lastBusy != busy || width != bounds.width
         if changed {
             lastScene = scene
             lastConfirmed = confirmed
@@ -1291,7 +1270,6 @@ private final class NativeNoiseCard: FieldCardView {
         (.ambient, "Ambient", "ear", "Ambient sound"),
     ]
 
-    // Lazy ambient controls: zero allocation in default (Noise Cancelling) mode!
     private var ambientContainer: FlippedView?
     private var slider: NativeAmbientSlider?
     private var levelLabel: NSTextField?
@@ -1422,7 +1400,7 @@ private final class NativeNoiseCard: FieldCardView {
 
     private func scheduleSend(level target: Int) {
         sendTask?.cancel()
-        guard let current = model.state.noise, current.mode == .ambient, target != current.ambientLevel else {
+        guard !isHiddenOrHasHiddenAncestor, let current = model.state.noise, current.mode == .ambient, target != current.ambientLevel else {
             sendTask = nil
             return
         }
@@ -1430,6 +1408,7 @@ private final class NativeNoiseCard: FieldCardView {
             try? await Task.sleep(for: .milliseconds(400))
             guard let self, !Task.isCancelled else { return }
             self.sendTask = nil
+            guard !self.isHiddenOrHasHiddenAncestor else { return }
             self.level = Double(target)
             self.slider?.setValue(self.level)
             self.send(level: target)
@@ -1451,7 +1430,6 @@ private final class NativeNoiseCard: FieldCardView {
 
         if revisionChanged || modeChanged {
             cancelPendingSend()
-            level = Double(noise.ambientLevel)
         } else if !dragging && sendTask == nil {
             level = Double(noise.ambientLevel)
         }
@@ -1578,7 +1556,13 @@ private final class NativeEqualizerCard: FieldCardView {
         heading.sizeToFit()
         headingSize = CGSize(width: ceil(heading.frame.width), height: ceil(heading.frame.height))
         presetButton.onClick = { [weak self] in self?.openPresetMenu() }
-        graph.onCommit = { [weak self] bands in self?.model.setCurve(bands) }
+        graph.onCommit = { [weak self] bands in
+            // A notification can reach the model before the next panel layout.
+            guard let self, let layout = self.model.profile.equalizer,
+                  self.model.state.equalizer?.bands.count == layout.bandCount,
+                  layout == .clearBassSixBand || self.model.state.bandFrequencies?.count == layout.bandCount else { return }
+            self.model.setCurve(bands)
+        }
 
         addSubview(heading)
         addSubview(presetButton)
@@ -1649,7 +1633,8 @@ private final class NativeEqualizerCard: FieldCardView {
             )
             y += graph.totalHeight
         } else {
-            if !graph.isHidden { graph.isHidden = true }
+            graph.isEnabled = false
+            graph.isHidden = true
         }
 
         if lastDisabled != disabled {
@@ -1718,7 +1703,6 @@ private final class NativeUnavailableCard: FieldCardView {
         retryButton.layer?.borderWidth = 1
         retryButton.layer?.borderColor = Theme.nsRule.cgColor
         retryButton.contentInsets = NSEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)
-        retryButton.update(title: "Try again")
         retryButton.onClick = { [weak self] in self?.model.connect() }
 
         addSubview(iconView)
@@ -1781,7 +1765,6 @@ private final class NativeNotSupportedCard: FieldCardView {
         retryButton.layer?.borderWidth = 1
         retryButton.layer?.borderColor = Theme.nsRule.cgColor
         retryButton.contentInsets = NSEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)
-        retryButton.update(title: "Try again")
         retryButton.onClick = { [weak self] in self?.model.connect() }
 
         addSubview(iconView)
@@ -1917,7 +1900,6 @@ private final class NativeFooterView: FlippedView {
     private let model: HeadsetModel
     private let loginItem: LoginItem
     private let updates: UpdateController?
-    private let showUpdatesButton: Bool
     private let sample: Bool
 
     private var messageLabel: NSTextField?
@@ -1936,7 +1918,6 @@ private final class NativeFooterView: FlippedView {
         self.model = model
         self.loginItem = loginItem
         self.updates = updates
-        self.showUpdatesButton = showUpdatesButton
         self.sample = sample
         self.quitButton = NativeTextButton(title: "Quit", font: .systemFont(ofSize: 11), color: Theme.nsSecondary)
         super.init(frame: .zero)
@@ -2002,7 +1983,7 @@ private final class NativeFooterView: FlippedView {
             )
             let tip = available
                 ? "A new version of Muffle is ready to install"
-                : "Muffle \(PanelView.appVersion). Check for updates"
+                : "Muffle \(appVersion). Check for updates"
             if ub.toolTip != tip { ub.toolTip = tip }
         }
 

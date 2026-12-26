@@ -1,5 +1,4 @@
 import AppKit
-import SwiftUI
 @testable import MuffleLink
 import MuffleWire
 import Testing
@@ -34,36 +33,34 @@ struct SceneInteractionTests {
         let size = PanelSize()
         size.prepareForOpen(resetPosition: true, windowHeight: 404, targetHeight: 1094)
         #expect(size.available == 1050)
-        let host = NSHostingController(rootView: SizedPanel(size: size, controller: controller))
-        host.safeAreaRegions = []
-        host.sizingOptions = [.minSize, .intrinsicContentSize, .maxSize]
-        let window = NSWindow(contentViewController: host)
+        let panel = NativePanelViewController(size: size, model: controller.model, loginItem: .offline(),
+                                              controller: controller, showWindowChrome: true)
+        let window = PanelWindow(contentRect: panel.view.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
+        window.contentViewController = panel
         defer { window.close() }
-        try await settled {
-            window.layoutIfNeeded()
-            return host.sizeThatFits(in: CGSize(width: 320, height: 1500)).height > 450
-        }
-        let roomy = host.sizeThatFits(in: CGSize(width: 320, height: 1500))
+        panel.prepareForDisplay()
+        let roomy = window.frame.size
         #expect(roomy.width == 320)
         #expect(roomy.height < 800)
         #expect(roomy.height > 450)
+        #expect(roomy.height == panel.naturalHeight + 20)
+        #expect(panel.snapshotContentView.enclosingScrollView == nil)
+
         size.prepareForOpen(resetPosition: false, windowHeight: 404, targetHeight: 1094)
         #expect(size.available == 360)
-        try await Task.sleep(for: .milliseconds(50))
-        host.view.layoutSubtreeIfNeeded()
-        let compact = host.sizeThatFits(in: CGSize(width: 320, height: 1500))
-        #expect(compact.height == 380)
+        try await settled { window.frame.height == 380 }
+        let scroll = try #require(panel.snapshotContentView.enclosingScrollView)
+        #expect(scroll.frame == NSRect(x: 0, y: 20, width: 320, height: 360))
+        #expect(scroll.documentView?.frame.height == roomy.height - 20)
+
         controller.showHistory = true
-        await Task.yield()
         size.prepareForOpen(resetPosition: true, windowHeight: 404, targetHeight: 1094)
         #expect(size.available == 1050)
-        try await settled {
-            window.layoutIfNeeded()
-            let h = host.sizeThatFits(in: CGSize(width: 320, height: 1500)).height
-            return h > 380 && h < roomy.height
-        }
-        #expect(controller.showHistory)
+        try await settled { window.frame.height > 380 && window.frame.height < roomy.height }
+        #expect(window.frame.width == 320)
+        #expect(panel.snapshotContentView.enclosingScrollView == nil)
+        #expect(panel.snapshotContentView.subviews.contains { $0 is NativeHistoryPanelView && !$0.isHidden })
     }
 
     @Test("A global hold reports a competing Scene without starting a second operation")

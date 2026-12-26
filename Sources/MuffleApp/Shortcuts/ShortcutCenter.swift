@@ -26,7 +26,7 @@ final class ShortcutCenter {
     private(set) var feedback: [String: String] = [:]
 
     private let registry: any ShortcutRegistry
-    private let defaults: UserDefaults
+    private let defaults: UserDefaults?
     private static let storageKey = "globalShortcuts.v1"
     private var registrations: [String: (token: UUID, remove: () -> Void)] = [:]
     // A press suppressed during lock or preflight stays suppressed until its actual key-up.
@@ -36,12 +36,15 @@ final class ShortcutCenter {
     private var locked = false
     private var stopped = false
 
-    convenience init() { self.init(registry: CarbonShortcuts.Registry(), defaults: .standard) }
+    convenience init(sample: Bool = false) {
+        self.init(registry: CarbonShortcuts.Registry(), defaults: sample ? nil : .standard)
+        stopped = sample
+    }
 
-    init(registry: any ShortcutRegistry, defaults: UserDefaults) {
+    init(registry: any ShortcutRegistry, defaults: UserDefaults?) {
         self.registry = registry
         self.defaults = defaults
-        bindings = defaults.data(forKey: Self.storageKey).flatMap {
+        bindings = defaults?.data(forKey: Self.storageKey).flatMap {
             try? JSONDecoder().decode([String: Shortcut].self, from: $0)
         } ?? [:]
     }
@@ -138,7 +141,7 @@ final class ShortcutCenter {
     }
 
     private func persist() {
-        if let data = try? JSONEncoder().encode(bindings) { defaults.set(data, forKey: Self.storageKey) }
+        if let data = try? JSONEncoder().encode(bindings) { defaults?.set(data, forKey: Self.storageKey) }
     }
 
     private func restore() {

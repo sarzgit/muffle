@@ -67,31 +67,60 @@ public enum HeadphoneFinder {
         return paired.filter { $0.isConnected() && $0.deviceClassMajor == BluetoothDeviceClassMajor(kBluetoothDeviceClassMajorAudio) }
     }
 
-    /// Every connected Sony headset: v2 ones first (to try in turn), then older ones (to report).
-    /// Devices whose records are cached are used straight away; the others are only asked (a few
-    /// seconds each) when no cached v2 headset is connected.
+    /// Resolve uncached service records concurrently, retaining the paired-device order.
+    private static func resolved<Device>(_ devices: [Device], using resolve: @escaping @MainActor (Device) async -> Family)
+        async -> [(Device, Family)] {
+        let tasks = devices.map { device in (device, Task { @MainActor in await resolve(device) }) }
+        var result: [(Device, Family)] = []
+        for (device, task) in tasks { result.append((device, await task.value)) }
+        return result
+    }
+
     public static func connected() async -> [(device: IOBluetoothDevice, family: Family)] {
-        var v2: [(IOBluetoothDevice, Family)] = []
-        var legacy: [(IOBluetoothDevice, Family)] = []
-        var uncached: [IOBluetoothDevice] = []
-        for device in connectedAudioDevices() {
-            switch family(of: device) {
-            case .v2(let channel): v2.append((device, .v2(channel: channel)))
-            case .legacy: legacy.append((device, .legacy))
-            case .unknown: uncached.append(device)
-            }
+        var found = connectedAudioDevices().map { ($0, family(of: $0)) }
+        if !found.contains(where: { if case .v2 = $0.1 { true } else { false } }) {
+            let unknown = found.filter { $0.1 == .unknown }.map(\.0)
+            found += await resolved(unknown, using: resolve)
         }
-        if v2.isEmpty, !uncached.isEmpty {
-            let tasks = uncached.map { device in (device, Task { @MainActor in await resolve(device) }) }
-            for (device, task) in tasks {
-                switch await task.value {
-                case .v2(let channel): v2.append((device, .v2(channel: channel)))
-                case .legacy: legacy.append((device, .legacy))
-                case .unknown: continue
+        return found.filter { if case .v2 = $0.1 { true } else { false } } + found.filter { $0.1 == .legacy }
+    }
+
+    /// Try cached channels first. Only a global lock failure rules out every other headset.
+    static func firstAvailable<Device, Value>(
+        _ devices: [(Device, Family)], name: (Device) -> String,
+        resolve: @escaping @MainActor (Device) async -> Family,
+        open: @MainActor (Device, BluetoothRFCOMMChannelID) async throws -> Value
+    ) async throws -> Value {
+        var unsupported: HeadsetError?
+        var legacy: Device?
+        var failure: Error?
+        var unknown: [Device] = []
+        for pass in 0...1 {
+            let candidates = pass == 0 ? devices : await resolved(unknown, using: resolve)
+            for (device, family) in candidates {
+                switch family {
+                case .unknown:
+                    if pass == 0 { unknown.append(device) }
+                case .legacy:
+                    legacy = legacy ?? device
+                case .v2(let channel):
+                    do {
+                        return try await open(device, channel)
+                    } catch let error as HeadsetError where error == .busy || error == .lockUnavailable {
+                        throw error
+                    } catch HeadsetError.notSupported(let model) {
+                        unsupported = unsupported ?? .notSupported(model)
+                    } catch {
+                        failure = failure ?? error
+                    }
                 }
             }
+            if unknown.isEmpty { break }
         }
-        return v2 + legacy
+        if let failure { throw failure }
+        if let unsupported { throw unsupported }
+        if let legacy { throw HeadsetError.notSupported(name(legacy)) }
+        throw HeadsetError.noHeadphones
     }
 }
 

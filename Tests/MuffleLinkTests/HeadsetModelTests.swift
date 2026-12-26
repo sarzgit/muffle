@@ -203,16 +203,19 @@ struct HeadsetModelTests {
     }
 
     @Test("A session that closed before the model attached is treated as closed")
-    func closedBeforeAdopt() async {
+    func closedBeforeAdopt() async throws {
         let fake = FakeControl()
         fake.isClosed = true
-        let model = HeadsetModel(opener: { fake })
+        var attempts = 0
+        let model = HeadsetModel(opener: {
+            attempts += 1
+            return attempts == 1 ? fake : FakeControl()
+        })
         model.connect()
-        await settle()
-        #expect(model.connection == .unavailable("Disconnected"))
-        model.connect()  // and it can try again
-        await settle()
-        #expect(model.connection == .unavailable("Disconnected"))
+        try await waitUntil { model.connection == .unavailable("Disconnected") }
+        model.connect()
+        try await waitUntil { model.isConnected }
+        #expect(attempts == 2)
     }
 
     @Test("A write still finishing on an old session never runs on the next one")
@@ -428,6 +431,19 @@ struct HeadsetModelTests {
         #expect(loaded?.equalizerCapability == state.equalizerCapability)
         #expect(loaded?.bandFrequencies == state.bandFrequencies)
         #expect(loaded?.firmware == "3.1.5")
+
+        let address = "same-address"
+        var six = state
+        six.equalizerCapability = EqualizerCapability(bandCount: 6, levelSteps: 21, presets: [])
+        StaticHeadsetCache.save(state: six, address: address, profile: .wh1000xm5, defaults: defaults)
+        #expect(StaticHeadsetCache.load(address: address, profile: .wh1000xm5, needsFrequencies: false, defaults: defaults) != nil)
+        #expect(StaticHeadsetCache.load(address: address, profile: .wf1000xm5, needsFrequencies: false, defaults: defaults) == nil)
+        for (bands, steps) in [(6, 13), (10, 21)] {
+            var invalid = state
+            invalid.equalizerCapability = EqualizerCapability(bandCount: bands, levelSteps: steps, presets: [])
+            StaticHeadsetCache.save(state: invalid, address: address, profile: .wh1000xm6, defaults: defaults)
+            #expect(StaticHeadsetCache.load(address: address, profile: .wh1000xm6, needsFrequencies: true, defaults: defaults) == nil)
+        }
 
         // Missing band frequencies fails when the profile requires them.
         var noFreq = state

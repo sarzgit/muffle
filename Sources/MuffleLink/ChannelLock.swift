@@ -6,24 +6,21 @@ import Foundation
 final class ChannelLock {
     private var descriptor: Int32 = -1
 
-    static var path: String {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Muffle", isDirectory: true)
-        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        return support.appendingPathComponent("control.lock").path
-    }
-
-    /// Returns false when another Muffle process holds it.
-    func acquire() -> Bool {
-        if descriptor >= 0 { return true }
-        let fd = open(Self.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { return false }
+    func acquire(in directory: URL = URL.applicationSupportDirectory.appending(path: "Muffle")) throws {
+        guard descriptor < 0 else { return }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        } catch {
+            throw HeadsetError.lockUnavailable
+        }
+        let fd = open(directory.appending(path: "control.lock").path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw HeadsetError.lockUnavailable }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            let reason = errno
             close(fd)
-            return false
+            throw reason == EWOULDBLOCK ? HeadsetError.busy : HeadsetError.lockUnavailable
         }
         descriptor = fd
-        return true
     }
 
     func release() {

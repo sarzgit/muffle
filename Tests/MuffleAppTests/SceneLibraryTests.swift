@@ -39,7 +39,8 @@ struct SceneLibraryTests {
         let file = folder.appending(path: "scenes.json")
         let library = SceneLibrary(file: file)
         let starters = library.scenes
-        #expect(!library.save(starters + [starters[0]]))
+        let duplicate = ListeningScene(id: starters[0].id, name: "Different name", glyph: .music, dsee: true)
+        #expect(!library.save(starters + [duplicate]))
         #expect(!library.save(starters + [ListeningScene(name: "Fourth", glyph: .night, pinned: true, dsee: false)]))
         #expect(!library.save(starters + [ListeningScene(name: " coding ", glyph: .gaming, dsee: true)]))
         let edited = Array(starters.reversed())

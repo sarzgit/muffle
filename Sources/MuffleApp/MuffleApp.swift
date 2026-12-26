@@ -1,7 +1,7 @@
 import AppKit
 import Sparkle
 import MuffleLink
-import SwiftUI
+import Observation
 
 @main
 @MainActor
@@ -99,7 +99,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         controls.start()
         observeWorkspace()
         setupStatusItem()
-        // Start connecting immediately.
         Self.watcher.start(
             onConnect: { Self.model.connect(background: true) },
             onFallback: { Self.model.retryInBackground() }
@@ -257,8 +256,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel = existing
             panelController?.prepareForDisplay()
         } else {
-            // Borderless rounded panel with lightweight native drag strip and close button avoids
-            // macOS titled-window CoreUI/Glass overhead while preserving drag, close, and AX semantics.
             let controller = NativePanelViewController(
                 size: panelSize,
                 model: Self.model,
@@ -303,7 +300,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if panel.firstResponder !== panel {
             panel.makeFirstResponder(nil)
         }
-        // Kick off background refreshes after frame 1 commits.
         DispatchQueue.main.async {
             self.controls.metrics.refreshDisplayState()
             Self.model.refresh()
@@ -336,13 +332,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    static func isOnScreen(_ frame: NSRect, screen: NSRect) -> Bool {
+        frame.width > 0 && frame.height > 0 && screen.intersects(frame)
+    }
+
     /// On-screen frame and display of the status item when not hidden under the notch.
     private func statusItemOnScreen() -> (frame: NSRect, screen: NSScreen)? {
         guard let buttonWindow = statusItem?.button?.window else { return nil }
         let frame = buttonWindow.frame
         // Before WindowServer lays out a newly created status item, its frame can sit at (0, 0, 0, 0).
-        guard frame.width > 0, frame.height > 0, frame.minY > 0 else { return nil }
         guard let screen = buttonWindow.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(frame) }) else { return nil }
+        guard Self.isOnScreen(frame, screen: screen.frame) else { return nil }
         guard let right = screen.auxiliaryTopRightArea, let left = screen.auxiliaryTopLeftArea else {
             return (frame, screen)  // no notch
         }
@@ -372,31 +372,6 @@ final class PanelSize {
         guard let height else { return }
         let next = max(120, height - 44)
         if available != next { available = next }
-    }
-}
-
-struct SizedPanel: View {
-    let size: PanelSize
-    let controller: SceneController
-    @State private var naturalHeight: CGFloat = 0
-    private var bodyContent: some View {
-        PanelView(model: controller.model, loginItem: AppDelegate.loginItem,
-                  updates: AppDelegate.updates, controller: controller)
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            Color.clear.frame(height: 20)
-            // Keep a single panel identity as the display height changes. In
-            // particular, resizing must not restart a hold or discard a chart selection.
-            ScrollView {
-                bodyContent.fixedSize(horizontal: false, vertical: true)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { naturalHeight = $0 }
-            }
-            .scrollDisabled(naturalHeight <= size.available)
-            .frame(width: 320, height: min(naturalHeight > 0 ? naturalHeight : 180, size.available))
-        }
-        .background(Theme.ground)
     }
 }
 

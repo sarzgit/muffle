@@ -4,49 +4,55 @@ import Testing
 @testable import MuffleApp
 
 @MainActor
-@Suite("Metrics SwiftUI views")
+@Suite("History panel and metrics settings")
 struct MetricsViewTests {
 
-    @Test("HistoryView fits within 296pt width in sample, empty, paused, and unsupported states")
+    @Test("Native History content fits 296 points when populated, paused, empty and unsupported")
     func historyViewFits296pt() throws {
-        // 1. Sample mode
+        func check(_ history: NativeHistoryPanelView, minimum: CGFloat) -> [String] {
+            let height = history.syncAndLayout(width: 296)
+            #expect(height > minimum)
+            history.setFrameSize(NSSize(width: 296, height: height))
+            history.layoutSubtreeIfNeeded()
+            var labels: [String] = []
+            func inspect(_ parent: NSView) {
+                for child in parent.subviews where !child.isHidden && !child.frame.isEmpty {
+                    let rect = history.convert(child.bounds, from: child)
+                    #expect(history.bounds.insetBy(dx: -0.5, dy: -0.5).contains(rect), "\(child) outside History")
+                    if let field = child as? NSTextField {
+                        labels.append(field.stringValue)
+                    } else if !(child is NSControl) {
+                        inspect(child)
+                    }
+                }
+            }
+            inspect(history)
+            return labels
+        }
+
         let sample = ListeningMetrics(sample: true)
         defer { sample.stop() }
-        let sampleHost = NSHostingView(rootView:
-            HistoryView(metrics: sample, onBack: {})
-                .frame(width: 296)
-        )
-        sampleHost.layoutSubtreeIfNeeded()
-        #expect(sampleHost.fittingSize.width <= 296.5)
-        #expect(sampleHost.fittingSize.height > 150)
+        let history = NativeHistoryPanelView(metrics: sample, onBack: {})
+        let labels = check(history, minimum: 150)
+        #expect(!labels.contains("Paused"))
+        #expect(labels.contains(sample.historySummary(for: .week).formattedTotal))
+        let id = try #require(sample.activeDevice?.id)
+        sample.setHistoryPaused(true, for: id)
+        sample.setBatteryPaused(true, for: id)
+        #expect(check(history, minimum: 150).contains("Paused"))
 
-        // 2. Paused sample state
-        if let id = sample.activeDevice?.id {
-            sample.setHistoryPaused(true, for: id)
-            sample.setBatteryPaused(true, for: id)
+        for supported in [true, false] {
+            let dir = try makeTempMetricsDirectory()
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let backend = FakeCoreAudioBackend()
+            let reason = "Requires macOS 14.2 or later for output activity signals."
+            if !supported { backend.supportStatus = .unsupported(reason: reason) }
+            let empty = ListeningMetrics(store: MetricsStore(baseDirectory: dir), clock: FakeMetricsClock(), audioBackend: backend)
+            defer { empty.stop() }
+            let labels = check(NativeHistoryPanelView(metrics: empty, onBack: {}), minimum: 120)
+            #expect(labels.contains(supported ? "Connect a supported headset to start." : reason))
+            #expect(labels.contains(supported ? "No history" : "Unavailable"))
         }
-        sampleHost.layoutSubtreeIfNeeded()
-        #expect(sampleHost.fittingSize.width <= 296.5)
-
-        // 3. Unsupported OS + empty state
-        let dir = try makeTempMetricsDirectory()
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let backend = FakeCoreAudioBackend()
-        backend.supportStatus = .unsupported(reason: "Requires macOS 14.2 or later for output activity signals.")
-        let unsupported = ListeningMetrics(
-            store: MetricsStore(baseDirectory: dir),
-            clock: FakeMetricsClock(),
-            audioBackend: backend
-        )
-        defer { unsupported.stop() }
-
-        let unsupportedHost = NSHostingView(rootView:
-            HistoryView(metrics: unsupported, onBack: {})
-                .frame(width: 296)
-        )
-        unsupportedHost.layoutSubtreeIfNeeded()
-        #expect(unsupportedHost.fittingSize.width <= 296.5)
-        #expect(unsupportedHost.fittingSize.height > 120)
     }
 
     @Test("MetricsSettingsView fits both a sample headset and an empty library")

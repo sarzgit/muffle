@@ -44,9 +44,9 @@ final class SceneController {
     @ObservationIgnored private var starting = false
     private static let interrupted = "QuickListenInterrupted.v1"
 
-    init(model: HeadsetModel, sample: Bool = false, shortcuts: ShortcutCenter = ShortcutCenter(),
+    init(model: HeadsetModel, sample: Bool = false, shortcuts: ShortcutCenter? = nil,
          markerDefaults: UserDefaults? = nil, sampleMetrics: ListeningMetrics? = nil) {
-        self.shortcuts = shortcuts
+        self.shortcuts = shortcuts ?? ShortcutCenter(sample: sample)
         self.markerDefaults = sample ? markerDefaults : .standard
         self.model = model
         self.sample = sample

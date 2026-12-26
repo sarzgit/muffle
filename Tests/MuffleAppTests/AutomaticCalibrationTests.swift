@@ -271,11 +271,21 @@ struct AutomaticCalibrationTests {
     @Test("Legacy samples train without counting as checks, and checks expire independently")
     func legacyAndExpiry() throws {
         let clock = FakeMetricsClock()
-        let legacy = Data(#"{"schemaVersion":1,"segments":[{"recordedAt":0,"durationSeconds":1200,"dropPercent":1}]}"#.utf8)
-        let old = try JSONDecoder().decode(BatteryStoreFile.self, from: legacy)
-        #expect(old.segments.first?.dropPercent == 1)
-        #expect(old.segments.first?.calibrationCheck == nil)
-        let learner = BatteryLearner(clock: clock, initialFile: seed(clock))
+        let dir = try makeTempMetricsDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = MetricsStore(baseDirectory: dir)
+        let id = try store.deviceID(forRawAddress: "legacy-test")
+        let url = store.batteryURL(for: id)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let segments = (1...3).map { day in
+            let date = clock.now.addingTimeInterval(-Double(day) * 86_400).ISO8601Format()
+            return #"{"recordedAt":"\#(date)","durationSeconds":12000,"dropPercent":10}"#
+        }.reversed().joined(separator: ",")
+        try Data(#"{"schemaVersion":1,"segments":[\#(segments)]}"#.utf8).write(to: url)
+        let learner = BatteryLearner(clock: clock, initialFile: try store.loadBattery(deviceID: id))
+        observe(learner, 70)
+        #expect(forecast(learner).label == "Early estimate · 20h until 10%")
+        #expect(learner.segments.compactMap(\.calibrationCheck).isEmpty)
         for _ in 0..<5 { discharge(learner, clock) }
         let file = learner.exportFile()
         let first = try #require(file.segments.first { $0.calibrationCheck != nil })

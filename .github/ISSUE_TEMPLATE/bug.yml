@@ -23,8 +23,8 @@ body:
       label: Raw traffic log (optional)
       description: |
         Very helpful for headphone-side issues. Run `defaults write dev.sarzgit.muffle LogTraffic -bool true`,
-        relaunch Muffle, reproduce the issue, then paste the output of
+        relaunch Muffle, reproduce the issue, then review the output of
         `log show --last 10m --predicate 'subsystem == "dev.sarzgit.muffle"'`.
         Turn logging back off afterward with `defaults delete dev.sarzgit.muffle LogTraffic`.
-        The log only records your headphone settings.
+        Raw Bluetooth bytes can include private information. Share only the relevant lines after reviewing them.
       render: text

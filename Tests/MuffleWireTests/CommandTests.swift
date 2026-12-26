@@ -125,8 +125,8 @@ struct CommandTests {
 
     @Test("Preset names sent by the device win over the built-in table")
     func presetNamesFromDevice() throws {
-        let capability = try #require(EqualizerCapability(body: hex("51 00 0A 0D 02 30 05 48 65 61 76 79 A1 00")))
-        #expect(capability.presets.map(\.name) == ["Heavy", "Custom 1"])
+        let capability = try #require(EqualizerCapability(body: hex("51 00 0A 0D 02 30 05 44 65 6E 73 65 A1 00")))
+        #expect(capability.presets.map(\.name) == ["Dense", "Custom 1"])
     }
 
     @Test("A preset name running past the end is rejected")

@@ -24,7 +24,7 @@ struct NativePanelLifecycleTests {
         let vc = NativePanelViewController(
             size: size,
             model: model,
-            loginItem: LoginItem(),
+            loginItem: .offline(),
             controller: controller,
             showWindowChrome: true
         )
@@ -115,7 +115,7 @@ struct NativePanelLifecycleTests {
         let vc = NativePanelViewController(
             size: size,
             model: model,
-            loginItem: LoginItem(),
+            loginItem: .offline(),
             controller: controller,
             showWindowChrome: true
         )
@@ -124,9 +124,12 @@ struct NativePanelLifecycleTests {
         #expect(vc.fittedWindowHeight >= 80 && vc.fittedWindowHeight < 400)
         #expect(!vc.hasMountedConnectedCards)
 
-        // Transition disconnected -> connected
+        // Exercise the actual disconnected panel's keyboard action.
         openerState.shouldConnect = true
-        model.connect()
+        let retry = try #require(vc.snapshotContentView.subviews.flatMap(\.subviews).first {
+            $0.accessibilityLabel() == "Try again"
+        })
+        try #require(retry.accessibilityPerformPress())
         try await settled { model.isConnected }
         let connectedSize = vc.layoutForSnapshot()
         #expect(connectedSize.width == 320)
@@ -167,7 +170,7 @@ struct NativePanelLifecycleTests {
         model.connect()
         try await settled { model.isConnected }
         let panel = NativePanelViewController(
-            size: PanelSize(), model: model, loginItem: LoginItem(), controller: controller
+            size: PanelSize(), model: model, loginItem: .offline(), controller: controller
         )
         _ = panel.view
         panel.prepareForDisplay()
@@ -229,7 +232,7 @@ struct NativePanelLifecycleTests {
         let vc = NativePanelViewController(
             size: size,
             model: model,
-            loginItem: LoginItem(),
+            loginItem: .offline(),
             controller: controller,
             showWindowChrome: true
         )
@@ -238,14 +241,20 @@ struct NativePanelLifecycleTests {
         #expect(fullHeight >= 80 && fullHeight < 400)
 
         // Toggle History on and back off
-        controller.showHistory = true
-        _ = vc.layoutForSnapshot()
-        let historyHeight = vc.fittedWindowHeight
+        weak var history: NativeHistoryPanelView?
+        let historyHeight: CGFloat = try autoreleasepool {
+            controller.showHistory = true
+            _ = vc.layoutForSnapshot()
+            history = vc.snapshotContentView.subviews.compactMap { $0 as? NativeHistoryPanelView }.first
+            try #require(history != nil)
+            let height = vc.fittedWindowHeight
+            controller.showHistory = false
+            _ = vc.layoutForSnapshot()
+            return height
+        }
         #expect(historyHeight > fullHeight)
-
-        controller.showHistory = false
-        _ = vc.layoutForSnapshot()
         #expect(vc.fittedWindowHeight == fullHeight)
+        #expect(history == nil)
 
         // Small display cap
         size.prepareForOpen(resetPosition: true, windowHeight: nil, targetHeight: 164)

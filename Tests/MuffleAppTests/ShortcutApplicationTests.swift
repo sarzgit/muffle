@@ -75,22 +75,28 @@ import Testing
     }
 
     @Test func editorWaitsForReplacementAndRefusesFailedChoice() async throws {
+        func waitFor(_ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
+            try #require(condition())
+        }
         let original = try await SceneApplication.select(calculator)
         var selection = original
         let status = AppValidation()
         status.check({ throw SceneApplication.Failure.invalid }, accept: { selection = $0 })
         #expect(!status.canSave && status.checking)
-        while status.checking { await Task.yield() }
+        try await waitFor { !status.checking }
         #expect(!status.canSave && status.message != nil)
         #expect(selection == original)
         let replacement = try await SceneApplication.select(textEdit)
         status.check({ replacement }, accept: { selection = $0 })
         #expect(!status.canSave)
-        while status.checking { await Task.yield() }
+        try await waitFor { !status.checking }
         #expect(status.canSave && selection == replacement)
-        status.check({ original }, accept: { selection = $0 })
+        var finished = false
+        status.check({ finished = true; return original }, accept: { selection = $0 })
         status.reset()
-        await Task.yield()
+        try await waitFor { finished }
         #expect(selection == replacement)
     }
 

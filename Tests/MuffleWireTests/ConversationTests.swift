@@ -9,7 +9,6 @@ struct Harness {
     var results: [Conversation.RequestID: Result<Packet?, Conversation.Failure>] = [:]
     var frames: [Packet] = []
     var writes: [[UInt8]] = []
-    var broken = false
 
     @discardableResult
     mutating func send(_ request: Request) -> Conversation.RequestID {
@@ -20,11 +19,6 @@ struct Harness {
 
     mutating func deliver(_ bytes: [UInt8]) {
         run(conversation.receive(bytes, now: now))
-    }
-
-    mutating func advance(_ seconds: Double) {
-        now += seconds
-        run(conversation.tick(now: now))
     }
 
     /// Carries out events; writes go to the fake, whose answers come straight back.
@@ -39,7 +33,7 @@ struct Harness {
                 if !answer.isEmpty { pending += conversation.receive(answer, now: now) }
             case .finished(let id, let result): results[id] = result
             case .received(let packet): frames.append(packet)
-            case .broken: broken = true
+            case .broken: Issue.record("Unexpected broken conversation")
             }
         }
     }
@@ -54,7 +48,7 @@ struct ConversationTests {
         let packet = try #require(try h.results[id]?.get())
         #expect(Battery(body: packet.body)?.percent == 50)
         // Our command, then our ACK of the reply (fake replied with seq 1, so ACK seq 0).
-        #expect(h.writes.count == 2)
+        try #require(h.writes.count == 2)
         #expect(h.writes[1] == hex("3E 01 00 00 00 00 00 01 3C"))
     }
 
@@ -97,13 +91,13 @@ struct ConversationTests {
 
     @Test("A setter completes on ACK; its notification is not taken as a later read's reply")
     func setterThenNotification() throws {
-        var h = Harness()
+        var h = Harness(headset: FakeHeadset(replies: [:]))
         let target = NoiseControl(mode: .ambient, focusOnVoice: true, ambientLevel: 13)
         let setID = h.send(.write(target.command))
-        #expect(try h.results[setID]?.get() == nil)  // success, no payload
+        let completion = try #require(h.results[setID])
+        #expect(try completion.get() == nil)
 
-        // Read in flight, not yet answered: remove the canned reply so we control timing.
-        h.headset.replies[NoiseControl.query] = nil
+        // The fake ACKs the read. We deliver its reply after the late notification.
         let readID = h.send(.read(NoiseControl.query))
         // The setter's late 69 notification arrives first. It must not complete the 66 read.
         h.deliver(h.headset.frame([0x69] + target.command.dropFirst()))
@@ -121,7 +115,7 @@ struct ConversationTests {
         var device = FakeHeadset()
         let (id, first) = conversation.enqueue(.read(Battery.query), now: 0)
         guard case .write(let bytes) = first.first else { Issue.record("no write"); return }
-        let request = PacketStream().feedOnce(bytes)
+        let request = try PacketStream().feedOnce(bytes)
         let reply = device.frame(Capture.battery)
         let ack = try PacketEncoder.ack(for: request)
 
@@ -179,7 +173,7 @@ struct ConversationTests {
         for body in [hex("F8 05 00 00"), hex("68 19 01 01 01 00 15 00 00"), hex("68 19 01 00 00 00 14"), hex("24 00"), [UInt8]()] {
             let (id, events) = conversation.enqueue(Request(body: body, reply: nil, timeout: 1), now: 0)
             #expect(events.count == 1)
-            guard case .finished(id, .failure(.refused)) = events[0] else {
+            guard case .finished(id, .failure(.refused)) = events.first else {
                 Issue.record("expected refusal for \(body)")
                 continue
             }
@@ -204,7 +198,7 @@ struct ConversationTests {
         let (first, sent) = conversation.enqueue(.read(Battery.query), now: 0)
         let (second, _) = conversation.enqueue(.read(Battery.query), now: 0)
         guard case .write(let bytes) = sent.first else { Issue.record("no write"); return }
-        let request = PacketStream().feedOnce(bytes)  // seq 0
+        let request = try PacketStream().feedOnce(bytes)  // seq 0
         // One read carries: the ACK and reply for the first request, then an old ACK (seq 0, which the
         // second request would expect) and an old battery reply. The second request goes out mid-read.
         let chunk = try PacketEncoder.ack(for: request) + device.frame(Capture.battery)
@@ -283,20 +277,22 @@ struct ConversationTests {
     }
 
     @Test("Notifications between requests are ACKed and delivered")
-    func unsolicitedNotification() {
+    func unsolicitedNotification() throws {
         var h = Harness()
         h.deliver(h.headset.frame(hex("25 00 31 01")))
         #expect(h.frames.map(\.body) == [hex("25 00 31 01")])
         var state = HeadsetState()
-        state.apply(h.frames[0], profile: .wh1000xm6)
+        state.apply(try #require(h.frames.first), profile: .wh1000xm6)
         #expect(state.battery == Battery(percent: 49, charging: true))
     }
 }
 
 extension PacketStream {
     /// Decodes a single frame. Test helper.
-    func feedOnce(_ bytes: [UInt8]) -> Packet {
+    func feedOnce(_ bytes: [UInt8]) throws -> Packet {
         var copy = self
-        return copy.feed(bytes)[0]
+        let packets = copy.feed(bytes)
+        try #require(packets.count == 1)
+        return try #require(packets.first)
     }
 }

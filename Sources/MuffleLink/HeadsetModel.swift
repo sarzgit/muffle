@@ -60,8 +60,7 @@ public final class HeadsetModel {
     @ObservationIgnored private var holdFailure: ActionFailure?
     @ObservationIgnored private var suppressTemporaryEcho = false
 
-    /// Focus on Voice as last seen in Ambient Sound. The headphones clear it in other modes, so
-    /// switching back to Ambient restores it from here.
+    /// Restore the most recent Ambient choice even if another mode reports a different voice flag.
     public private(set) var lastFocusOnVoice = false
     public private(set) var deviceName = "Headphones"
     public private(set) var profile = DeviceProfile.discovery
@@ -255,11 +254,10 @@ public final class HeadsetModel {
     /// The headphones' state, except for controls with a change still being sent, which keep the
     /// value the user chose until their own write settles.
     private func keepingUnsent(_ real: HeadsetState) -> HeadsetState {
-        let busy = running.union(pending.keys)
         var merged = real
-        if busy.contains(.noise) { merged.noise = state.noise }
-        if busy.contains(.equalizer) { merged.equalizer = state.equalizer }
-        if busy.contains(.dsee) { merged.dsee = state.dsee }
+        if running.contains(.noise) { merged.noise = state.noise }
+        if running.contains(.equalizer) { merged.equalizer = state.equalizer }
+        if running.contains(.dsee) { merged.dsee = state.dsee }
         return merged
     }
 
@@ -334,6 +332,7 @@ public final class HeadsetModel {
         switch error {
         case .noHeadphones: return "Headphones not connected"
         case .bluetoothDenied: return "Allow Bluetooth for Muffle in System Settings > Privacy & Security"
+        case .lockUnavailable: return error.description
         case .busy: return "Muffle is already connected in another window or the CLI"
         case .openFailed(let code):
             // 0xE00002BC is what the headphones give while another app (or a missing Bluetooth
