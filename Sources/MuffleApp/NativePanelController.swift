@@ -1400,7 +1400,7 @@ private final class NativeNoiseCard: FieldCardView {
 
     private func scheduleSend(level target: Int) {
         sendTask?.cancel()
-        guard let current = model.state.noise, current.mode == .ambient, target != current.ambientLevel else {
+        guard !isHiddenOrHasHiddenAncestor, let current = model.state.noise, current.mode == .ambient, target != current.ambientLevel else {
             sendTask = nil
             return
         }
@@ -1408,6 +1408,7 @@ private final class NativeNoiseCard: FieldCardView {
             try? await Task.sleep(for: .milliseconds(400))
             guard let self, !Task.isCancelled else { return }
             self.sendTask = nil
+            guard !self.isHiddenOrHasHiddenAncestor else { return }
             self.level = Double(target)
             self.slider?.setValue(self.level)
             self.send(level: target)

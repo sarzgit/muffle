@@ -57,15 +57,43 @@ struct NativePanelInteractionTests {
                 try await Task.sleep(for: .milliseconds(5))
             }
             try #require(graph.isHiddenOrHasHiddenAncestor)
+            let spaceKey = try #require(NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: " ",
+                charactersIgnoringModifiers: " ",
+                isARepeat: false,
+                keyCode: 49
+            ))
+            #expect(!slider.acceptsFirstResponder)
+            #expect(!slider.accessibilityPerformIncrement())
+            let hiddenBoxes = panel.view.descendants.compactMap { $0 as? ActionBoxView }.filter { $0.isHiddenOrHasHiddenAncestor && $0.isEnabled }
+            try #require(!hiddenBoxes.isEmpty)
+            for box in hiddenBoxes {
+                #expect(!box.acceptsFirstResponder)
+                #expect(!box.accessibilityPerformPress())
+                box.keyDown(with: spaceKey)
+            }
+            let quickListen = try #require(panel.view.descendants.first { $0.accessibilityLabel() == "Quick Listen" })
+            try #require(quickListen.isHiddenOrHasHiddenAncestor)
+            #expect(!quickListen.acceptsFirstResponder)
+            #expect(!quickListen.accessibilityPerformPress())
+            quickListen.keyDown(with: spaceKey)
         } else {
             panel.handleWindowClose()
             panel.prepareForDisplay()
         }
         try await Task.sleep(for: .milliseconds(600))
         let action: Comment = history ? "Opening History" : "Closing the panel"
+        #expect(headset.state.noise?.mode == .ambient, action)
         #expect(headset.state.noise?.ambientLevel == original, action)
         #expect(headset.state.equalizer?.bands == initialBands, action)
         #expect(slider.accessibilityValue() as? String == String(original), action)
+        #expect(controller.quickSource == nil, action)
     }
 
     @Test("An invalid EQ update cancels keyboard edits even after the graph returns")

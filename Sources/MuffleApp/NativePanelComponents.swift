@@ -202,7 +202,7 @@ class ActionBoxView: FlippedView {
     }
 
     override func keyDown(with event: NSEvent) {
-        guard isEnabled, event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+        guard isEnabled, !isHiddenOrHasHiddenAncestor, event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
               event.keyCode == 49 || event.keyCode == 36 else {
             super.keyDown(with: event)
             return
@@ -211,7 +211,7 @@ class ActionBoxView: FlippedView {
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard isEnabled else { return }
+        guard isEnabled, !isHiddenOrHasHiddenAncestor else { return }
         let point = convert(event.locationInWindow, from: nil)
         if bounds.contains(point) {
             onClick?()
@@ -219,7 +219,7 @@ class ActionBoxView: FlippedView {
     }
 
     override func accessibilityPerformPress() -> Bool {
-        guard isEnabled else { return false }
+        guard isEnabled, !isHiddenOrHasHiddenAncestor else { return false }
         onClick?()
         return true
     }
@@ -563,7 +563,7 @@ final class NativeAmbientSlider: FlippedView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard isEnabled else { return }
+        guard isEnabled, !isHiddenOrHasHiddenAncestor else { return }
         dragging = true
         let v = valueForPoint(convert(event.locationInWindow, from: nil))
         value = v
@@ -609,13 +609,13 @@ final class NativeAmbientSlider: FlippedView {
     }
 
     override func accessibilityPerformIncrement() -> Bool {
-        guard isEnabled else { return false }
+        guard isEnabled, !isHiddenOrHasHiddenAncestor else { return false }
         nudge(1)
         return true
     }
 
     override func accessibilityPerformDecrement() -> Bool {
-        guard isEnabled else { return false }
+        guard isEnabled, !isHiddenOrHasHiddenAncestor else { return false }
         nudge(-1)
         return true
     }
@@ -1020,7 +1020,7 @@ private final class QuickListenHoldView: FlippedView {
     private var keyboardHold = false
     private var isDisabled = false
 
-    override var acceptsFirstResponder: Bool { !isDisabled }
+    override var acceptsFirstResponder: Bool { !isDisabled && !isHiddenOrHasHiddenAncestor }
 
     init(controller: SceneController) {
         self.controller = controller
@@ -1065,7 +1065,7 @@ private final class QuickListenHoldView: FlippedView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard !isDisabled, !controller.busy else { return }
+        guard !isDisabled, !isHiddenOrHasHiddenAncestor, !controller.busy else { return }
         mouseHolding = true
         controller.begin(.panel)
     }
@@ -1090,6 +1090,7 @@ private final class QuickListenHoldView: FlippedView {
     override func keyDown(with event: NSEvent) {
         guard !event.isARepeat else { return }
         if event.keyCode == 49 || event.keyCode == 36 { // Space or Return
+            guard !isDisabled, !isHiddenOrHasHiddenAncestor else { super.keyDown(with: event); return }
             if !controller.busy {
                 keyboardHold = true
                 controller.begin(.panel)
@@ -1108,6 +1109,7 @@ private final class QuickListenHoldView: FlippedView {
     }
 
     override func accessibilityPerformPress() -> Bool {
+        guard !isDisabled, !isHiddenOrHasHiddenAncestor else { return false }
         if controller.quickSource == .timed { controller.release() }
         else if !controller.busy { controller.begin(.timed) }
         return true
