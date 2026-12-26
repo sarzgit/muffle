@@ -16,8 +16,7 @@ for flag in "$@"; do
 done
 
 # $arch is intentionally unquoted: it is either empty or two flag pairs.
-swift build -c "$config" $arch --product MuffleApp
-swift build -c "$config" $arch --product muffle
+swift build -c "$config" $arch
 bin=$(swift build -c "$config" $arch --show-bin-path)
 
 app=build/Muffle.app
