@@ -51,7 +51,6 @@ struct RetentionDiskSweepResult: Sendable {
 ///   utility I/O queue so stale writes can never resurrect cleared or expired data and heavy I/O stays off MainActor.
 @MainActor
 final class MetricsStore {
-    let baseDirectory: URL
     private let io: StoreIO
 
     private struct PendingSave {
@@ -76,13 +75,11 @@ final class MetricsStore {
                 .appendingPathComponent("Muffle", isDirectory: true)
                 .appendingPathComponent("Metrics", isDirectory: true)
         }
-        self.baseDirectory = resolvedDirectory
         self.io = StoreIO(baseDirectory: resolvedDirectory, fileManager: fileManager)
     }
 
     // MARK: - Paths
 
-    private var saltURL: URL { io.saltURL }
     private var indexURL: URL { io.indexURL }
 
     func historyURL(for deviceID: String) -> URL {
@@ -104,10 +101,6 @@ final class MetricsStore {
     }
 
     var remainingProtectionError: String? { io.protectionError(for: nil)?.localizedDescription }
-
-    func clearError() {
-        lastError = nil
-    }
 
     // MARK: - Salt & Device ID
 
@@ -364,7 +357,7 @@ final class MetricsStore {
     }
 
     nonisolated static func pruneBatteryReading(_ reading: BatteryReadingRecord?, retentionDays: Int = 30, relativeTo now: Date) -> BatteryReadingRecord? {
-        guard let reading else { return nil }
+        guard let reading, (0...100).contains(reading.percent) else { return nil }
         let cutoff = now.addingTimeInterval(-Double(retentionDays) * 86_400.0)
         guard reading.recordedAt >= cutoff else { return nil }
         return reading

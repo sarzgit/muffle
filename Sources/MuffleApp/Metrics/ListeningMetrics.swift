@@ -294,7 +294,7 @@ final class ListeningMetrics {
         cancelRetentionTasks()
         store?.flushPendingSaves()
         store?.drainIO()
-        removeSleepWakeObservers()
+        sleepObserverBag.removeAll()
         recomputePublishedState()
     }
 
@@ -359,11 +359,6 @@ final class ListeningMetrics {
 
     var isHistorySupported: Bool {
         historySupport.isSupported
-    }
-
-    var isSelectedDeviceConnected: Bool {
-        guard let selected = activeDevice?.id else { return false }
-        return selected == connectedDeviceID
     }
 
     func isDeviceConnected(_ deviceID: String) -> Bool {
@@ -530,7 +525,6 @@ final class ListeningMetrics {
                 isFresh: false
             )
         }
-        ensureLoaded(deviceID: targetID)
         let learner = batteryLearner(for: targetID)
         return learner.evaluate(
             enabled: device.batteryEnabled,
@@ -572,10 +566,6 @@ final class ListeningMetrics {
     }
 
     // MARK: - Test / Diagnostics Inspection
-
-    var activeCoreAudioListenerCount: Int {
-        audioMonitor.activeListenerCount
-    }
 
     var isBatteryPollTimerScheduled: Bool {
         batteryPollTask != nil
@@ -684,7 +674,8 @@ final class ListeningMetrics {
                 guard self.isAudioOutputActive else { break }
                 _ = self.checkpointActiveHistory()
             }
-            if let self, self.connectionGeneration == gen {
+            // Cancellation clears the handle synchronously. A new task may already own it.
+            if !Task.isCancelled, let self, self.connectionGeneration == gen {
                 self.checkpointTask = nil
             }
         }
@@ -1088,10 +1079,6 @@ final class ListeningMetrics {
         }
         sleepObserverBag.replace(with: [sleepObs, wakeObs])
     }
-
-    private func removeSleepWakeObservers() {
-        sleepObserverBag.removeAll()
-    }
 }
 
 /// Thread-safe holder that unregisters NSWorkspace notification observers on explicit stop or deinit.
@@ -1111,6 +1098,7 @@ private final class WorkspaceObserverBag: @unchecked Sendable {
         let current = observers
         observers.removeAll()
         lock.unlock()
+        guard !current.isEmpty else { return }
         let center = NSWorkspace.shared.notificationCenter
         for observer in current {
             center.removeObserver(observer)

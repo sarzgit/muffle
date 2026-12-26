@@ -232,17 +232,6 @@ final class HistoryTracker {
     }
 
     /// Splits a monotonic duration ending at `wallEnd` into offset-aware local hour buckets.
-    static func accumulate(
-        duration: Double,
-        endingAt wallEnd: Date,
-        timeZone: TimeZone,
-        into map: inout [HourBucketKey: Double]
-    ) {
-        accumulate(duration: duration, endingAt: wallEnd, timeZone: timeZone) { key, slice in
-            merge(key, seconds: slice, into: &map)
-        }
-    }
-
     private static func accumulate(
         duration: Double,
         endingAt wallEnd: Date,

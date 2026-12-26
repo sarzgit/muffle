@@ -184,10 +184,6 @@ struct HistoryBarItem: Identifiable, Equatable, Sendable {
     /// Full readable range label for inspection & VoiceOver (e.g. "08:00-12:00", "Wed 16 Dec", "1-7 Dec").
     var detailLabel: String
     var seconds: Double
-
-    var roundedMinutes: Int {
-        Int((seconds / 60.0).rounded())
-    }
 }
 
 struct HistorySummary: Equatable, Sendable {
@@ -247,7 +243,7 @@ enum MetricsDurationFormatter {
     /// Spoken duration for VoiceOver accessibility values.
     static func spokenDuration(seconds: Double) -> String {
         let totalMinutes = Int((max(0, seconds) / 60.0).rounded(.down))
-        guard totalMinutes > 0 else { return "0 minutes" }
+        guard totalMinutes > 0 else { return seconds >= 1 ? "less than a minute" : "0 minutes" }
         let hours = totalMinutes / 60
         let minutes = totalMinutes % 60
         var parts: [String] = []

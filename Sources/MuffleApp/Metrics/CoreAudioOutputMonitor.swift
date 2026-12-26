@@ -159,12 +159,6 @@ final class LiveCoreAudioBackend: CoreAudioSystemBackend, @unchecked Sendable {
     }
 
     func processOutputInfo(for processID: AudioObjectID) -> CoreAudioProcessOutputInfo? {
-        var runningAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioProcessPropertyIsRunningOutput,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        guard AudioObjectHasProperty(processID, &runningAddr) else { return nil }
         guard let running = readUInt32(
             objectID: processID,
             selector: kAudioProcessPropertyIsRunningOutput,
@@ -303,67 +297,33 @@ final class LiveCoreAudioBackend: CoreAudioSystemBackend, @unchecked Sendable {
 
 // MARK: - CoreAudio Route & Activity Evaluation (Pure Logic)
 
-enum CoreAudioRouteEvaluator {
-    struct EvaluationResult: Equatable, Sendable {
-        let matchedDeviceIDs: Set<AudioDeviceID>
-        let anyMatchedDeviceRunningIO: Bool
-        let isConfirmedOutputActive: Bool
+/// The matched output devices from a single HAL snapshot. Idle devices still need IO listeners.
+struct CoreAudioRouteEvaluator {
+    private(set) var matchedDeviceIDs: Set<AudioDeviceID> = []
+    private var runningDeviceIDs: Set<AudioDeviceID> = []
+
+    var anyMatchedDeviceRunningIO: Bool { !runningDeviceIDs.isEmpty }
+
+    init(normalizedBluetoothAddress: String, devices: [CoreAudioDeviceInfo]) {
+        for device in devices {
+            guard device.isBluetoothTransport, device.outputStreamCount > 0,
+                  DeviceIdentity.uid(device.uid, matchesNormalizedAddress: normalizedBluetoothAddress)
+            else { continue }
+            matchedDeviceIDs.insert(device.id)
+            if device.isRunningSomewhere { runningDeviceIDs.insert(device.id) }
+        }
     }
 
-    /// Evaluates whether active audio output is confirmed to be routed to the connected Bluetooth headset.
-    ///
-    /// Rules enforced:
-    /// - Only Bluetooth / BluetoothLE devices with >= 1 output stream whose UID matches the headset MAC address.
-    /// - Aggregate, virtual, built-in, USB, and input-only devices are ignored.
-    /// - At least one matched headset device must report `isRunningSomewhere == true`.
-    /// - At least one process must report `isRunningOutput == true` AND have non-empty output-scoped
-    ///   `kAudioProcessPropertyDevices` targeting ONLY matched headset device(s) (ambiguous mixed routes ignored).
-    /// - Overlapping output streams across multiple processes deduplicate into a single boolean.
-    static func evaluate(
-        normalizedBluetoothAddress: String,
-        devices: [CoreAudioDeviceInfo],
-        processes: [CoreAudioProcessOutputInfo]
-    ) -> EvaluationResult {
-        let matchedDevices = devices.filter { device in
-            device.isBluetoothTransport
-                && device.outputStreamCount > 0
-                && DeviceIdentity.uid(device.uid, matchesNormalizedAddress: normalizedBluetoothAddress)
-        }
-        let matchedIDs = Set(matchedDevices.map(\.id))
-        guard !matchedIDs.isEmpty else {
-            return EvaluationResult(
-                matchedDeviceIDs: [],
-                anyMatchedDeviceRunningIO: false,
-                isConfirmedOutputActive: false
-            )
-        }
-
-        let runningMatchedIDs = Set(matchedDevices.filter(\.isRunningSomewhere).map(\.id))
-        let anyRunning = !runningMatchedIDs.isEmpty
-        guard anyRunning else {
-            return EvaluationResult(
-                matchedDeviceIDs: matchedIDs,
-                anyMatchedDeviceRunningIO: false,
-                isConfirmedOutputActive: false
-            )
-        }
-
-        // Confirm at least one process has active OUTPUT streams routed unambiguously to the headset.
-        let confirmed = processes.contains { proc in
-            guard proc.isRunningOutput, let outputDevices = proc.outputDeviceIDs, !outputDevices.isEmpty else {
+    /// A mixed route is ambiguous, and a different matched device running IO is insufficient.
+    func confirmsOutput(in processes: [CoreAudioProcessOutputInfo]) -> Bool {
+        guard anyMatchedDeviceRunningIO else { return false }
+        return processes.contains { process in
+            guard process.isRunningOutput, let outputs = process.outputDeviceIDs, !outputs.isEmpty else {
                 return false
             }
-            // Reject ambiguous multi-device output routes containing a non-headset device.
-            let targetsOnlyMatchedHeadset = outputDevices.allSatisfy { matchedIDs.contains($0) }
-            let hitsRunningMatchedDevice = outputDevices.contains { runningMatchedIDs.contains($0) }
-            return targetsOnlyMatchedHeadset && hitsRunningMatchedDevice
+            return outputs.allSatisfy { matchedDeviceIDs.contains($0) }
+                && outputs.contains { runningDeviceIDs.contains($0) }
         }
-
-        return EvaluationResult(
-            matchedDeviceIDs: matchedIDs,
-            anyMatchedDeviceRunningIO: anyRunning,
-            isConfirmedOutputActive: confirmed
-        )
     }
 }
 
@@ -381,7 +341,6 @@ enum CoreAudioRouteEvaluator {
 @MainActor
 final class CoreAudioOutputMonitor {
     private let backend: any CoreAudioSystemBackend
-    private let queue: DispatchQueue
     private let worker: Worker
 
     private(set) var supportStatus: HistorySupportStatus
@@ -396,13 +355,8 @@ final class CoreAudioOutputMonitor {
         queue: DispatchQueue = DispatchQueue(label: "dev.sarzgit.muffle.coreaudio-monitor", qos: .utility)
     ) {
         self.backend = backend
-        self.queue = queue
         self.supportStatus = backend.checkOutputActivitySupport()
         self.worker = Worker(backend: backend, queue: queue)
-    }
-
-    var activeListenerCount: Int {
-        worker.activeListenerCount
     }
 
     func refreshSupportStatus() -> HistorySupportStatus {
@@ -462,9 +416,6 @@ final class CoreAudioOutputMonitor {
         private let backend: any CoreAudioSystemBackend
         private let queue: DispatchQueue
 
-        private let countLock = NSLock()
-        private var _listenerCount = 0
-
         // Serialized exclusively on `queue`:
         private var activeGeneration: UInt64 = 0
         private var targetAddress: String?
@@ -474,27 +425,12 @@ final class CoreAudioOutputMonitor {
         private var devicesListToken: CoreAudioListenerToken?
         private var deviceRunningTokens: [AudioDeviceID: CoreAudioListenerToken] = [:]
         private var processListToken: CoreAudioListenerToken?
-        private var processTokens: [AudioObjectID: [CoreAudioListenerToken]] = [:]
+        private var processRunningTokens: [AudioObjectID: CoreAudioListenerToken] = [:]
+        private var processDeviceTokens: [AudioObjectID: CoreAudioListenerToken] = [:]
 
         init(backend: any CoreAudioSystemBackend, queue: DispatchQueue) {
             self.backend = backend
             self.queue = queue
-        }
-
-        var activeListenerCount: Int {
-            countLock.lock()
-            defer { countLock.unlock() }
-            return _listenerCount
-        }
-
-        private func updateListenerCountLocked() {
-            let total = (devicesListToken != nil ? 1 : 0)
-                + deviceRunningTokens.count
-                + (processListToken != nil ? 1 : 0)
-                + processTokens.values.reduce(0) { $0 + $1.count }
-            countLock.lock()
-            _listenerCount = total
-            countLock.unlock()
         }
 
         func start(
@@ -507,7 +443,6 @@ final class CoreAudioOutputMonitor {
                 self.activeGeneration = generation
                 self.targetAddress = normalizedAddress
                 self.onChange = onChange
-                self.lastReportedActive = nil
 
                 let gen = generation
                 self.devicesListToken = backend.addListener(
@@ -520,7 +455,6 @@ final class CoreAudioOutputMonitor {
                 }
 
                 evaluateIfCurrentLocked(generation: gen)
-                updateListenerCountLocked()
             }
         }
 
@@ -528,7 +462,6 @@ final class CoreAudioOutputMonitor {
             queue.sync {
                 activeGeneration &+= 1
                 teardownLocked()
-                updateListenerCountLocked()
             }
         }
 
@@ -536,70 +469,53 @@ final class CoreAudioOutputMonitor {
             queue.sync {
                 guard targetAddress != nil else { return }
                 evaluateIfCurrentLocked(generation: activeGeneration)
-                updateListenerCountLocked()
             }
         }
 
         private func evaluateIfCurrentLocked(generation: UInt64) {
             guard generation == activeGeneration, let address = targetAddress else { return }
 
-            let devices = backend.allDevices()
+            let route = CoreAudioRouteEvaluator(normalizedBluetoothAddress: address, devices: backend.allDevices())
+            syncListenersLocked(&deviceRunningTokens, ids: route.matchedDeviceIDs,
+                                selector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                                scope: kAudioObjectPropertyScopeGlobal, generation: generation)
 
-            // First find matched Bluetooth output devices so we can keep per-device IO listeners exact.
-            let matchedDevices = devices.filter {
-                $0.isBluetoothTransport
-                    && $0.outputStreamCount > 0
-                    && DeviceIdentity.uid($0.uid, matchesNormalizedAddress: address)
-            }
-            let matchedIDs = Set(matchedDevices.map(\.id))
-            syncDeviceListenersLocked(matchedIDs: matchedIDs, generation: generation)
-
-            let anyRunning = matchedDevices.contains(where: \.isRunningSomewhere)
-
-            let processInfos: [CoreAudioProcessOutputInfo]
-            if anyRunning {
-                // Attach process listeners ONLY while the matched headset has active HAL IO.
+            let active: Bool
+            if route.anyMatchedDeviceRunningIO {
                 attachProcessListListenerIfNeededLocked(generation: generation)
                 let processIDs = backend.allProcessObjects()
-                syncProcessListenersLocked(processIDs: Set(processIDs), generation: generation)
-                processInfos = processIDs.compactMap { backend.processOutputInfo(for: $0) }
+                let ids = Set(processIDs)
+                // Each selector can fail independently. Retry only missing registrations.
+                syncListenersLocked(&processRunningTokens, ids: ids, selector: kAudioProcessPropertyIsRunningOutput,
+                                    scope: kAudioObjectPropertyScopeGlobal, generation: generation)
+                syncListenersLocked(&processDeviceTokens, ids: ids, selector: kAudioProcessPropertyDevices,
+                                    scope: kAudioObjectPropertyScopeOutput, generation: generation)
+                active = route.confirmsOutput(in: processIDs.compactMap { backend.processOutputInfo(for: $0) })
             } else {
-                // Headset is idle: zero per-process listeners, zero unrelated wakeups.
                 detachAllProcessListenersLocked()
-                processInfos = []
+                active = false
             }
 
-            let evaluation = CoreAudioRouteEvaluator.evaluate(
-                normalizedBluetoothAddress: address,
-                devices: devices,
-                processes: processInfos
-            )
-
-            updateListenerCountLocked()
-
-            if lastReportedActive != evaluation.isConfirmedOutputActive {
-                lastReportedActive = evaluation.isConfirmedOutputActive
-                onChange?(generation, evaluation.isConfirmedOutputActive)
+            if lastReportedActive != active {
+                lastReportedActive = active
+                onChange?(generation, active)
             }
         }
 
-        private func syncDeviceListenersLocked(matchedIDs: Set<AudioDeviceID>, generation: UInt64) {
-            for (deviceID, token) in deviceRunningTokens where !matchedIDs.contains(deviceID) {
+        private func syncListenersLocked(
+            _ tokens: inout [AudioObjectID: CoreAudioListenerToken],
+            ids: Set<AudioObjectID>,
+            selector: AudioObjectPropertySelector,
+            scope: AudioObjectPropertyScope,
+            generation: UInt64
+        ) {
+            for (id, token) in tokens where !ids.contains(id) {
                 backend.removeListener(token)
-                deviceRunningTokens.removeValue(forKey: deviceID)
+                tokens.removeValue(forKey: id)
             }
-            for deviceID in matchedIDs where deviceRunningTokens[deviceID] == nil {
-                let token = backend.addListener(
-                    objectID: deviceID,
-                    selector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-                    scope: kAudioObjectPropertyScopeGlobal,
-                    queue: queue,
-                    handler: { [weak self] in
-                        self?.evaluateIfCurrentLocked(generation: generation)
-                    }
-                )
-                if let token {
-                    deviceRunningTokens[deviceID] = token
+            for id in ids where tokens[id] == nil {
+                tokens[id] = backend.addListener(objectID: id, selector: selector, scope: scope, queue: queue) { [weak self] in
+                    self?.evaluateIfCurrentLocked(generation: generation)
                 }
             }
         }
@@ -616,39 +532,9 @@ final class CoreAudioOutputMonitor {
             }
         }
 
-        private func syncProcessListenersLocked(processIDs: Set<AudioObjectID>, generation: UInt64) {
-            for (procID, tokens) in processTokens where !processIDs.contains(procID) {
-                for token in tokens { backend.removeListener(token) }
-                processTokens.removeValue(forKey: procID)
-            }
-            for procID in processIDs where processTokens[procID] == nil {
-                var added: [CoreAudioListenerToken] = []
-                if let t1 = backend.addListener(
-                    objectID: procID,
-                    selector: kAudioProcessPropertyIsRunningOutput,
-                    scope: kAudioObjectPropertyScopeGlobal,
-                    queue: queue,
-                    handler: { [weak self] in
-                        self?.evaluateIfCurrentLocked(generation: generation)
-                    }
-                ) {
-                    added.append(t1)
-                }
-                if let t2 = backend.addListener(
-                    objectID: procID,
-                    selector: kAudioProcessPropertyDevices,
-                    scope: kAudioObjectPropertyScopeOutput,
-                    queue: queue,
-                    handler: { [weak self] in
-                        self?.evaluateIfCurrentLocked(generation: generation)
-                    }
-                ) {
-                    added.append(t2)
-                }
-                if !added.isEmpty {
-                    processTokens[procID] = added
-                }
-            }
+        private func removeListenersLocked(_ tokens: inout [AudioObjectID: CoreAudioListenerToken]) {
+            for token in tokens.values { backend.removeListener(token) }
+            tokens.removeAll()
         }
 
         private func detachAllProcessListenersLocked() {
@@ -656,10 +542,8 @@ final class CoreAudioOutputMonitor {
                 backend.removeListener(token)
                 processListToken = nil
             }
-            for (_, tokens) in processTokens {
-                for token in tokens { backend.removeListener(token) }
-            }
-            processTokens.removeAll()
+            removeListenersLocked(&processRunningTokens)
+            removeListenersLocked(&processDeviceTokens)
         }
 
         private func teardownLocked() {
@@ -671,10 +555,7 @@ final class CoreAudioOutputMonitor {
                 backend.removeListener(token)
                 devicesListToken = nil
             }
-            for (_, token) in deviceRunningTokens {
-                backend.removeListener(token)
-            }
-            deviceRunningTokens.removeAll()
+            removeListenersLocked(&deviceRunningTokens)
             detachAllProcessListenersLocked()
         }
     }

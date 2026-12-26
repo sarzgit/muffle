@@ -6,6 +6,19 @@ import Testing
 @MainActor
 @Suite("Battery discharge learning and calibration gate")
 struct MetricsBatteryTests {
+    @Test("Invalid saved battery readings are dropped without losing usable discharge data",
+          arguments: [-1, 0, 100, 101])
+    func persistedBatteryPercent(percent: Int) {
+        let clock = FakeMetricsClock()
+        let segment = DischargeSegment(recordedAt: clock.now, durationSeconds: 600, dropPercent: 1)
+        let reading = BatteryReadingRecord(percent: percent, charging: false, recordedAt: clock.now)
+        let learner = BatteryLearner(clock: clock, initialFile: BatteryStoreFile(segments: [segment], lastReading: reading))
+        let evaluation = learner.evaluate(enabled: true, paused: false, connected: false)
+        let valid = percent == 0 || percent == 100
+        #expect(evaluation.lastPercent == (valid ? percent : nil))
+        #expect(learner.exportFile().lastReading == (valid ? reading : nil))
+        #expect(learner.segments == [segment])
+    }
 
     @Test("Flat 10-minute polls and 18-minute steps accumulate time once without double counting and reset freshness")
     func flatPollsAndSlowStepsNoDoubleCount() {
@@ -40,8 +53,6 @@ struct MetricsBatteryTests {
         config.calibration = makeValidatedCalibration()
         let learner = BatteryLearner(clock: clock, config: config)
 
-        // Build 3 independent groups of 10% each across multiple short sessions separated by 4-hour disconnect gaps.
-        // True rate: ~5%/h (10% per 2h). Include an eligible flat 10-minute run in Group 1!
         var percent = 95
 
         // Group 1: eligible flat 10m run + 5% in 55m + 5% in 55m = 10% in 2h (120m), separated by disconnects.
@@ -52,7 +63,6 @@ struct MetricsBatteryTests {
         clock.advanceBoth(seconds: 4 * 3600) // 4h gap while disconnected (must NOT be bridged)
         percent -= 3 // battery dropped while off/on phone; must NOT be counted
 
-        // Second short run: 20m flat + 25m drop 5% = 45m -> wait, keep steps <= 30m maxUnobservedInterval
         learner.record(BatteryObservation(percent: percent, charging: false))
         clock.advanceBoth(seconds: 25 * 60)
         learner.record(BatteryObservation(percent: percent - 2, charging: false))
@@ -67,21 +77,18 @@ struct MetricsBatteryTests {
         learner.record(BatteryObservation(percent: percent - 2, charging: false))
         clock.advanceBoth(seconds: 30 * 60)
         learner.record(BatteryObservation(percent: percent - 5, charging: false))
-        percent -= 5
 
-        // Group 2: coarse 10% drop across four 30m steps (2h total -> 5%/h).
         learner.splitRun()
         clock.advanceBoth(seconds: 5 * 3600)
         percent = 80
         learner.record(BatteryObservation(percent: percent, charging: false))
         for _ in 0..<4 {
             clock.advanceBoth(seconds: 30 * 60)
-            learner.record(BatteryObservation(percent: percent - 2, charging: false)) // 8%
+            learner.record(BatteryObservation(percent: percent - 2, charging: false))
             percent -= 2
         }
         clock.advanceBoth(seconds: 24 * 60)
         learner.record(BatteryObservation(percent: percent - 2, charging: false)) // 10% in 2.4h -> 4.167%/h
-        percent -= 2
 
         // Group 3: 10% across five 24m steps (2h total -> 5%/h).
         learner.splitRun()
@@ -95,10 +102,8 @@ struct MetricsBatteryTests {
         }
 
         let groups = learner.completedGroups()
-        #expect(groups.count == 3)
-        // Group 1 must include the 10m flat run: 10m + 55m + 55m = 120m = 7200s (no 4h/3h disconnect gaps!)
-        #expect(abs(groups[0].totalDurationSeconds - 7200) < 0.01)
-        #expect(groups[0].totalDropPercent == 10)
+        #expect(groups.map(\.totalDurationSeconds) == [7200, 8640, 7200])
+        #expect(groups.map(\.totalDropPercent) == [10, 10, 10])
 
         // At 60% (50 points to 10%), rates are 5%/h, 4.167%/h, 5%/h -> 10h to 12h.
         let eval = learner.evaluate(enabled: true, paused: false, connected: true)
@@ -389,8 +394,17 @@ struct MetricsBatteryTests {
         #expect(metrics.isBatteryPollTimerScheduled)
         #expect(refreshCount == countBeforeWake + 1)
 
+        metrics.setBatteryEnabled(false, for: deviceID)
+        #expect(!metrics.isBatteryPollTimerScheduled)
+        metrics.setBatteryEnabled(true, for: deviceID)
+        #expect(metrics.isBatteryPollTimerScheduled)
+
         // Disconnect -> stops timer.
         metrics.connect(address: nil)
+        #expect(!metrics.isBatteryPollTimerScheduled)
+        metrics.connect(address: "AA:BB:CC:11:22:33")
+        #expect(metrics.isBatteryPollTimerScheduled)
+        metrics.stop()
         #expect(!metrics.isBatteryPollTimerScheduled)
     }
 

@@ -4,6 +4,16 @@ import Testing
 
 @Suite("History labels")
 struct MetricsHistoryLabelTests {
+    @Test("VoiceOver distinguishes a visible subminute duration from zero and a full minute")
+    func spokenDurationBoundaries() {
+        #expect(MetricsDurationFormatter.spokenDuration(seconds: 0) == "0 minutes")
+        #expect(MetricsDurationFormatter.spokenDuration(seconds: 0.99) == "0 minutes")
+        #expect(MetricsDurationFormatter.spokenDuration(seconds: 1) == "less than a minute")
+        #expect(MetricsDurationFormatter.spokenDuration(seconds: 59.99) == "less than a minute")
+        #expect(MetricsDurationFormatter.spokenDuration(seconds: 60) == "1 minute")
+        #expect(MetricsDurationFormatter.spokenDuration(seconds: 3660) == "1 hour 1 minute")
+    }
+
     @Test("Labels follow the supplied locale and local week after the London spring clock change")
     func localDateLabels() throws {
         // Sunday in UTC, already Monday in London. That Monday starts a week spanning two months.

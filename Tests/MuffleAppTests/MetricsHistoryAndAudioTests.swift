@@ -45,7 +45,7 @@ struct MetricsHistoryAndAudioTests {
     }
 
     @Test("Midnight crossing splits monotonic duration accurately across two civil days")
-    func midnightCrossing() {
+    func midnightCrossing() throws {
         let utc = TimeZone(secondsFromGMT: 0)!
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = utc
@@ -59,7 +59,7 @@ struct MetricsHistoryAndAudioTests {
         tracker.endActiveInterval()
 
         let buckets = tracker.buckets
-        #expect(buckets.count == 2)
+        try #require(buckets.count == 2)
         #expect(buckets[0].key == HourBucketKey(year: 2026, month: 12, day: 18, hour: 23, utcOffsetSeconds: 0))
         #expect(abs(buckets[0].seconds - 900) < 0.01)
         #expect(buckets[1].key == HourBucketKey(year: 2026, month: 12, day: 19, hour: 0, utcOffsetSeconds: 0))
@@ -81,7 +81,7 @@ struct MetricsHistoryAndAudioTests {
         tracker.endActiveInterval()
 
         let buckets = tracker.buckets
-        #expect(buckets.count == 2)
+        try #require(buckets.count == 2)
         #expect(buckets[0].key == HourBucketKey(year: 2026, month: 3, day: 8, hour: 1, utcOffsetSeconds: -18_000))
         #expect(abs(buckets[0].seconds - 900) < 0.01)
         #expect(buckets[1].key == HourBucketKey(year: 2026, month: 3, day: 8, hour: 3, utcOffsetSeconds: -14_400))
@@ -106,7 +106,7 @@ struct MetricsHistoryAndAudioTests {
         tracker.endActiveInterval()
 
         let buckets = tracker.buckets
-        #expect(buckets.count == 2)
+        try #require(buckets.count == 2)
         #expect(buckets[0].key == HourBucketKey(year: 2026, month: 11, day: 1, hour: 1, utcOffsetSeconds: -14_400))
         #expect(abs(buckets[0].seconds - 1800) < 0.01)
         #expect(buckets[1].key == HourBucketKey(year: 2026, month: 11, day: 1, hour: 1, utcOffsetSeconds: -18_000))
@@ -115,7 +115,8 @@ struct MetricsHistoryAndAudioTests {
         // Day summary sums both offset-aware 1 AM buckets into the 00:00-04:00 bar.
         let summary = HistoryAggregator.summary(for: .day, buckets: buckets, now: clock.now, timeZone: ny)
         #expect(abs(summary.totalSeconds - 3600) < 0.01)
-        #expect(abs(summary.bars[0].seconds - 3600) < 0.01)
+        let first = try #require(summary.bars.first)
+        #expect(abs(first.seconds - 3600) < 0.01)
     }
 
     @Test("Timezone travel preserves offset-aware local buckets without collapsing hours")
@@ -195,9 +196,9 @@ struct MetricsHistoryAndAudioTests {
         backend.trigger(selector: kAudioHardwarePropertyDevices)
         await settleMainActor()
 
-        // Active for 10 minutes, then checkpoint & simulate abrupt exit (stop flushes).
+        // Checkpoint 10 minutes before a clean shutdown.
         clock.advanceBoth(seconds: 600)
-        _ = first.checkpointActiveHistory()
+        #expect(first.checkpointActiveHistory() == 600)
         await settleMainActor()
         first.stop()
 
@@ -233,25 +234,18 @@ struct MetricsHistoryAndAudioTests {
         ]
 
         let day = HistoryAggregator.summary(for: .day, buckets: buckets, now: now, timeZone: utc)
-        #expect(day.bars.count == 6)
         #expect(day.formattedTotal == "1h 15m")
-        #expect(day.bars[2].seconds == 1800) // 08-12
-        #expect(day.bars[3].seconds == 2700) // 12-16
+        #expect(day.bars.map(\.seconds) == [0, 0, 1800, 2700, 0, 0])
 
         let week = HistoryAggregator.summary(for: .week, buckets: buckets, now: now, timeZone: utc)
-        #expect(week.bars.count == 7)
         #expect(week.bars.map(\.tickLabel) == ["M", "T", "W", "T", "F", "S", "S"])
         #expect(week.formattedTotal == "3h 15m")
-        #expect(week.bars[0].seconds == 7200) // Mon
-        #expect(week.bars[2].seconds == 4500) // Wed
+        #expect(week.bars.map(\.seconds) == [7200, 0, 4500, 0, 0, 0, 0])
 
         let month = HistoryAggregator.summary(for: .month, buckets: buckets, now: now, timeZone: utc)
-        #expect(month.bars.count == 5)
         #expect(month.bars.map(\.tickLabel) == ["1-7", "8-14", "15-21", "22-28", "29-31"])
         #expect(month.formattedTotal == "4h 15m")
-        #expect(month.bars[0].seconds == 3600) // 1-7
-        #expect(month.bars[1].seconds == 7200) // 8-14
-        #expect(month.bars[2].seconds == 4500) // 15-21
+        #expect(month.bars.map(\.seconds) == [3600, 7200, 4500, 0, 0])
     }
 
     // MARK: - CoreAudio Filtering, Support Checks, & Listener Lifecycle
@@ -318,63 +312,122 @@ struct MetricsHistoryAndAudioTests {
             isRunningSomewhere: true
         )
 
-        // 1. Input-only activity (isRunningOutput == false) -> ignored.
-        let inputOnly = CoreAudioRouteEvaluator.evaluate(
-            normalizedBluetoothAddress: targetHex,
-            devices: [headset, headsetMicOnly],
-            processes: [CoreAudioProcessOutputInfo(id: 100, isRunningOutput: false, outputDeviceIDs: [10])]
-        )
-        #expect(!inputOnly.isConfirmedOutputActive)
-
-        // 2. Output-scoped device is nil or empty -> ambiguous -> ignored.
-        let emptyDevices = CoreAudioRouteEvaluator.evaluate(
-            normalizedBluetoothAddress: targetHex,
-            devices: [headset],
-            processes: [CoreAudioProcessOutputInfo(id: 100, isRunningOutput: true, outputDeviceIDs: [])]
-        )
-        #expect(!emptyDevices.isConfirmedOutputActive)
-
-        // 3. Mixed/ambiguous multi-device route (headset + built-in speaker) -> ignored.
-        let mixedRoute = CoreAudioRouteEvaluator.evaluate(
-            normalizedBluetoothAddress: targetHex,
-            devices: [headset, builtIn],
-            processes: [CoreAudioProcessOutputInfo(id: 100, isRunningOutput: true, outputDeviceIDs: [10, 20])]
-        )
-        #expect(!mixedRoute.isConfirmedOutputActive)
-
-        // 4. Aggregate device only (even if UID contains address) -> ignored because transport is not Bluetooth.
-        let aggregateOnly = CoreAudioRouteEvaluator.evaluate(
-            normalizedBluetoothAddress: targetHex,
-            devices: [aggregate],
-            processes: [CoreAudioProcessOutputInfo(id: 100, isRunningOutput: true, outputDeviceIDs: [30])]
-        )
-        #expect(!aggregateOnly.isConfirmedOutputActive)
-
-        // 5. Idle connection (deviceIsRunningSomewhere == false) -> ignored even if stale process says running.
         let idleHeadset = CoreAudioDeviceInfo(
-            id: 10,
+            id: 12,
             uid: "AA-BB-CC-DD-EE-FF:output",
             transportType: kAudioDeviceTransportTypeBluetooth,
             outputStreamCount: 1,
             isRunningSomewhere: false
         )
-        let idle = CoreAudioRouteEvaluator.evaluate(
-            normalizedBluetoothAddress: targetHex,
-            devices: [idleHeadset],
-            processes: [CoreAudioProcessOutputInfo(id: 100, isRunningOutput: true, outputDeviceIDs: [10])]
+        let leHeadset = CoreAudioDeviceInfo(
+            id: 13, uid: "AA:BB:CC:DD:EE:FF", transportType: kAudioDeviceTransportTypeBluetoothLE,
+            outputStreamCount: 1, isRunningSomewhere: true
         )
-        #expect(!idle.isConfirmedOutputActive)
+        let embeddedUID = CoreAudioDeviceInfo(
+            id: 14, uid: "0aabbccddeeff1", transportType: kAudioDeviceTransportTypeBluetooth,
+            outputStreamCount: 1, isRunningSomewhere: true
+        )
+        func active(_ devices: [CoreAudioDeviceInfo], _ outputs: [AudioDeviceID]?, running: Bool = true) -> Bool {
+            let process = CoreAudioProcessOutputInfo(id: 100, isRunningOutput: running, outputDeviceIDs: outputs)
+            return CoreAudioRouteEvaluator(normalizedBluetoothAddress: targetHex, devices: devices)
+                .confirmsOutput(in: [process])
+        }
+        #expect(!active([headset, headsetMicOnly], [10], running: false))
+        #expect(!active([headsetMicOnly], [11]))
+        #expect(!active([headset], nil))
+        #expect(!active([headset], []))
+        #expect(!active([headset, builtIn], [10, 20]))
+        #expect(!active([aggregate], [30]))
+        #expect(!active([embeddedUID], [14]))
+        #expect(!active([idleHeadset], [12]))
+        #expect(!active([headset, idleHeadset], [12]))
+        #expect(active([headset, idleHeadset], [12, 10]))
+        #expect(active([leHeadset], [13]))
 
-        // 6. Overlapping streams from two processes targeting the headset -> deduplicated into one active state.
-        let overlapping = CoreAudioRouteEvaluator.evaluate(
-            normalizedBluetoothAddress: targetHex,
-            devices: [headset, builtIn],
-            processes: [
-                CoreAudioProcessOutputInfo(id: 100, isRunningOutput: true, outputDeviceIDs: [10]),
-                CoreAudioProcessOutputInfo(id: 101, isRunningOutput: true, outputDeviceIDs: [10]),
-            ]
-        )
-        #expect(overlapping.isConfirmedOutputActive)
+        let overlapping = [
+            CoreAudioProcessOutputInfo(id: 100, isRunningOutput: true, outputDeviceIDs: [10]),
+            CoreAudioProcessOutputInfo(id: 101, isRunningOutput: true, outputDeviceIDs: [10]),
+        ]
+        let route = CoreAudioRouteEvaluator(normalizedBluetoothAddress: targetHex, devices: [headset, builtIn])
+        #expect(route.confirmsOutput(in: overlapping))
+    }
+
+    @Test("A partial process registration retries only the missing listener on revalidation",
+          arguments: [kAudioProcessPropertyIsRunningOutput, kAudioProcessPropertyDevices])
+    func partialProcessRegistration(missing: AudioObjectPropertySelector) async throws {
+        let backend = FakeCoreAudioBackend(failOnce: missing)
+        let monitor = CoreAudioOutputMonitor(backend: backend)
+        defer { monitor.stop() }
+        backend.devices = [
+            CoreAudioDeviceInfo(id: 42, uid: "AA-BB-CC-DD-EE-FF:output", transportType: kAudioDeviceTransportTypeBluetooth,
+                                outputStreamCount: 1, isRunningSomewhere: true)
+        ]
+        backend.processes = [CoreAudioProcessOutputInfo(id: 500, isRunningOutput: false, outputDeviceIDs: [])]
+        monitor.start(rawBluetoothAddress: "AA:BB:CC:DD:EE:FF")
+        let running = kAudioProcessPropertyIsRunningOutput
+        let devices = kAudioProcessPropertyDevices
+        func token(_ selector: AudioObjectPropertySelector) -> CoreAudioListenerToken? {
+            backend.token(for: 500, selector: selector,
+                          scope: selector == running ? kAudioObjectPropertyScopeGlobal : kAudioObjectPropertyScopeOutput)
+        }
+        let retained = missing == running ? devices : running
+        let original = try #require(token(retained))
+        #expect(token(missing) == nil)
+        #expect(backend.activeListenerCount == 4)
+
+        monitor.revalidate()
+        let recovered = try #require(token(missing))
+        monitor.revalidate()
+        #expect(token(retained) == original)
+        #expect(token(missing) == recovered)
+        #expect(backend.activeListenerCount == 5)
+
+        backend.processes = [CoreAudioProcessOutputInfo(id: 500, isRunningOutput: true, outputDeviceIDs: [42])]
+        backend.trigger(selector: missing, objectID: 500)
+        await settleMainActor()
+        #expect(monitor.isOutputActive)
+        backend.processes = []
+        backend.trigger(selector: kAudioHardwarePropertyProcessObjectList)
+        await settleMainActor()
+        #expect(!monitor.isOutputActive)
+        #expect(backend.activeListenerCount == 3)
+        monitor.stop()
+        #expect(backend.activeListenerCount == 0)
+    }
+
+    @Test("A cancelled checkpoint cannot clear the timer for immediately resumed output")
+    func rapidOutputRestart() async throws {
+        let backend = FakeCoreAudioBackend()
+        let clock = FakeMetricsClock()
+        let metrics = ListeningMetrics(store: nil, clock: clock, audioBackend: backend)
+        defer { metrics.stop() }
+        backend.devices = [
+            CoreAudioDeviceInfo(id: 42, uid: "AA-BB-CC-DD-EE-FF:output", transportType: kAudioDeviceTransportTypeBluetooth,
+                                outputStreamCount: 1, isRunningSomewhere: true)
+        ]
+        func output(_ active: Bool) {
+            backend.processes = [CoreAudioProcessOutputInfo(id: 500, isRunningOutput: active, outputDeviceIDs: [42])]
+            backend.trigger(selector: kAudioProcessPropertyIsRunningOutput, objectID: 500)
+        }
+        output(true)
+        metrics.connect(address: "AA:BB:CC:DD:EE:FF")
+        let deviceID = try #require(metrics.connectedDeviceID)
+        metrics.setHistoryEnabled(true, for: deviceID)
+        await settleMainActor()
+        try #require(metrics.isHistoryCheckpointTimerScheduled)
+
+        // Queue both callbacks before the cancelled task can resume on the main actor.
+        clock.advanceBoth(seconds: 15)
+        output(false)
+        output(true)
+        await settleMainActor()
+        #expect(metrics.isAudioOutputActive)
+        #expect(metrics.isHistoryCheckpointTimerScheduled)
+        clock.advanceBoth(seconds: 30)
+        metrics.setHistoryEnabled(false, for: deviceID)
+        #expect(!metrics.isHistoryCheckpointTimerScheduled)
+        #expect(backend.activeListenerCount == 0)
+        #expect(metrics.historySummary(for: .day, deviceID: deviceID).totalSeconds == 45)
     }
 
     @Test("Listener counts stay minimal while idle, drop to zero on pause/opt-out/sleep/disconnect, and reject stale callbacks")
@@ -431,11 +484,11 @@ struct MetricsHistoryAndAudioTests {
         await settleMainActor()
         #expect(metrics.isAudioOutputActive)
         #expect(metrics.isHistoryCheckpointTimerScheduled)
-        #expect(backend.activeListenerCount > 2)
+        #expect(backend.activeListenerCount == 7)
 
         // Capture a handler before pause to simulate a late/stale callback firing after teardown.
         let capturedHandlers = backend.snapshotHandlers(for: kAudioProcessPropertyIsRunningOutput)
-        #expect(!capturedHandlers.isEmpty)
+        #expect(capturedHandlers.count == 2)
 
         // Advance 5 minutes, then pause -> interval flushed, 0 listeners, checkpoint timer stopped.
         clock.advanceBoth(seconds: 300)
@@ -457,7 +510,7 @@ struct MetricsHistoryAndAudioTests {
         metrics.setHistoryPaused(false, for: deviceID)
         await settleMainActor()
         #expect(metrics.isAudioOutputActive)
-        #expect(backend.activeListenerCount > 2)
+        #expect(backend.activeListenerCount == 7)
 
         // Sleep -> ends interval, 0 listeners.
         clock.advanceBoth(seconds: 300)

@@ -41,6 +41,7 @@ final class FakeCoreAudioBackend: CoreAudioSystemBackend, @unchecked Sendable {
     private struct ListenerEntry {
         let objectID: AudioObjectID
         let selector: AudioObjectPropertySelector
+        let scope: AudioObjectPropertyScope
         let queue: DispatchQueue
         let handler: @Sendable () -> Void
     }
@@ -51,6 +52,11 @@ final class FakeCoreAudioBackend: CoreAudioSystemBackend, @unchecked Sendable {
     private var _processes: [CoreAudioProcessOutputInfo] = []
     private var nextTokenID: UInt64 = 1
     private var listeners: [CoreAudioListenerToken: ListenerEntry] = [:]
+    private var failure: AudioObjectPropertySelector?
+
+    init(failOnce selector: AudioObjectPropertySelector? = nil) {
+        failure = selector
+    }
 
     var supportStatus: HistorySupportStatus {
         get { lock.withLock { _supportStatus } }
@@ -73,6 +79,15 @@ final class FakeCoreAudioBackend: CoreAudioSystemBackend, @unchecked Sendable {
 
     var registeredSelectors: [AudioObjectPropertySelector] {
         lock.withLock { listeners.values.map(\.selector) }
+    }
+
+    func token(for objectID: AudioObjectID, selector: AudioObjectPropertySelector,
+               scope: AudioObjectPropertyScope) -> CoreAudioListenerToken? {
+        lock.withLock {
+            listeners.first { _, entry in
+                entry.objectID == objectID && entry.selector == selector && entry.scope == scope
+            }?.key
+        }
     }
 
     func checkOutputActivitySupport() -> HistorySupportStatus {
@@ -99,11 +114,16 @@ final class FakeCoreAudioBackend: CoreAudioSystemBackend, @unchecked Sendable {
         handler: @escaping @Sendable () -> Void
     ) -> CoreAudioListenerToken? {
         lock.withLock {
+            if failure == selector {
+                failure = nil
+                return nil
+            }
             let token = CoreAudioListenerToken(id: nextTokenID)
             nextTokenID &+= 1
             listeners[token] = ListenerEntry(
                 objectID: objectID,
                 selector: selector,
+                scope: scope,
                 queue: queue,
                 handler: handler
             )
