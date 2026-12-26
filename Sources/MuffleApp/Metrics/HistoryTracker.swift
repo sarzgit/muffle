@@ -37,15 +37,21 @@ final class HistoryTracker {
         Self.sortedBuckets(bucketsByDay)
     }
 
-    private static func sortedBuckets(_ days: Days) -> [HourBucket] {
-        var result: [HourBucket] = []
+    private nonisolated static func sortedBuckets(_ days: Days) -> [HourBucket] {
+        // Convert each civil hour to UTC once for the primary sort. Keep HourBucketKey's tie-break for travel.
+        var entries: [(start: Double, bucket: HourBucket)] = []
+        entries.reserveCapacity(days.values.reduce(0) { $0 + $1.count })
         for hours in days.values {
             for (key, seconds) in hours {
-                result.append(HourBucket(key: key, seconds: seconds))
+                let start = key.utcStartEpochSeconds ?? -.infinity
+                entries.append((start, HourBucket(key: key, seconds: seconds)))
             }
         }
-        result.sort { $0.key < $1.key }
-        return result
+        entries.sort {
+            if $0.start != $1.start { return $0.start < $1.start }
+            return $0.bucket.key < $1.bucket.key
+        }
+        return entries.map { $0.bucket }
     }
 
     func load(buckets: [HourBucket]) {
