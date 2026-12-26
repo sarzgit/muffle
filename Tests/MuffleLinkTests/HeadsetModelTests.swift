@@ -77,6 +77,16 @@ func settle() async {
     for _ in 0..<20 { await Task.yield() }
 }
 
+/// Wait for an observable transition before advancing the simulated headset.
+@MainActor
+func waitUntil(_ condition: () -> Bool, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+    let deadline = ContinuousClock.now + .seconds(2)
+    while !condition(), ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(1))
+    }
+    try #require(condition(), sourceLocation: sourceLocation)
+}
+
 @MainActor
 @Suite("Panel model")
 struct HeadsetModelTests {
@@ -318,7 +328,7 @@ struct HeadsetModelTests {
     }
 
     @Test("Background connect does not flash Connecting over notSupported")
-    func backgroundConnectDoesNotFlashNotSupported() async {
+    func backgroundConnectDoesNotFlashNotSupported() async throws {
         @MainActor final class Stub {
             var attempts = 0
             var resumeSecond: CheckedContinuation<any HeadsetControl, Error>?
@@ -332,22 +342,20 @@ struct HeadsetModelTests {
         })
 
         model.connect()
-        await settle()
-        #expect(model.connection == .notSupported("WH-1000XM4"))
+        try await waitUntil { model.connection == .notSupported("WH-1000XM4") }
 
         // A new device-connect notification retries in the background without flashing Connecting.
         model.connect(background: true)
-        await settle()
+        try await waitUntil { stub.resumeSecond != nil }
         #expect(stub.attempts == 2)
         #expect(model.connection == .notSupported("WH-1000XM4"))
 
-        stub.resumeSecond?.resume(returning: supported)
-        await settle()
-        #expect(model.connection == .connected)
+        try #require(stub.resumeSecond).resume(returning: supported)
+        try await waitUntil { model.isConnected }
     }
 
     @Test("A device connecting mid-attempt gets one follow-up attempt if that attempt fails")
-    func connectDuringAttemptFollowsUp() async {
+    func connectDuringAttemptFollowsUp() async throws {
         @MainActor final class Stub {
             var attempts = 0
             var resumeFirst: CheckedContinuation<any HeadsetControl, Error>?
@@ -361,7 +369,7 @@ struct HeadsetModelTests {
         })
 
         model.connect()
-        await settle()
+        try await waitUntil { stub.resumeFirst != nil }
         #expect(stub.attempts == 1)
 
         // A headset connects while the first attempt is still looking.
@@ -370,10 +378,9 @@ struct HeadsetModelTests {
         #expect(stub.attempts == 1)
 
         // The first attempt only saw an unsupported headset; the follow-up finds the new one.
-        stub.resumeFirst?.resume(throwing: HeadsetError.notSupported("WH-1000XM4"))
-        await settle()
+        try #require(stub.resumeFirst).resume(throwing: HeadsetError.notSupported("WH-1000XM4"))
+        try await waitUntil { model.isConnected }
         #expect(stub.attempts == 2)
-        #expect(model.isConnected)
     }
 
     @Test("No follow-up attempt when nothing connected mid-attempt")

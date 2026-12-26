@@ -20,8 +20,9 @@ private final class ActionHeadset: HeadsetControl {
     var writes: [[UInt8]] { sent.filter { OpcodeGate.setters.contains($0[0]) } }
     var background: [String] = []
     var manual: CheckedContinuation<Void, Never>?
+    var holdManual = false
     var pauseAt: Int?
-    var resume: (() -> Void)?
+    private var resume: (() -> Void)?
     var after: ((Int) -> Void)?
     var replace: ((Int) -> [UInt8]?)?
 
@@ -71,9 +72,17 @@ private final class ActionHeadset: HeadsetControl {
     func selectPreset(_ code: UInt8) async throws { state.equalizer?.preset = code }
     func setManualCurve(_ decibels: [Int]) async throws { state.equalizer?.bands = decibels }
     func setDSEE(_ enabled: Bool) async throws {
-        await withCheckedContinuation { manual = $0 }
+        if holdManual { await withCheckedContinuation { manual = $0 } }
         state.dsee = enabled
     }
+
+    // Taking the callback before the next action prevents a late request from hanging the test.
+    func pausedReply() async throws -> () -> Void {
+        defer { pauseAt = nil; resume = nil }
+        try await waitUntil { resume != nil }
+        return try #require(resume)
+    }
+
     func close() {
         isClosed = true
         transport.close()
@@ -124,8 +133,7 @@ struct HeadsetActionTests {
             } else { send(request, complete) }
         }
         let release = Task { try await model.endQuickListen() }
-        await settle()
-        #expect(deferred)
+        try await waitUntil { deferred }
         #expect(fake.state.noise == saved)
         #expect(model.actionBusy)
         if event == .match {
@@ -323,13 +331,20 @@ struct HeadsetActionTests {
         let fake = ActionHeadset()
         let model = await fake.connect()
         fake.pauseAt = 1
+        fake.holdManual = true
+        defer {
+            fake.holdManual = false
+            fake.manual?.resume()
+        }
         model.setDSEE(true)
         let scene = Task { try await model.applyScene(noise: ambient, preset: nil, dsee: true) }
-        await settle()
+        try await waitUntil { fake.manual != nil && model.actionBusy }
         #expect(model.actionBusy && model.controlRevision == 1)
         #expect(fake.sent.isEmpty)
-        fake.manual?.resume()
-        await settle()
+        try #require(fake.manual).resume()
+        fake.manual = nil
+        fake.holdManual = false
+        let reply = try await fake.pausedReply()
         #expect(fake.sent == [NoiseControl.query])
         model.setNoise(.init(mode: .off))
         model.selectPreset(0x31)
@@ -343,9 +358,9 @@ struct HeadsetActionTests {
         }
         await settle()
         #expect(fake.background.isEmpty)
-        fake.resume?()
+        reply()
         try await scene.value
-        await settle()
+        try await waitUntil { fake.background.count >= 2 }
         #expect(fake.background == ["panel", "metadata"])
         #expect(fake.writes == [ambient.command])
         #expect(model.state.dsee == true)
@@ -359,12 +374,12 @@ struct HeadsetActionTests {
         let model = await fake.connect()
         fake.pauseAt = step
         let start = Task { try await model.beginQuickListen() }
-        await settle()
+        let reply = try await fake.pausedReply()
         let release = Task { try await model.endQuickListen() }
         let repeated = Task { try await model.endQuickListen() }
         await settle()
         #expect(model.actionBusy)
-        fake.resume?()
+        reply()
         try await start.value
         try await release.value
         try await repeated.value
@@ -384,14 +399,14 @@ struct HeadsetActionTests {
         fake.receive(temporary)
         fake.pauseAt = 4
         let end = Task { try await model.endQuickListen() }
-        await settle()
+        let reply = try await fake.pausedReply()
         model.refreshBattery()
         model.refreshBattery()
         await settle()
         #expect(fake.background.isEmpty)
-        fake.resume?()
+        reply()
         try await end.value
-        await settle()
+        try await waitUntil { !fake.background.isEmpty }
         #expect(fake.background == ["battery"])
         #expect(fake.writes == [HeadsetAction.temporary.command, NoiseControl(mode: .ambient, ambientLevel: 12).command, original.command])
         #expect(model.state.noise == original)
@@ -470,14 +485,14 @@ struct HeadsetActionTests {
             await withCheckedContinuation { resume = $0 }
             fake.receive([0x23, 0, 50, 0])
         }
-        await settle()
+        try await waitUntil { resume != nil }
         let pending = try #require(resume)
         model.invalidateBatteryReads()
         model.refreshBattery()
         model.refreshBattery()
         #expect(fake.background.isEmpty)
         pending.resume()
-        await settle()
+        try await waitUntil { !fake.background.isEmpty }
         #expect(samples.isEmpty)
         #expect(fake.background == ["battery"])
         fake.receive([0x23, 0, 50, 0])
@@ -495,11 +510,11 @@ struct HeadsetActionTests {
         var samples: [Int] = []
         model.onBatterySample = { samples.append($0.percent) }
         model.connect()
-        await settle()
+        try await waitUntil { resume != nil }
         let pending = try #require(resume)
         model.invalidateBatteryReads()
         pending.resume()
-        await settle()
+        try await waitUntil { !fake.background.isEmpty }
         #expect(samples.isEmpty)
         #expect(fake.background == ["panel"])
         fake.receive([0x23, 0, 50, 0])
@@ -564,10 +579,10 @@ struct HeadsetActionTests {
         let model = await fake.connect()
         fake.pauseAt = 1
         let begin = Task { try await model.beginQuickListen() }
-        await settle()
+        let reply = try await fake.pausedReply()
         let end = Task { try await model.endQuickListen() }
         await settle()
-        fake.resume?()
+        reply()
         try await begin.value
         try await end.value
         #expect(fake.writes.isEmpty)
@@ -601,11 +616,11 @@ extension HeadsetActionTests {
         fake.pauseAt = 2
         let model = await fake.connect()
         let task = Task { try await model.beginQuickListen() }
-        await settle()
+        let reply = try await fake.pausedReply()
         task.cancel()
         model.refreshBattery()
         model.cancelBatteryRefresh()
-        fake.resume?()
+        reply()
         try await task.value
         await settle()
         #expect(fake.background.isEmpty)
@@ -621,14 +636,16 @@ extension HeadsetActionTests {
         var sessions = [first, second]
         let model = HeadsetModel(opener: { sessions.removeFirst() })
         model.connect()
-        await settle()
+        try await waitUntil { model.isConnected }
         let action = Task { try await model.applyScene(noise: ambient, preset: nil, dsee: nil) }
-        await settle()
+        let reply = try await first.pausedReply()
         first.close()
         model.connect()
-        await settle()
-        try await model.beginQuickListen()
-        first.resume?()
+        do {
+            defer { reply() }
+            try await waitUntil { model.isConnected }
+            try await model.beginQuickListen()
+        }
         await #expect(throws: ActionFailure.disconnected) { try await action.value }
         #expect(model.quickListening && model.actionBusy && second.transport.reserved)
         try await model.endQuickListen()
@@ -642,16 +659,16 @@ extension HeadsetActionTests {
         try await model.beginQuickListen()
         fake.pauseAt = 4
         let end = Task { try await model.endQuickListen() }
-        await settle()
+        let reply = try await fake.pausedReply()
         model.refresh(force: true)
         fake.transport.refresh(.metadata) { [weak fake] in fake?.background.append("metadata") }
         model.refreshBattery()
         await settle()
         #expect(fake.background.isEmpty && fake.writes.count == 1)
         fake.after = { [weak fake] _ in #expect(fake?.background.isEmpty == true) }
-        fake.resume?()
+        reply()
         try await end.value
-        await settle()
+        try await waitUntil { fake.background.count >= 2 }
         #expect(fake.background == ["panel", "metadata"])
         #expect(fake.writes.count == 3)
     }

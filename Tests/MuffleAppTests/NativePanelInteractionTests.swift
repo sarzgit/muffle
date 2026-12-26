@@ -25,9 +25,15 @@ struct NativePanelInteractionTests {
         return panel
     }
 
-    @Test("Hidden edits cannot reach the headset and cancelled Ambient changes are rolled back",
-          arguments: [true, false])
-    func cancelEdits(history: Bool) async throws {
+    @Test("Hidden edits cannot reach the headset and cancelled Ambient changes are rolled back")
+    func cancelEdits() async throws {
+        // Independent panels can observe the full 400 ms and 500 ms debounce windows together.
+        async let history: Void = checkCancelledEdits(history: true)
+        async let close: Void = checkCancelledEdits(history: false)
+        _ = try await (history, close)
+    }
+
+    private func checkCancelledEdits(history: Bool) async throws {
         let headset = SampleHeadset(variant: "ambient")
         let model = HeadsetModel(opener: { headset })
         let controller = SceneController(model: model, sample: true)
@@ -56,9 +62,10 @@ struct NativePanelInteractionTests {
             panel.prepareForDisplay()
         }
         try await Task.sleep(for: .milliseconds(600))
-        #expect(headset.state.noise?.ambientLevel == original)
-        #expect(headset.state.equalizer?.bands == initialBands)
-        #expect(slider.accessibilityValue() as? String == String(original))
+        let action: Comment = history ? "Opening History" : "Closing the panel"
+        #expect(headset.state.noise?.ambientLevel == original, action)
+        #expect(headset.state.equalizer?.bands == initialBands, action)
+        #expect(slider.accessibilityValue() as? String == String(original), action)
     }
 
     @Test("Opening History releases a panel Quick Listen hold")
