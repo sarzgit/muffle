@@ -25,6 +25,10 @@ public struct HeadsetState: Equatable, Sendable {
         // Table 1 only: table 2 frames reuse these opcodes for other things.
         guard packet.kind == .command, let opcode = body.first else { return false }
 
+        // Unrelated EQ subtypes cannot replace (or clear) the live ULT capability and mode.
+        if profile.equalizer == .ultSixBand, opcode == 0x51 || opcode == 0x57 || opcode == 0x59,
+           body.dropFirst().first != 0x03 { return false }
+
         switch opcode {
         case 0x05:
             if let version = Firmware.version(body: body) { firmware = version }

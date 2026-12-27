@@ -1,6 +1,6 @@
 import Foundation
 @testable import MuffleLink
-import MuffleWire
+@testable import MuffleWire
 import Testing
 
 @Suite("Model profiles")
@@ -96,32 +96,72 @@ struct ULTEqualizerEditTests {
 
     @Test("Echo the live button mode for both preset and curve edits", arguments: [UInt8(0), 1, 2])
     func edits(mode: UInt8) throws {
-        let manual = ULTEqualizerEdit(preset: 0xA0, bands: [5, -4, 0, 5, 8, 10])
-        let vocal = ULTEqualizerEdit(preset: 0x14, bands: nil)
+        let link = Conversation(profile: .ultWear)
+        let manual = ULTEqualizerEdit(preset: 0xA0, bands: [5, -4, 0, 5, 8, 10], droppedFrames: link.droppedFrames)
+        let vocal = ULTEqualizerEdit(preset: 0x14, bands: nil, droppedFrames: link.droppedFrames)
         var state = HeadsetState()
         state.apply(report(mode), profile: .ultWear)
         state.equalizerCapability = EqualizerCapability(
             bandCount: 6, levelSteps: 21, presets: [EqualizerPreset(code: 0x14), EqualizerPreset(code: 0xA0)])
-        let curve = try manual.command(after: report(mode), state: state, idle: true)
+        let curve = try manual.command(after: report(mode), state: state, link: link)
         #expect(curve == [0x58, 3, 0xA0, mode, 6, 15, 6, 10, 15, 18, 20])
-        #expect(try vocal.command(after: report(mode), state: state, idle: true) == [0x58, 3, 0x14, mode, 0])
-        #expect(manual.confirmed(report(mode), state: state, mode: mode))
-        #expect(!vocal.confirmed(report(mode), state: state, mode: mode))
+        #expect(try vocal.command(after: report(mode), state: state, link: link) == [0x58, 3, 0x14, mode, 0])
+        #expect(manual.confirmed(report(mode), state: state, mode: mode, link: link))
+        #expect(!vocal.confirmed(report(mode), state: state, mode: mode, link: link))
         var malformed = report(mode)
         malformed.body.removeLast()
-        #expect(!manual.confirmed(malformed, state: state, mode: mode))
+        #expect(!manual.confirmed(malformed, state: state, mode: mode, link: link))
         for reply in [nil, malformed, report(3)] {
-            #expect(throws: HeadsetError.notConfirmed) { try manual.command(after: reply, state: state, idle: true) }
+            #expect(throws: HeadsetError.notConfirmed) { try manual.command(after: reply, state: state, link: link) }
         }
-        #expect(throws: HeadsetError.notConfirmed) { try manual.command(after: report(mode), state: state, idle: false) }
+        var busy = link
+        _ = busy.enqueue(.read(Battery.query), now: 0)
+        #expect(throws: HeadsetError.notConfirmed) { try manual.command(after: report(mode), state: state, link: busy) }
         state.equalizerCapability?.presets.removeFirst()
         #expect(throws: HeadsetError.refused(.malformedCommand(0x58))) {
-            try vocal.command(after: report(mode), state: state, idle: true)
+            try vocal.command(after: report(mode), state: state, link: link)
         }
         var changed = report((mode + 1) % 3)
         changed.body[0] = 0x59
         state.apply(changed, profile: .ultWear)
-        #expect(throws: HeadsetError.notConfirmed) { try manual.command(after: report(mode), state: state, idle: true) }
-        #expect(!manual.confirmed(report(mode), state: state, mode: mode))
+        #expect(throws: HeadsetError.notConfirmed) { try manual.command(after: report(mode), state: state, link: link) }
+        #expect(!manual.confirmed(report(mode), state: state, mode: mode, link: link))
+    }
+
+    @Test("A lost mode notification invalidates the entire ULT EQ edit")
+    func corruptFrame() throws {
+        var link = Conversation(profile: .ultWear)
+        let start = link.droppedFrames
+        let edit = ULTEqualizerEdit(preset: 0xA0, bands: [5, -4, 0, 5, 8, 10], droppedFrames: link.droppedFrames)
+        var state = HeadsetState()
+        state.equalizerCapability = EqualizerCapability(
+            bandCount: 6, levelSteps: 21, presets: [EqualizerPreset(code: 0xA0)])
+        let reply = report(1)
+        let (_, events) = link.enqueue(.read(Equalizer.ultQuery), now: 0)
+        try #require(events.count == 1)
+        let ack = try PacketEncoder.frame(dataType: 1, sequence: 1, body: [])
+        let good = try PacketEncoder.frame(dataType: 0x0C, sequence: 0, body: reply.body)
+        var lost = try PacketEncoder.frame(dataType: 0x0C, sequence: 1, body: [0x59] + report(2).body.dropFirst())
+        lost[1] ^= 1 // invalid checksum
+        for event in link.receive(ack + good + lost, now: 1) {
+            if case .received(let packet) = event { state.apply(packet, profile: .ultWear) }
+        }
+        try #require(link.droppedFrames == start + 1 && link.pendingCount == 0 && !link.incompleteFrame)
+        try #require(state.equalizer?.ultMode == 1)
+        #expect(throws: HeadsetError.notConfirmed) {
+            try edit.command(after: reply, state: state, link: link)
+        }
+        #expect(!edit.confirmed(reply, state: state, mode: 1, link: link))
+    }
+
+    @MainActor
+    @Test("ULT Ambient readback checks the raw level before normalization")
+    func rawAmbient() throws {
+        for level: UInt8 in [0, 1, 20] {
+            let body: [UInt8] = [0x67, 0x17, 1, 1, 1, 0, level]
+            let target = NoiseControl(mode: .ambient, ambientLevel: max(1, Int(level)))
+            #expect(HeadsetSession.confirmsNoise(body, target: target, profile: .ultWear) == (level != 0))
+            #expect(HeadsetSession.confirmsNoise(body, target: target, profile: .wh1000xm5))
+        }
     }
 }

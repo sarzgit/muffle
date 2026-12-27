@@ -96,4 +96,19 @@ struct UltWearTests {
             }
         }
     }
+
+    @Test("Unrelated EQ subtypes leave a connected ULT panel intact")
+    func unrelatedEQ() throws {
+        var state = HeadsetState()
+        for request in ["50 03 01", "56 03"] {
+            let body = try #require(replies[hex(request)])
+            state.apply(Packet(dataType: 0x0C, sequence: 0, body: body), profile: .ultWear)
+        }
+        let connected = state
+        try #require(connected.equalizer != nil && connected.equalizerCapability != nil)
+        for body in ["51 00 06 15 01 10 00", "59 00 A1 01 06 0A 0A 0D 10 0C 0A"] {
+            state.apply(Packet(dataType: 0x0C, sequence: 1, body: hex(body)), profile: .ultWear)
+            #expect(state == connected)
+        }
+    }
 }
