@@ -6,11 +6,12 @@ body:
   - type: markdown
     attributes:
       value: |
-        Muffle is currently verified on the **WH-1000XM6**, with **WH-1000XM5** and **WF-1000XM5** built in as untested.
+        Muffle is currently verified on the **WH-1000XM6**, with **WH-1000XM5**, **WF-1000XM5** and **ULT WEAR** built in as untested.
 
         Other Sony models use different Bluetooth commands — and on some older models, a harmless read command from a newer headset can power the headphones off. Because of that, Muffle only identifies unsupported models until each one has its own tested command profile.
 
         - **Own a WH-1000XM5 or WF-1000XM5?** Tell us which controls work (noise control, EQ, DSEE, and battery).
+        - **Own ULT WEAR (WH-ULT900N)?** Check battery, noise control and EQ. Does editing EQ preserve your ULT mode?
         - **Own another Sony model?** Share your model and firmware below, and let us know if you can run a safe test build.
   - type: input
     id: model
@@ -37,7 +38,7 @@ body:
     id: results
     attributes:
       label: What happened when you opened Muffle (optional)
-      description: Did Muffle detect your model? If you have a WH-1000XM5 or WF-1000XM5, which controls worked or failed?
+      description: Did Muffle detect your model? Which controls worked or failed?
   - type: checkboxes
     id: features
     attributes:

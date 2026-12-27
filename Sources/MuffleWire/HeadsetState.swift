@@ -33,21 +33,30 @@ public struct HeadsetState: Equatable, Sendable {
         case 0x23, 0x25:
             switch profile.battery {
             case .single:
-                guard profile != .wh1000xm6 || body.count == 4 else { return false }
+                guard (profile != .wh1000xm6 && profile != .ultWear) || body.count == 4 else { return false }
                 if let value = Battery(body: body) { battery = value }
             case .earbuds(let pair, let caseType):
                 var value = earbuds ?? EarbudBattery()
                 if value.apply(body: body, pair: pair, caseType: caseType) { earbuds = value }
             case nil: break
             }
-        case 0x51: if let value = EqualizerCapability(body: body) { equalizerCapability = value }
+        case 0x51:
+            if let layout = profile.equalizer {
+                let value = EqualizerCapability(body: body, layout: layout)
+                if value != nil || layout == .ultSixBand { equalizerCapability = value }
+            }
         case 0x57, 0x59:
-            if let value = EqualizerSetting(body: body, center: equalizerCapability?.center ?? profile.equalizer.map { Int($0.maxLevel) / 2 } ?? 6) { equalizer = value }
-        case 0x5B: if let value = Equalizer.frequencies(body: body) { bandFrequencies = value }
+            guard let layout = profile.equalizer else { return false }
+            let center = equalizerCapability?.center ?? Int(layout.maxLevel) / 2
+            let value = EqualizerSetting(body: body, center: center, layout: layout)
+            if value != nil || layout == .ultSixBand { equalizer = value }
+        case 0x5B:
+            if profile.equalizer == .tenBand, let value = Equalizer.frequencies(body: body) { bandFrequencies = value }
         case 0x67, 0x69:
+            if profile == .ultWear, body.count != 7 { return false }
             if let subType = profile.noiseSubType, let value = NoiseControl(body: body, subType: subType) { noise = value }
-        case 0xE7, 0xE9: if let value = DSEE.isEnabled(body: body) { dsee = value }
-        case 0xF7, 0xF9: if let value = SpeakToChat.isEnabled(body: body) { speakToChat = value }
+        case 0xE7, 0xE9: if profile.hasDSEE, let value = DSEE.isEnabled(body: body) { dsee = value }
+        case 0xF7, 0xF9: if profile.hasSpeakToChat, let value = SpeakToChat.isEnabled(body: body) { speakToChat = value }
         default: break
         }
         return self != before

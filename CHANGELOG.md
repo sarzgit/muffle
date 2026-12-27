@@ -2,6 +2,10 @@
 
 All notable changes to Muffle, newest first.
 
+## 0.2.2 (2026-12-27)
+
+- Added ULT WEAR (WH-ULT900N) support for battery, codec, firmware, noise control and six-band EQ. EQ edits preserve the current ULT mode. This model is marked Untested pending confirmation with Muffle on real headphones.
+
 ## 0.2.1 (2026-12-26)
 
 - Listening History opens faster and switches between Day, Week and Month more quickly, especially with a long listening history.

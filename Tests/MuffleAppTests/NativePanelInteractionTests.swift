@@ -25,6 +25,34 @@ struct NativePanelInteractionTests {
         return panel
     }
 
+    @Test("ULT WEAR shows the connected panel and accepts Ambient and Clear Bass edits")
+    func ultWearPanel() async throws {
+        let headset = SampleHeadset(variant: "ult")
+        let model = HeadsetModel(opener: { headset })
+        let controller = SceneController(model: model, sample: true)
+        defer { controller.stop() }
+        model.connect()
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !model.isConnected, ContinuousClock.now < deadline { await Task.yield() }
+        try #require(model.profile == .ultWear)
+        let panel = makePanel(controller)
+        #expect(!controller.supported) // Scenes and Quick Listen are XM6-only.
+        _ = try panel.view.button("Untested model, report support")
+        let ambient = try panel.view.button("Ambient sound")
+        try #require(ambient.accessibilityPerformPress())
+        let graph = try #require(panel.view.descendants.compactMap { $0 as? NativeEqualizerGraphView }.first)
+        let sliders = graph.subviews.filter { $0.accessibilityRole() == .slider }
+        try #require(sliders.count == 6)
+        try #require(sliders[0].accessibilityPerformDecrement())
+        let settled = ContinuousClock.now + .seconds(2)
+        while headset.state.equalizer?.bands.first != 6, ContinuousClock.now < settled {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(headset.state.noise?.mode == .ambient)
+        #expect(headset.state.equalizer?.bands == [6, 2, -2, 1, 3, 5])
+        #expect(headset.state.dsee == nil)
+    }
+
     @Test("Hidden edits cannot reach the headset and cancelled Ambient changes are rolled back")
     func cancelEdits() async throws {
         // Independent panels can observe the full 400 ms and 500 ms debounce windows together.

@@ -11,7 +11,7 @@ let usage = """
       noise ambient [1-20] [voice]   ambient sound, optional level and Focus on Voice
       eq preset <name or hex code>   switch EQ preset, e.g. "eq preset off", "eq preset A1"
       eq bands <values>              manual curve, one value per band: 10 values -6...6 (WH-1000XM6),
-                                     or 6 values -10...10 starting with Clear Bass (WH/WF-1000XM5)
+                                     or 6 values -10...10 starting with Clear Bass (WH/WF-1000XM5, ULT WEAR)
       dsee on|off                    DSEE Extreme upscaling
       probe                          raw replies to every read Muffle uses (read-only)
 
@@ -47,7 +47,7 @@ func describe(_ state: HeadsetState, name: String, profile: DeviceProfile) -> St
     if let eq = state.equalizer {
         let name = state.equalizerCapability?.presets.first { $0.code == eq.preset }?.name
             ?? EqualizerPreset(code: eq.preset).name
-        let labels = profile.equalizer == .clearBassSixBand
+        let labels = profile.equalizer?.hasClearBass == true
             ? Equalizer.clearBassLabels : (state.bandFrequencies ?? []).map(Equalizer.label)
         let bands = eq.bands.enumerated().map { index, value in
             let label = index < labels.count ? labels[index] : "\(index + 1)"
