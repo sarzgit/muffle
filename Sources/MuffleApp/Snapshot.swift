@@ -2,7 +2,7 @@ import AppKit
 import MuffleLink
 import MuffleWire
 
-/// `MuffleApp --snapshot <file.png> [ambient|disconnected|xm5|wfxm5|unsupported]` renders the real panel with sample data
+/// `MuffleApp --snapshot <file.png> [ambient|disconnected|xm5|wfxm5|ult|unsupported]` renders the real panel with sample data
 /// and exits. Used for the README image and for checking the layout without headphones.
 @MainActor
 enum Snapshot {
@@ -19,7 +19,7 @@ enum Snapshot {
         guard arguments[flag] == "--snapshot", values.count <= 2, let path = values.first,
               !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !path.hasPrefix("-") else { return .invalid }
         let variant = values.dropFirst().first ?? "default"
-        guard ["default", "ambient", "disconnected", "xm5", "wfxm5", "unsupported"].contains(variant) else { return .invalid }
+        guard ["default", "ambient", "disconnected", "xm5", "wfxm5", "ult", "unsupported"].contains(variant) else { return .invalid }
         return .image(path, variant)
     }
 
@@ -127,10 +127,22 @@ final class SampleHeadset: HeadsetControl {
         switch variant {
         case "xm5": profile = .wh1000xm5
         case "wfxm5": profile = .wf1000xm5
+        case "ult": profile = .ultWear
         default: profile = .wh1000xm6
         }
         deviceName = profile.id
         state.model = profile.id
+        if profile == .ultWear {
+            state.codec = .aac
+            state.firmware = "2.1.0"
+            state.battery = Battery(percent: 77, charging: false)
+            state.noise = NoiseControl(mode: .noiseCancelling, ambientLevel: 20)
+            state.equalizerCapability = EqualizerCapability(
+                bandCount: 6, levelSteps: 21, presets: profile.presets.sorted().map { EqualizerPreset(code: $0) })
+            state.equalizer = EqualizerSetting(
+                body: [0x57, 3, 0xA0, 1, 6, 17, 12, 8, 11, 13, 15], center: 10, layout: .ultSixBand)
+            return
+        }
         if profile.equalizer == .clearBassSixBand {
             state.codec = .ldac
             state.firmware = "2.5.1"

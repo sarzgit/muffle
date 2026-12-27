@@ -400,7 +400,7 @@ final class NativePanelViewController: NSViewController {
                     setHidden(noiseCard, true)
                 }
 
-                if let eq = state.equalizer {
+                if let eq = state.equalizer, model.profile != .ultWear || state.equalizerCapability != nil {
                     let eCard = ensureEqCard()
                     setHidden(eCard, false)
                     let eqH = eCard.syncAndLayout(
@@ -1560,7 +1560,7 @@ private final class NativeEqualizerCard: FieldCardView {
             // A notification can reach the model before the next panel layout.
             guard let self, let layout = self.model.profile.equalizer,
                   self.model.state.equalizer?.bands.count == layout.bandCount,
-                  layout == .clearBassSixBand || self.model.state.bandFrequencies?.count == layout.bandCount else { return }
+                  layout.hasClearBass || self.model.state.bandFrequencies?.count == layout.bandCount else { return }
             self.model.setCurve(bands)
         }
 
@@ -1601,7 +1601,7 @@ private final class NativeEqualizerCard: FieldCardView {
         presets = capability?.presets ?? []
         currentPresetCode = setting.preset
         let current = presets.first { $0.code == setting.preset } ?? EqualizerPreset(code: setting.preset)
-        let labels = layout == .clearBassSixBand
+        let labels = layout?.hasClearBass == true
             ? Equalizer.clearBassLabels : (bandFrequencies ?? []).map(Equalizer.label)
 
         presetButton.update(title: current.name, symbol: "chevron.down", iconSide: .trailing)
@@ -1620,7 +1620,7 @@ private final class NativeEqualizerCard: FieldCardView {
 
         if let layout, setting.bands.count == layout.bandCount, labels.count == layout.bandCount {
             if graph.isHidden { graph.isHidden = false }
-            graph.isEnabled = !disabled
+            graph.isEnabled = !disabled && (layout != .ultSixBand || presets.contains { $0.code == Equalizer.manualPreset })
             y += Theme.rowGap
             NativeUI.setFrameIfChanged(graph, NSRect(x: pad, y: y, width: innerW, height: graph.totalHeight))
             graph.update(

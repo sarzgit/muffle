@@ -20,7 +20,7 @@ struct OfflineTests {
         #expect(Snapshot.request(["-psn_0_1"]) == .live)
         #expect(Snapshot.request(["--demo"]) == .demo)
         #expect(Snapshot.request(["--snapshot", "my panel.png"]) == .image("my panel.png", "default"))
-        for variant in ["default", "ambient", "disconnected", "xm5", "wfxm5", "unsupported"] {
+        for variant in ["default", "ambient", "disconnected", "xm5", "wfxm5", "ult", "unsupported"] {
             #expect(Snapshot.request(["--snapshot", "out.png", variant]) == .image("out.png", variant))
         }
     }

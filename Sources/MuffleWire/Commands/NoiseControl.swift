@@ -1,5 +1,5 @@
 /// Noise control. The XM6 uses sub-type 0x19 (0x15 and 0x17 don't work on it); the WH-1000XM5 and
-/// WF-1000XM5 use 0x17. The first seven bytes are the same; 0x19 adds two trailing adaptive fields
+/// WF-1000XM5 and ULT WEAR use 0x17. The first seven bytes are the same. 0x19 adds two trailing adaptive fields
 /// (Auto Ambient Sound on/off and noise-adaptive sensitivity) on SET, RET and NOTIFY.
 ///
 ///     GET     66 <t>

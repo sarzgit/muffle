@@ -21,6 +21,10 @@ public struct DeviceProfile: Equatable, Sendable, Identifiable {
         case tenBand
         /// Clear Bass then 400 Hz, 1k, 2.5k, 6.3k and 16 kHz, 21 steps (-10...+10).
         case clearBassSixBand
+        /// Clear Bass and five bands, with the physical ULT button's mode in each setting.
+        case ultSixBand
+
+        public var hasClearBass: Bool { self != .tenBand }
 
         public var bandCount: Int { self == .tenBand ? 10 : 6 }
         /// Highest level on the wire; the centre (flat) is half of it.
@@ -62,7 +66,10 @@ public struct DeviceProfile: Equatable, Sendable, Identifiable {
         }
         if hasCodec { reads.append(.read(Codec.query)) }
         if let noiseSubType { reads.append(.read([0x66, noiseSubType])) }
-        if let equalizer {
+        if equalizer == .ultSixBand {
+            reads.append(.read(Equalizer.ultDescribeQuery))
+            reads.append(.read(Equalizer.ultQuery))
+        } else if let equalizer {
             reads.append(.read(Equalizer.describeQuery, matchSubType: false))
             if equalizer == .tenBand { reads.append(.read(Equalizer.frequencyQuery)) }
             reads.append(.read(Equalizer.query))
@@ -118,9 +125,14 @@ public struct DeviceProfile: Equatable, Sendable, Identifiable {
         presets: sixBandPresets, battery: .earbuds(pair: 0x09, case: 0x0A),
         hasCodec: true, hasDSEE: true, hasSpeakToChat: true)
 
+    /// ULT WEAR reports its product name over v2. See docs/models.md for the captured layouts.
+    public static let ultWear = DeviceProfile(
+        id: "ULT WEAR", aliases: ["WH-ULT900N"], status: .untested, noiseSubType: 0x17, equalizer: .ultSixBand,
+        presets: sixBandPresets, battery: .single, hasCodec: true, hasDSEE: false, hasSpeakToChat: false)
+
     /// Profiles Muffle can control. (LinkBuds S needs extra set-up reads before it answers feature
     /// requests, so it stays identify-only until someone can test that.)
-    public static let known: [DeviceProfile] = [.wh1000xm6, .wh1000xm5, .wf1000xm5]
+    public static let known: [DeviceProfile] = [.wh1000xm6, .wh1000xm5, .wf1000xm5, .ultWear]
 
     /// The profile for a reported model string. Nil means Muffle only identifies these headphones.
     public static func profile(forModel model: String) -> DeviceProfile? {

@@ -57,14 +57,20 @@ public enum OpcodeGate {
             if ambient == 0 { return voice == 0 }             // Noise Cancelling: no voice flag
             return true                                       // Ambient Sound
         case 0x58:
-            guard let layout = profile.equalizer, body.count >= 4, body[1] == 0x00 else { return false }
-            if body.count == 4 {
-                // Switch preset: 58 00 <preset> 00
-                return body[3] == 0x00 && profile.presets.contains(body[2])
+            guard let layout = profile.equalizer, body.count >= 4 else { return false }
+            // ULT WEAR inserts the current bass mode between preset and count.
+            let countIndex: Int
+            if layout == .ultSixBand {
+                guard body.count >= 5, body[1] == 0x03, body[3] <= 2 else { return false }
+                countIndex = 4
+            } else {
+                guard body[1] == 0x00 else { return false }
+                countIndex = 3
             }
-            // Manual curve: 58 00 A0 <band count> <one level per band, each 0...max>
-            return body.count == 4 + layout.bandCount && body[2] == 0xA0 && Int(body[3]) == layout.bandCount
-                && body[4...].allSatisfy { $0 <= layout.maxLevel }
+            let levels = body.dropFirst(countIndex + 1)
+            if levels.isEmpty { return body[countIndex] == 0 && profile.presets.contains(body[2]) }
+            return body[2] == Equalizer.manualPreset && Int(body[countIndex]) == layout.bandCount
+                && levels.count == layout.bandCount && levels.allSatisfy { $0 <= layout.maxLevel }
         case 0xE8:
             // DSEE: E8 01 <on>
             return profile.hasDSEE && body.count == 3 && body[1] == 0x01 && isFlag(body[2])

@@ -297,6 +297,10 @@ public final class HeadsetSession: NSObject {
     public func perform(_ request: Request) async throws -> Packet? {
         if closed { throw HeadsetError.disconnected }
         guard !control.reserved else { throw ActionFailure.busy }
+        // Raw requests cannot bypass the live ULT mode check or write confirmation.
+        if profile == .ultWear, request.reply == nil, let opcode = request.body.first {
+            throw HeadsetError.refused(.malformedCommand(opcode))
+        }
         return try await withCheckedThrowingContinuation { continuation in
             enqueue(request) { continuation.resume(with: $0) }
         }
@@ -382,6 +386,8 @@ public final class HeadsetSession: NSObject {
     /// so only the live state reads block first paint, then refreshes static metadata and firmware
     /// in the background right after the panel appears.
     private func refreshForPanel() async throws {
+        // Only this connection's advertised presets may authorize ULT writes.
+        if profile == .ultWear { return try await refresh() }
         let reads = profile.refreshReads
         let needsFrequencies = reads.contains { $0.body == Equalizer.frequencyQuery }
         let cached = StaticHeadsetCache.load(address: address, profile: profile, needsFrequencies: needsFrequencies)
@@ -432,10 +438,10 @@ public final class HeadsetSession: NSObject {
 
     public func setNoise(_ target: NoiseControl) async throws {
         guard let subType = profile.noiseSubType else { throw HeadsetError.refused(.malformedCommand(0x68)) }
+        if profile == .ultWear, state.noise == nil { throw HeadsetError.notConfirmed }
         let reply = try await performWriteAndRead(target.command(subType: subType), confirm: [0x66, subType])
         // The reply must decode; then compare `state`, which holds the newest frame on the wire.
-        guard let reply, NoiseControl(body: reply.body, subType: subType) != nil,
-              let now = state.noise, Self.matches(now, target)
+        guard let reply, Self.confirmsNoise(reply.body, target: target, profile: profile, latest: state)
         else { throw HeadsetError.notConfirmed }
     }
 
@@ -448,6 +454,7 @@ public final class HeadsetSession: NSObject {
     }
 
     public func selectPreset(_ code: UInt8) async throws {
+        if profile == .ultWear { return try await setULTEqualizer(preset: code, bands: nil) }
         guard state.equalizerCapability?.presets.contains(where: { $0.code == code }) == true else {
             throw HeadsetError.refused(.malformedCommand(0x58))
         }
@@ -459,6 +466,7 @@ public final class HeadsetSession: NSObject {
 
     /// Writes a manual curve (preset A0) in dB.
     public func setManualCurve(_ decibels: [Int]) async throws {
+        if profile == .ultWear { return try await setULTEqualizer(preset: Equalizer.manualPreset, bands: decibels) }
         guard let layout = profile.equalizer, let command = Equalizer.manualCurve(decibels, layout: layout) else {
             throw HeadsetError.refused(.malformedCommand(0x58))
         }
@@ -469,7 +477,17 @@ public final class HeadsetSession: NSObject {
         else { throw HeadsetError.notConfirmed }
     }
 
+    private func setULTEqualizer(preset: UInt8, bands: [Int]?) async throws {
+        let edit = ULTEqualizerEdit(preset: preset, bands: bands, droppedFrames: conversation.droppedFrames)
+        let current = try await perform(.read(Equalizer.ultQuery))
+        // A queued write could undo a button press while another request is in flight.
+        let command = try edit.command(after: current, state: state, link: conversation)
+        let reply = try await performWriteAndRead(command, confirm: Equalizer.ultQuery)
+        guard edit.confirmed(reply, state: state, mode: command[3], link: conversation) else { throw HeadsetError.notConfirmed }
+    }
+
     public func setDSEE(_ enabled: Bool) async throws {
+        guard profile.hasDSEE else { throw HeadsetError.refused(.malformedCommand(0xE8)) }
         let reply = try await performWriteAndRead(DSEE.command(enabled: enabled), confirm: DSEE.query)
         guard let reply, DSEE.isEnabled(body: reply.body) != nil, state.dsee == enabled else {
             throw HeadsetError.notConfirmed
@@ -486,6 +504,14 @@ public final class HeadsetSession: NSObject {
     // MARK: - Internals
 
     private var center: Int { state.equalizerCapability?.center ?? profile.equalizer.map { Int($0.maxLevel) / 2 } ?? 6 }
+
+    static func confirmsNoise(_ body: [UInt8], target: NoiseControl, profile: DeviceProfile, latest: HeadsetState) -> Bool {
+        guard let type = profile.noiseSubType, let reported = NoiseControl(body: body, subType: type),
+              let now = latest.noise, matches(now, target) else { return false }
+        guard profile == .ultWear else { return true }
+        guard body.count == 7, matches(reported, target) else { return false }
+        return target.mode != .ambient || (Int(body[6]) == target.ambientLevel && latest.ultAmbientLevel == body[6])
+    }
 
     /// Off and Noise Cancelling don't use the ambient level or Focus on Voice; confirm on mode alone.
     static func matches(_ actual: NoiseControl, _ target: NoiseControl) -> Bool {
@@ -607,6 +633,43 @@ extension HeadsetSession: IOBluetoothRFCOMMChannelDelegate {
             traffic.error("async write failed: \(String(format: "0x%08X", error), privacy: .public)")
             self.finish(.disconnected)
         }
+    }
+}
+
+/// Checks both the fresh read and the latest state, which may already include a newer notification.
+struct ULTEqualizerEdit {
+    let preset: UInt8
+    let bands: [Int]?
+    let droppedFrames: Int
+
+    // Even a valid read can share a Bluetooth callback with a lost ULT button notification.
+    private func intact(_ link: Conversation) -> Bool {
+        !link.isBroken && !link.incompleteFrame && link.droppedFrames == droppedFrames
+    }
+
+    private func report(_ packet: Packet?) -> EqualizerSetting? {
+        guard let packet, packet.kind == .command, packet.opcode == 0x57 else { return nil }
+        return EqualizerSetting(body: packet.body, center: 10, layout: .ultSixBand)
+    }
+
+    func command(after reply: Packet?, state: HeadsetState, link: Conversation) throws -> [UInt8] {
+        guard intact(link), link.pendingCount == 0, let current = report(reply),
+              let mode = current.ultMode, state.equalizer == current else {
+            throw HeadsetError.notConfirmed
+        }
+        guard state.equalizerCapability?.presets.contains(where: { $0.code == preset }) == true,
+              let command = Equalizer.ultCommand(preset: preset, bands: bands, mode: mode) else {
+            throw HeadsetError.refused(.malformedCommand(0x58))
+        }
+        return command
+    }
+
+    func confirmed(_ reply: Packet?, state: HeadsetState, mode: UInt8, link: Conversation) -> Bool {
+        guard intact(link), let value = report(reply), value == state.equalizer,
+              value.ultMode == mode, value.preset == preset else {
+            return false
+        }
+        return bands == nil || value.bands == bands
     }
 }
 

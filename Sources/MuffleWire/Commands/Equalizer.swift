@@ -9,10 +9,22 @@
 ///
 /// Levels travel as dB + centre. The XM6 has 10 bands and 13 steps (centre 6, -6...+6). The WH-1000XM5
 /// and WF-1000XM5 have Clear Bass plus five bands and 21 steps (centre 10, -10...+10).
+/// ULT WEAR uses the same six gains with subtype 03 and an extra mode byte before the count.
 public enum Equalizer {
     public static let describeQuery: [UInt8] = [0x50, 0x00, 0x01]
     public static let frequencyQuery: [UInt8] = [0x5A, 0x00]
     public static let query: [UInt8] = [0x56, 0x00]
+    package static let ultDescribeQuery: [UInt8] = [0x50, 0x03, 0x01]
+    package static let ultQuery: [UInt8] = [0x56, 0x03]
+
+    /// The mode is owned by the ULT button. Never substitute a default when editing the EQ.
+    package static func ultCommand(preset: UInt8, bands: [Int]?, mode: UInt8) -> [UInt8]? {
+        guard mode <= 2, DeviceProfile.ultWear.presets.contains(preset) else { return nil }
+        let header: [UInt8] = [0x58, 0x03, preset, mode]
+        guard let bands else { return header + [0] }
+        guard preset == manualPreset, bands.count == 6, bands.allSatisfy({ (-10...10).contains($0) }) else { return nil }
+        return header + [6] + bands.map { UInt8($0 + 10) }
+    }
 
     public static let manualPreset: UInt8 = 0xA0
 
@@ -26,7 +38,7 @@ public enum Equalizer {
     /// Manual curve in dB, clamped to the layout's range. Returns nil unless there is exactly one
     /// value per band, the only count the safety gate lets through.
     public static func manualCurve(_ decibels: [Int], layout: DeviceProfile.EqualizerLayout = .tenBand) -> [UInt8]? {
-        guard decibels.count == layout.bandCount else { return nil }
+        guard layout != .ultSixBand, decibels.count == layout.bandCount else { return nil }
         let center = Int(layout.maxLevel) / 2
         let levels = decibels.map { UInt8(min(max($0, -center), center) + center) }
         return [0x58, 0x00, manualPreset, UInt8(layout.bandCount)] + levels
@@ -111,20 +123,29 @@ public struct EqualizerCapability: Equatable, Sendable, Codable {
         self.presets = presets
     }
 
-    public init?(body: [UInt8]) {
+    public init?(body: [UInt8], layout: DeviceProfile.EqualizerLayout? = nil) {
         guard body.count >= 5, body[0] == 0x51 else { return nil }
-        let bands = Int(body[2]), steps = Int(body[3]), presetCount = Int(body[4])
+        // ULT adds an extra step field before the preset count.
+        let ult = layout == .ultSixBand
+        if ult {
+            guard body.count >= 6, body[1...4].elementsEqual([0x03, 6, 21, 10]) else { return nil }
+        } else if body[1] == 0x03 { return nil }
+        let bands = Int(body[2]), steps = Int(body[3]), presetCount = Int(body[ult ? 5 : 4])
         guard bands > 0, steps >= 3, steps % 2 == 1 else { return nil }
         var presets: [EqualizerPreset] = []
-        var offset = 5
+        var offset = ult ? 6 : 5
         for _ in 0..<presetCount {
             guard offset + 1 < body.count else { return nil }
             let code = body[offset], nameLength = Int(body[offset + 1])
+            if ult, !DeviceProfile.ultWear.presets.contains(code) || presets.contains(where: { $0.code == code }) {
+                return nil
+            }
             guard offset + 2 + nameLength <= body.count else { return nil }
             let name = String(decoding: body[(offset + 2)..<(offset + 2 + nameLength)], as: UTF8.self)
             presets.append(EqualizerPreset(code: code, name: name))
             offset += 2 + nameLength
         }
+        if ult, offset != body.count || presets.isEmpty { return nil }
         self.init(bandCount: bands, levelSteps: steps, presets: presets)
     }
 }
@@ -133,6 +154,7 @@ public struct EqualizerSetting: Equatable, Sendable {
     public var preset: UInt8
     /// Gain per band in dB.
     public var bands: [Int]
+    public private(set) var ultMode: UInt8?
 
     public init(preset: UInt8, bands: [Int]) {
         self.preset = preset
@@ -140,12 +162,19 @@ public struct EqualizerSetting: Equatable, Sendable {
     }
 
     /// Reads a reply (57) or notification (59).
-    public init?(body: [UInt8], center: Int = 6) {
-        guard body.count >= 4, body[0] == 0x57 || body[0] == 0x59, body[1] == 0x00 else { return nil }
-        let count = Int(body[3])
-        guard body.count >= 4 + count else { return nil }
-        let raw = body[4..<(4 + count)]
+    public init?(body: [UInt8], center: Int = 6, layout: DeviceProfile.EqualizerLayout? = nil) {
+        guard body.count >= 4, body[0] == 0x57 || body[0] == 0x59 else { return nil }
+        let ult = layout == .ultSixBand
+        if ult {
+            guard body.count == 11, body[1] == 0x03, DeviceProfile.ultWear.presets.contains(body[2]),
+                  body[3] <= 2, body[4] == 6, center == 10 else { return nil }
+        } else if body[1] != 0x00 { return nil }
+        let start = ult ? 5 : 4
+        let count = Int(body[start - 1])
+        guard body.count >= start + count else { return nil }
+        let raw = body[start..<(start + count)]
         guard raw.allSatisfy({ Int($0) <= center * 2 }) else { return nil }
         self.init(preset: body[2], bands: raw.map { Int($0) - center })
+        if ult { ultMode = body[3] }
     }
 }

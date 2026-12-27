@@ -18,8 +18,8 @@ Control your Sony headphones from the Mac menu bar. On the WH-1000XM6, **Quick L
 
 - **Status at a glance:** Battery level (including left, right, and case on earbuds), active Bluetooth codec, and firmware version (hover the model name).
 - **Noise control:** Off, Noise Cancelling, and Ambient Sound (levels 1–20 plus Focus on Voice). On the WH-1000XM6, changing noise control from Muffle turns Auto Ambient Sound off and sets adaptive sensitivity to Standard.
-- **Equalizer:** Switch headphone presets or drag the curve directly (10 bands on the WH-1000XM6; Clear Bass + 5 bands on the WH-1000XM5 and WF-1000XM5).
-- **DSEE Extreme:** Toggle audio upscaling on or off.
+- **Equalizer:** Switch headphone presets or drag the curve directly (10 bands on the WH-1000XM6; Clear Bass + 5 bands on the WH-1000XM5, WF-1000XM5 and ULT WEAR).
+- **DSEE Extreme:** Toggle audio upscaling on the WH-1000XM6, WH-1000XM5 and WF-1000XM5.
 - **Command-line tool:** Includes a `muffle` CLI for scripting and reading Speak-to-Chat status (read-only; see [Safety](#safety)).
 - **Native and lightweight:** Lives in your menu bar with no Dock icon, optional Open at login, and automatic updates via [Sparkle](https://sparkle-project.org) (installed only when you approve).
 
@@ -46,7 +46,8 @@ Muffle discovers headphones by the Sony Bluetooth control service they advertise
 | --- | --- | --- |
 | **WH-1000XM6** | **Verified** | Tested against real hardware on firmware 3.1.5. Changing noise control turns Auto Ambient Sound off and sets adaptive sensitivity to Standard. |
 | **WH-1000XM5, WF-1000XM5** | **Untested** | Built from public protocol notes ([sources](docs/models.md)). Marked **Untested** in the panel until an owner confirms each control. |
-| **Other newer-protocol models** (WF-1000XM4, LinkBuds S, LinkBuds Clip, ULT WEAR, WH-CH720N, WF-C700N, …) | **Detected** | Muffle identifies the model and links to the tester form. It only performs the initial handshake and model query. |
+| **ULT WEAR (WH-ULT900N)** | **Untested** | Battery, codec, firmware, noise control and six-band EQ. Use the headphones' ULT button to change bass mode. [Protocol evidence](docs/models.md#ult-wear-wh-ult900n) |
+| **Other newer-protocol models** (WF-1000XM4, LinkBuds S, LinkBuds Clip, WH-CH720N, WF-C700N, …) | **Detected** | Muffle identifies the model and links to the tester form. It only performs the initial handshake and model query. |
 | **Older-protocol models** (WH-1000XM4, WH-1000XM3, …) | **Detected** | Named from Bluetooth without opening a control channel. Newer-protocol reads can reportedly power off the WH-1000XM4. |
 
 ### Help test other models
@@ -54,7 +55,8 @@ Muffle discovers headphones by the Sony Bluetooth control service they advertise
 So far, Muffle has only been tested hands-on with a WH-1000XM6. If you have any other Sony wireless headphones or earbuds, install Muffle and [submit a model report](https://github.com/sarzgit/muffle/issues/new?template=model-support.yml) — even if Muffle says your model isn't supported yet:
 
 - **WH-1000XM5 / WF-1000XM5:** Already built in. Let us know which controls work (noise control, EQ, DSEE, and battery).
-- **WF-1000XM4, LinkBuds S, LinkBuds Clip, ULT WEAR (WH-ULT900N), WH-CH720N, WF-C700N:** Muffle detects these; sharing your model and firmware version helps add support.
+- **ULT WEAR (WH-ULT900N):** Please check battery, noise cancelling, Ambient Sound, Focus on Voice and EQ. Confirm that changing a preset or band keeps your ULT mode.
+- **WF-1000XM4, LinkBuds S, LinkBuds Clip, WH-CH720N, WF-C700N:** Muffle detects these; sharing your model and firmware version helps add support.
 - **WH-1000XM4 / WH-1000XM3:** Older protocol; Muffle does not connect to them yet, and we need owners willing to run safe test builds.
 
 ## Requirements

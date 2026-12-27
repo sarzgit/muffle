@@ -31,6 +31,25 @@ Built in and marked **Untested** in the app until owners confirm each control on
 - [SonyHeadphonesClient](https://github.com/mos9527/SonyHeadphonesClient) — WF-1000XM5 captures and protocol definitions
 - [XM5 Control](https://github.com/Maadlou/xm5-control-macos) and [Headroom](https://github.com/Batuhan1999/headroom) — WH-1000XM5 hardware tests
 
+### ULT WEAR (WH-ULT900N)
+
+Muffle matches the complete model reply after the v2 handshake. The commands below use table 1. These are public hardware observations from other apps. Muffle still needs an owner to verify each control.
+
+| Request | Captured reply | Meaning |
+| --- | --- | --- |
+| `00 00` | `01 00 03 00 20 02 00 00` | v2 |
+| `04 01` | `05 01 08 55 4C 54 20 57 45 41 52` | ULT WEAR |
+| `04 02` | `05 02 05 32 2E 31 2E 30` | Firmware 2.1.0 |
+| `22 00` | `23 00 4D 00` | 77%, discharging |
+| `12 02` | `13 02 02` | AAC |
+| `66 17` | `67 17 01 01 00 00 14` | Noise cancelling, stored level 20 |
+| `50 03 01` | `51 03 06 15 0A 0C` then 12 presets | Six bands, 21 steps, one extra field before the preset count |
+| `56 03` | `57 03 A0 01 06 11 0C 08 0B 0D 0F` | Manual, ULT 1, Clear Bass +7, then +2, -2, +1, +3, +5 |
+
+- [Open Headphones Connect owner trace](https://github.com/yaay/open-headphones-connect/issues/1) covers the first seven rows and the owner's noise-mode tests. The [v0.2.0 layout](https://github.com/yaay/open-headphones-connect/blob/v0.2.0/src-tauri/src/protocol/v2.rs) uses seven bytes for `68 17 01 <on> <ambient> <voice> <level>`. [Firmware 2.0.7 readbacks](https://github.com/Leonard013/sony-ult-ctl/pull/1) confirm the final byte sets the ambient level. Muffle uses levels 1 through 20 and confirms changes with `66 17`.
+- [SonyBridge hardware report](https://github.com/AmitRajput-Dev/SonyBridge/pull/35) covers the final row and Clear Bass ordering. [ConnectFlyout capture fixtures](https://github.com/artistro08/ConnectFlyout/commit/8784417d88919f61f62d63631882005c032ea725) and an [owner's test](https://github.com/artistro08/ConnectFlyout/issues/2#issuecomment-5931398886) support `58 03 <preset> <mode> 00` and `58 03 A0 <mode> 06 <six levels>`. Each level is 0 through 20, with 10 flat. Muffle reads `56 03` before and after editing, preserving mode 0, 1 or 2. The XM5 format can shift the bands or silently leave EQ unchanged.
+- DSEE writes lack confirmed readback. DSEE, Speak-to-Chat, Scenes and Quick Listen stay disabled on this profile.
+
 ## Detected only
 
 - **LinkBuds S:** Requires extra setup reads (`02 00`, `06 00`) before answering feature requests, so Muffle currently identifies it without controlling it.
