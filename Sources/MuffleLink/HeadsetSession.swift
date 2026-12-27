@@ -441,8 +441,7 @@ public final class HeadsetSession: NSObject {
         if profile == .ultWear, state.noise == nil { throw HeadsetError.notConfirmed }
         let reply = try await performWriteAndRead(target.command(subType: subType), confirm: [0x66, subType])
         // The reply must decode; then compare `state`, which holds the newest frame on the wire.
-        guard let reply, Self.confirmsNoise(reply.body, target: target, profile: profile),
-              let now = state.noise, Self.matches(now, target)
+        guard let reply, Self.confirmsNoise(reply.body, target: target, profile: profile, latest: state)
         else { throw HeadsetError.notConfirmed }
     }
 
@@ -506,12 +505,12 @@ public final class HeadsetSession: NSObject {
 
     private var center: Int { state.equalizerCapability?.center ?? profile.equalizer.map { Int($0.maxLevel) / 2 } ?? 6 }
 
-    static func confirmsNoise(_ body: [UInt8], target: NoiseControl, profile: DeviceProfile) -> Bool {
-        guard let type = profile.noiseSubType, let reported = NoiseControl(body: body, subType: type) else { return false }
+    static func confirmsNoise(_ body: [UInt8], target: NoiseControl, profile: DeviceProfile, latest: HeadsetState) -> Bool {
+        guard let type = profile.noiseSubType, let reported = NoiseControl(body: body, subType: type),
+              let now = latest.noise, matches(now, target) else { return false }
         guard profile == .ultWear else { return true }
-        // NoiseControl clamps zero to one for display. A zero readback cannot confirm a level-one edit.
-        return body.count == 7 && matches(reported, target)
-            && (target.mode != .ambient || Int(body[6]) == target.ambientLevel)
+        guard body.count == 7, matches(reported, target) else { return false }
+        return target.mode != .ambient || (Int(body[6]) == target.ambientLevel && latest.ultAmbientLevel == body[6])
     }
 
     /// Off and Noise Cancelling don't use the ambient level or Focus on Voice; confirm on mode alone.

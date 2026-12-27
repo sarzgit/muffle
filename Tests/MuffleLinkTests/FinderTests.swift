@@ -160,8 +160,48 @@ struct ULTEqualizerEditTests {
         for level: UInt8 in [0, 1, 20] {
             let body: [UInt8] = [0x67, 0x17, 1, 1, 1, 0, level]
             let target = NoiseControl(mode: .ambient, ambientLevel: max(1, Int(level)))
-            #expect(HeadsetSession.confirmsNoise(body, target: target, profile: .ultWear) == (level != 0))
-            #expect(HeadsetSession.confirmsNoise(body, target: target, profile: .wh1000xm5))
+            var latest = HeadsetState()
+            latest.apply(Packet(dataType: 0x0C, sequence: 1, body: [0x69, 0x17, 1, 1, 1, 0, max(1, level)]),
+                         profile: .ultWear)
+            #expect(HeadsetSession.confirmsNoise(body, target: target, profile: .ultWear, latest: latest) == (level != 0))
+            #expect(HeadsetSession.confirmsNoise(body, target: target, profile: .wh1000xm5, latest: latest))
+        }
+    }
+
+    @Test("An opcode-only notification invalidates the ULT preflight even with a valid checksum")
+    func missingSubtype() throws {
+        var link = Conversation(profile: .ultWear)
+        let edit = ULTEqualizerEdit(preset: 0x14, bands: nil, droppedFrames: link.droppedFrames)
+        var state = HeadsetState()
+        state.equalizerCapability = EqualizerCapability(
+            bandCount: 6, levelSteps: 21, presets: [EqualizerPreset(code: 0x14)])
+        let reply = report(1)
+        _ = link.enqueue(.read(Equalizer.ultQuery), now: 0)
+        let ack = try PacketEncoder.frame(dataType: 1, sequence: 1, body: [])
+        let good = try PacketEncoder.frame(dataType: 0x0C, sequence: 0, body: reply.body)
+        let missing = try PacketEncoder.frame(dataType: 0x0C, sequence: 1, body: [0x59])
+        for event in link.receive(ack + good + missing, now: 1) {
+            if case .received(let packet) = event { state.apply(packet, profile: .ultWear) }
+        }
+        try #require(link.droppedFrames == 0 && link.pendingCount == 0 && !link.incompleteFrame)
+        #expect(state.equalizer == nil)
+        #expect(throws: HeadsetError.notConfirmed) {
+            try edit.command(after: reply, state: state, link: link)
+        }
+    }
+
+    @MainActor
+    @Test("A newer zero-level Ambient notification overrides an otherwise matching ULT reply")
+    func latestAmbient() throws {
+        let target = NoiseControl(mode: .ambient, ambientLevel: 1)
+        let reply = Packet(dataType: 0x0C, sequence: 0, body: [0x67, 0x17, 1, 1, 1, 0, 1])
+        let zero = Packet(dataType: 0x0C, sequence: 1, body: [0x69, 0x17, 1, 1, 1, 0, 0])
+        for profile in [DeviceProfile.ultWear, .wh1000xm5] {
+            var state = HeadsetState()
+            state.apply(reply, profile: profile)
+            try #require(HeadsetSession.confirmsNoise(reply.body, target: target, profile: profile, latest: state))
+            state.apply(zero, profile: profile)
+            #expect(HeadsetSession.confirmsNoise(reply.body, target: target, profile: profile, latest: state) == (profile == .wh1000xm5))
         }
     }
 }

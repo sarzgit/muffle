@@ -9,6 +9,8 @@ public struct HeadsetState: Equatable, Sendable {
     public var codec: Codec?
     public var firmware: String?
     public var noise: NoiseControl?
+    /// The display rounds zero up to one. Keep the exact ULT level for write confirmation.
+    package private(set) var ultAmbientLevel: UInt8?
     public var equalizerCapability: EqualizerCapability?
     public var bandFrequencies: [Int]?
     public var equalizer: EqualizerSetting?
@@ -27,7 +29,7 @@ public struct HeadsetState: Equatable, Sendable {
 
         // Unrelated EQ subtypes cannot replace (or clear) the live ULT capability and mode.
         if profile.equalizer == .ultSixBand, opcode == 0x51 || opcode == 0x57 || opcode == 0x59,
-           body.dropFirst().first != 0x03 { return false }
+           let type = body.dropFirst().first, type != 0x03 { return false }
 
         switch opcode {
         case 0x05:
@@ -57,8 +59,14 @@ public struct HeadsetState: Equatable, Sendable {
         case 0x5B:
             if profile.equalizer == .tenBand, let value = Equalizer.frequencies(body: body) { bandFrequencies = value }
         case 0x67, 0x69:
-            if profile == .ultWear, body.count != 7 { return false }
-            if let subType = profile.noiseSubType, let value = NoiseControl(body: body, subType: subType) { noise = value }
+            guard let subType = profile.noiseSubType else { return false }
+            if profile == .ultWear {
+                if let type = body.dropFirst().first, type != subType { return false }
+                noise = body.count == 7 ? NoiseControl(body: body, subType: subType) : nil
+                ultAmbientLevel = noise?.mode == .ambient ? body[6] : nil
+            } else if let value = NoiseControl(body: body, subType: subType) {
+                noise = value
+            }
         case 0xE7, 0xE9: if profile.hasDSEE, let value = DSEE.isEnabled(body: body) { dsee = value }
         case 0xF7, 0xF9: if profile.hasSpeakToChat, let value = SpeakToChat.isEnabled(body: body) { speakToChat = value }
         default: break
