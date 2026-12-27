@@ -6,6 +6,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <link>https://raw.githubusercontent.com/sarzgit/muffle/main/appcast.xml</link>
         <language>en</language>
         <item>
+            <title>Muffle 0.2.2</title>
+            <pubDate>Sun, 27 Dec 2026 23:03:29 GMT</pubDate>
+            <sparkle:version>5</sparkle:version>
+            <sparkle:shortVersionString>0.2.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description>&lt;ul&gt;&lt;li&gt;Added ULT WEAR (WH-ULT900N) support for battery, codec, firmware, noise control and six-band EQ. EQ edits preserve the current ULT mode. This model is marked Untested pending confirmation with Muffle on real headphones.&lt;/li&gt;&lt;/ul&gt;</description>
+            <sparkle:fullReleaseNotesLink>https://github.com/sarzgit/muffle/releases/tag/v0.2.2</sparkle:fullReleaseNotesLink>
+            <enclosure url="https://github.com/sarzgit/muffle/releases/download/v0.2.2/Muffle-0.2.2.dmg" type="application/octet-stream" sparkle:edSignature="ESwf9MR86znluL6XeFLHjPenBOlZ9gHWmHajenRDSEv+3kUcAVAgtTqlrUrdQ3BsI+knTFLzl6hyqtHpBVPKDw==" length="5421618"></enclosure>
+        </item>
+        <item>
             <title>Muffle 0.2.1</title>
             <pubDate>Sat, 26 Dec 2026 14:34:06 GMT</pubDate>
             <sparkle:version>4</sparkle:version>
@@ -47,6 +57,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: his9Ny65LIFxrApyULMsRAtJIwfAJ0LpjWy3uVG7IoDl48TmyzoA2OTVDY5ViMDQKjbsJ17SCk7pkrXLB9K7CA==
-length: 7099
+edSignature: cHPBZWxSSn1seUh95HhncN4c/WjnamlmVbjqvnG5nrJ9nWFQqM7dyWMaiGXgPd5rk5PVmDD7tyPG7VnZGgp6Cw==
+length: 8139
 -->
