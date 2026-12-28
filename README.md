@@ -10,7 +10,7 @@ Control your Sony headphones from the Mac menu bar. On the WH-1000XM6, **Quick L
 
 <img src="docs/panel.png" alt="Muffle’s WH-1000XM6 panel with Coding, Music and Walking Scenes, noise cancelling selected, and Quick Listen controls" width="320">
 
-> **Status:** Verified on the **WH-1000XM6**. Other Sony models are either built in as untested or detected automatically — if you own any wireless Sony headphones or earbuds, [help test Muffle](https://github.com/sarzgit/muffle/issues/new?template=model-support.yml).
+> **Status:** Verified on **WH-1000XM6** and **ULT WEAR (WH-ULT900N)**. See [supported models](#supported-models) or [help test another model](https://github.com/sarzgit/muffle/issues/new?template=model-support.yml).
 >
 > *Muffle is an independent open-source project and is not affiliated with or endorsed by Sony. "Sony", "Sound Connect", and model names are trademarks of their respective owners.*
 
@@ -45,17 +45,16 @@ Muffle discovers headphones by the Sony Bluetooth control service they advertise
 | Model | Status | Notes |
 | --- | --- | --- |
 | **WH-1000XM6** | **Verified** | Tested against real hardware on firmware 3.1.5. Changing noise control turns Auto Ambient Sound off and sets adaptive sensitivity to Standard. |
+| **ULT WEAR (WH-ULT900N)** | **Verified** | An owner confirmed Muffle 0.2.2 works on this model. Battery, codec, firmware, noise control and six-band EQ. Use the headphones' ULT button to change bass mode. [Protocol evidence](docs/models.md#ult-wear-wh-ult900n) |
 | **WH-1000XM5, WF-1000XM5** | **Untested** | Built from public protocol notes ([sources](docs/models.md)). Marked **Untested** in the panel until an owner confirms each control. |
-| **ULT WEAR (WH-ULT900N)** | **Untested** | Battery, codec, firmware, noise control and six-band EQ. Use the headphones' ULT button to change bass mode. [Protocol evidence](docs/models.md#ult-wear-wh-ult900n) |
 | **Other newer-protocol models** (WF-1000XM4, LinkBuds S, LinkBuds Clip, WH-CH720N, WF-C700N, …) | **Detected** | Muffle identifies the model and links to the tester form. It only performs the initial handshake and model query. |
 | **Older-protocol models** (WH-1000XM4, WH-1000XM3, …) | **Detected** | Named from Bluetooth without opening a control channel. Newer-protocol reads can reportedly power off the WH-1000XM4. |
 
 ### Help test other models
 
-So far, Muffle has only been tested hands-on with a WH-1000XM6. If you have any other Sony wireless headphones or earbuds, install Muffle and [submit a model report](https://github.com/sarzgit/muffle/issues/new?template=model-support.yml) — even if Muffle says your model isn't supported yet:
+If you have another Sony headset, [submit a model report](https://github.com/sarzgit/muffle/issues/new?template=model-support.yml) even if Muffle only identifies it.
 
 - **WH-1000XM5 / WF-1000XM5:** Already built in. Let us know which controls work (noise control, EQ, DSEE, and battery).
-- **ULT WEAR (WH-ULT900N):** Please check battery, noise cancelling, Ambient Sound, Focus on Voice and EQ. Confirm that changing a preset or band keeps your ULT mode.
 - **WF-1000XM4, LinkBuds S, LinkBuds Clip, WH-CH720N, WF-C700N:** Muffle detects these; sharing your model and firmware version helps add support.
 - **WH-1000XM4 / WH-1000XM3:** Older protocol; Muffle does not connect to them yet, and we need owners willing to run safe test builds.
 
