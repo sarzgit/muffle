@@ -16,6 +16,15 @@ struct ProfileSelectionTests {
         #expect(DeviceProfile.profile(forModel: " WH-1000XM6 ") == .wh1000xm6)
     }
 
+    @Test("The support message lists verified models and leaves out the untested XM5s")
+    func verifiedModels() {
+        let message = HeadsetError.notSupported("Other headphones").description
+        #expect(message.contains("WH-1000XM6"))
+        #expect(message.contains("ULT WEAR"))
+        #expect(!message.contains("WH-1000XM5"))
+        #expect(!message.contains("WF-1000XM5"))
+    }
+
     @Test("Models without a profile are only identified, never controlled")
     func unknownModels() {
         for model in ["WF-1000XM4", "WF-1000XM6", "WH-1000XM4", "LinkBuds S", "ULT WEAR 2", "WH-CH720N", "",

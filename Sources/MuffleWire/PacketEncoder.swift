@@ -25,8 +25,12 @@ public enum PacketEncoder {
     public static func ack(for received: Packet) throws(WireError) -> [UInt8] {
         guard received.needsAck else { throw .unsupportedDataType(received.dataType) }
         guard received.sequence <= 1 else { throw .invalidSequence(received.sequence) }
-        return try frame(dataType: Packet.Kind.ack.rawValue, sequence: 1 - received.sequence, body: [])
+        return received.sequence == 0 ? ackOne : ackZero
     }
+
+    // An ACK has no body. Its checksum is 1 + sequence, so neither frame needs escaping.
+    private static let ackZero: [UInt8] = [Delimiter.start, Packet.Kind.ack.rawValue, 0, 0, 0, 0, 0, 1, Delimiter.end]
+    private static let ackOne: [UInt8] = [Delimiter.start, Packet.Kind.ack.rawValue, 1, 0, 0, 0, 0, 2, Delimiter.end]
 
     /// Low 8 bits of the sum of every byte from the data type through the body, before escaping.
     public static func checksum<C: Collection<UInt8>>(_ bytes: C) -> UInt8 {

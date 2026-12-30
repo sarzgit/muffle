@@ -1,3 +1,4 @@
+#if DEBUG
 import AppKit
 import MuffleLink
 import MuffleWire
@@ -1745,7 +1746,7 @@ private final class NativeNotSupportedCard: FieldCardView {
     private let model: HeadsetModel
     private let iconView = NSImageView()
     private let titleLabel = NativeUI.makeLabel("", font: .systemFont(ofSize: 12, weight: .medium), color: Theme.nsText, wraps: true, maxLines: 2)
-    private let bodyLabel = NativeUI.makeLabel("At the moment, support is verified for the WH-1000XM6.", font: .systemFont(ofSize: 11), color: Theme.nsSecondary, wraps: true, maxLines: 3)
+    private let bodyLabel = NativeUI.makeLabel(HeadsetError.verifiedModelsMessage, font: .systemFont(ofSize: 11), color: Theme.nsSecondary, wraps: true, maxLines: 3)
     private let helpButton: NativeTextButton
     private let retryButton: NativeTextButton
 
@@ -2025,3 +2026,5 @@ private final class NativeFooterView: FlippedView {
         return y
     }
 }
+
+#endif

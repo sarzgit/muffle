@@ -13,6 +13,7 @@ enum MuffleMain {
         // A menu bar app has no windows most of the time; macOS must not tidy it away as idle.
         ProcessInfo.processInfo.disableAutomaticTermination("Muffle lives in the menu bar")
         Snapshot.runIfRequested()
+        guard Startup.begin() else { return }
         let delegate = AppDelegate()
         app.delegate = delegate
         withExtendedLifetime(delegate) {
@@ -81,7 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static let watcher = BluetoothWatcher()
     private var statusItem: NSStatusItem?
     private var window: NSWindow?
-    private var panelController: NativePanelViewController?
+    private var panelController: CremaWindowController?
     private var lastStatusSymbol: String?
     private var lastStatusLabel: String?
     /// Read before launch finishes, while the launch event is still current.
@@ -181,16 +182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    func windowDidBecomeKey(_ notification: Notification) {
-        if let key = notification.object as? NSWindow, key === window {
-            panelController?.setWindowKeyState(true)
-        }
-    }
-
     func windowDidResignKey(_ notification: Notification) {
-        if let resigned = notification.object as? NSWindow, resigned === window {
-            panelController?.setWindowKeyState(false)
-        }
         if controls.quickSource == .panel { controls.release() }
     }
 
@@ -256,18 +248,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             panel = existing
             panelController?.prepareForDisplay()
         } else {
-            let controller = NativePanelViewController(
+            let controller = CremaWindowController(
                 size: panelSize,
-                model: Self.model,
                 loginItem: Self.loginItem,
                 updates: Self.updates,
-                controller: controls,
-                showWindowChrome: true
+                controller: controls
             )
             _ = controller.view
 
             let created = PanelWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 320, height: controller.fittedWindowHeight),
+                contentRect: NSRect(x: 0, y: 0, width: 398, height: controller.fittedWindowHeight),
                 styleMask: [.borderless],
                 backing: .buffered,
                 defer: false
@@ -282,7 +272,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             created.appearance = NSAppearance(named: .darkAqua)
             created.delegate = self
             created.contentViewController = controller
-            created.setContentSize(NSSize(width: 320, height: controller.fittedWindowHeight))
+            created.setContentSize(NSSize(width: 398, height: controller.fittedWindowHeight))
             window = created
             panelController = controller
             controller.prepareForDisplay()
@@ -308,7 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func positionWindow(_ panel: NSWindow, placement: (frame: NSRect, screen: NSScreen)?) {
-        let width = max(panel.frame.width, 320)
+        let width = max(panel.frame.width, 398)
         let margin: CGFloat = 12
         let targetTopLeft: NSPoint?
         if let (iconFrame, screen) = placement {
