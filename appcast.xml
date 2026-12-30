@@ -6,6 +6,16 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <link>https://raw.githubusercontent.com/sarzgit/muffle/main/appcast.xml</link>
         <language>en</language>
         <item>
+            <title>Muffle 0.3.0</title>
+            <pubDate>Wed, 30 Dec 2026 20:36:04 GMT</pubDate>
+            <sparkle:version>9</sparkle:version>
+            <sparkle:shortVersionString>0.3.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description>&lt;ul&gt;&lt;li&gt;Crema is the default panel on Apple Silicon and Intel. Switch between light and dark with the sun or moon.&lt;/li&gt;&lt;li&gt;Rotate the 3D headphones and drag the EQ curve to adjust individual bands. Noise controls sit beside the graph.&lt;/li&gt;&lt;li&gt;Open Muffle from Finder or Spotlight to see your controls if the menu bar icon is hidden.&lt;/li&gt;&lt;li&gt;On WH-1000XM6, click the battery for estimates and calibration progress. A one-time notice appears in the panel when calibration passes.&lt;/li&gt;&lt;li&gt;ULT WEAR is marked verified after an owner confirmed support in 0.2.2.&lt;/li&gt;&lt;/ul&gt;</description>
+            <sparkle:fullReleaseNotesLink>https://github.com/sarzgit/muffle/releases/tag/v0.3.0</sparkle:fullReleaseNotesLink>
+            <enclosure url="https://github.com/sarzgit/muffle/releases/download/v0.3.0/Muffle-0.3.0.dmg" type="application/octet-stream" sparkle:edSignature="jSZKOdz+GrPsvGLM9LchpAfHv+GwVOh0KyrFbFh1chTjCMmpArgXx0EfOkpTN+CPr7768NnesrQBHc7BjsguBQ==" length="6149426"></enclosure>
+        </item>
+        <item>
             <title>Muffle 0.2.2</title>
             <pubDate>Sun, 27 Dec 2026 23:03:29 GMT</pubDate>
             <sparkle:version>5</sparkle:version>
@@ -57,6 +67,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: cHPBZWxSSn1seUh95HhncN4c/WjnamlmVbjqvnG5nrJ9nWFQqM7dyWMaiGXgPd5rk5PVmDD7tyPG7VnZGgp6Cw==
-length: 8139
+edSignature: Akp0+m7kGnwMEuAJlCfiVm82KgVwOJfNA6wT2hehTZrAMgtRcXtradRk2ptgHo5QYyZiQhtQWB3TC0JBoIG8Ag==
+length: 9556
 -->
