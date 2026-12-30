@@ -425,6 +425,9 @@ struct BatteryForecastEvaluation: Equatable, Sendable {
     var lastPercent: Int?
     var isCharging: Bool
     var isFresh: Bool
+    /// Only valid for a fresh, connected reading with learning enabled.
+    var phase: BatteryCalibrationPhase?
+    var readingAge: String?
 }
 
 // MARK: - Persistence Schemas
@@ -437,6 +440,8 @@ struct MetricsDeviceRecord: Codable, Equatable, Identifiable, Sendable {
     var historyPaused: Bool
     var batteryEnabled: Bool
     var batteryPaused: Bool
+    /// Per-headset UI preference. Older indexes omit it, as do new devices until notified.
+    var calibrationNoticeShown: Bool?
     var createdAt: Date
     var lastSeenAt: Date
 }

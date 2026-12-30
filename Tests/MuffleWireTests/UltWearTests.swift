@@ -8,7 +8,7 @@ struct UltWearTests {
         let model = try #require(ModelName.parse(body: hex("05 01 08 55 4C 54 20 57 45 41 52")))
         let profile = try #require(DeviceProfile.profile(forModel: model))
         #expect(profile.id == "ULT WEAR")
-        #expect(profile.status == .untested)
+        #expect(profile.status == .verified)
         #expect(DeviceProfile.profile(forModel: " wh-ult900n ") == profile)
         #expect(DeviceProfile.profile(forModel: "ULT WEAR 2") == nil)
         #expect(DeviceProfile.profile(forModel: "WH-ULT900N/B") == nil)

@@ -22,6 +22,17 @@ enum ManageTab: String, CaseIterable {
 
 struct ManageView: View {
     @Bindable var controller: SceneController
+    @AppStorage(PanelTheme.storageKey) private var themeName = PanelTheme.crema.rawValue
+    private var theme: PanelTheme {
+        controller.sample ? controller.sampleTheme : PanelTheme.selected(themeName)
+    }
+
+    var themeBinding: Binding<PanelTheme> {
+        Binding(get: { theme }, set: { value in
+            if controller.sample { controller.sampleTheme = value }
+            else { themeName = value.rawValue }
+        })
+    }
 
     var body: some View {
         VStack(spacing: 14) {
@@ -47,8 +58,20 @@ struct ManageView: View {
                     ScrollView { ShortcutSettingsView(center: controller.shortcuts) }
                 }
             case .overlay:
-                Toggle("Show quick controls overlay", isOn: $controller.overlay)
-                    .toggleStyle(.switch).field()
+                ScrollView {
+                    VStack(spacing: Theme.rowGap) {
+                        Picker("Panel appearance", selection: themeBinding) {
+                            ForEach(theme.appearanceChoices) { option in
+                                Text(option.title).tag(option)
+                            }
+                        }.pickerStyle(.segmented).field()
+                        Toggle("Show quick controls overlay", isOn: $controller.overlay)
+                            .toggleStyle(.switch).frame(maxWidth: .infinity, alignment: .leading).field()
+                        if !controller.sample {
+                            LaunchSettings(login: AppDelegate.loginItem, updates: AppDelegate.updates)
+                        }
+                    }
+                }
             case .data:
                 ScrollView { MetricsSettingsView(metrics: controller.metrics) }
             }
@@ -56,7 +79,7 @@ struct ManageView: View {
         }
         .padding(18)
         .frame(minWidth: 460, idealWidth: 510, minHeight: 360, idealHeight: 470)
-        .background(Theme.ground).foregroundStyle(Theme.text)
+        .background(Theme.surfaceGround(for: theme)).foregroundStyle(Theme.text)
         .tint(Theme.accent).preferredColorScheme(.dark)
     }
 }

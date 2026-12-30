@@ -2,6 +2,14 @@
 
 All notable changes to Muffle, newest first.
 
+## 0.3.0
+
+- Crema is the default panel on Apple Silicon and Intel. Switch between light and dark with the sun or moon.
+- Rotate the 3D headphones and drag the EQ curve to adjust individual bands. Noise controls sit beside the graph.
+- Open Muffle from Finder or Spotlight to see your controls if the menu bar icon is hidden.
+- On WH-1000XM6, click the battery for estimates and calibration progress. A one-time notice appears in the panel when calibration passes.
+- ULT WEAR is marked verified after an owner confirmed support in 0.2.2.
+
 ## 0.2.2 (2026-12-27)
 
 - Added ULT WEAR (WH-ULT900N) support for battery, codec, firmware, noise control and six-band EQ. EQ edits preserve the current ULT mode. This model is marked Untested pending confirmation with Muffle on real headphones.

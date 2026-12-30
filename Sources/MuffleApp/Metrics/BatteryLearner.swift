@@ -301,19 +301,19 @@ final class BatteryLearner {
             return elapsed >= 0 && elapsed <= config.displayFreshnessLimit
         }()
 
-        let readingPrefix: String? = reading.map { rec in
+        let readingAge: String? = reading.map { rec in
             let age: TimeInterval
             if let uptime = lastReadingUptime {
                 age = max(0, clock.monotonicSeconds - uptime)
             } else {
                 age = max(0, now.timeIntervalSince(rec.recordedAt))
             }
-            return "\(rec.percent)% · \(MetricsDurationFormatter.relativeFreshness(ageSeconds: age))"
+            return MetricsDurationFormatter.relativeFreshness(ageSeconds: age)
         }
 
         func makeDetail(_ reason: String) -> String {
-            if let prefix = readingPrefix {
-                return "\(prefix) · \(reason)"
+            if let reading, let readingAge {
+                return "\(reading.percent)% · \(readingAge) · \(reason)"
             }
             return reason
         }
@@ -380,15 +380,17 @@ final class BatteryLearner {
 
         let report = calibration
         let calibrated = config.calibration.isValidated || report.passes
-        let total = BatteryCalibrationReport.requiredRuns
-        let progress: String
-        if report.runs.count < total {
-            progress = "Calibrating \(report.runs.count)/\(total)"
+        let phase: BatteryCalibrationPhase
+        if calibrated {
+            phase = .complete
         } else if !report.widthsWithinBound {
-            progress = "Rechecking estimates"
+            phase = .rechecking(accurate: nil, checking: pendingCheck != nil)
+        } else if report.runs.count >= BatteryCalibrationReport.requiredRuns {
+            phase = .rechecking(accurate: report.withinRangeCount, checking: pendingCheck != nil)
         } else {
-            progress = "Rechecking · \(report.withinRangeCount)/\(total) accurate"
+            phase = .calibrating(completed: report.runs.count, checking: pendingCheck != nil)
         }
+        let progress = phase.title
         func statusDetail(_ status: String) -> String {
             if calibrated { return makeDetail("\(status) · Calibration complete") }
             return makeDetail(report.runs.isEmpty ? status : "\(status) · \(progress)")
@@ -402,7 +404,7 @@ final class BatteryLearner {
                 suppressionReason: .charging,
                 lastPercent: reading.percent,
                 isCharging: true,
-                isFresh: true
+                isFresh: true, phase: phase, readingAge: readingAge
             )
         }
 
@@ -414,7 +416,7 @@ final class BatteryLearner {
                 suppressionReason: .lowBattery,
                 lastPercent: reading.percent,
                 isCharging: false,
-                isFresh: true
+                isFresh: true, phase: phase, readingAge: readingAge
             )
         }
 
@@ -424,14 +426,14 @@ final class BatteryLearner {
                 label: pendingCheck != nil || !report.runs.isEmpty ? progress : nil,
                 detail: makeDetail("\(progress) · \(instruction)"), rangeHours: nil,
                 suppressionReason: .calibrationPending, lastPercent: reading.percent,
-                isCharging: false, isFresh: true
+                isCharging: false, isFresh: true, phase: phase, readingAge: readingAge
             )
         }
 
         // A shortage of checks permits an early estimate. Evidence that our
         // estimates are unreliable still withholds hours until accuracy recovers.
         let checking = "Checking this run until \(target)%."
-        if !calibrated && (report.runs.count >= total || !report.widthsWithinBound) {
+        if case .rechecking = phase {
             return calibrationStatus(pendingCheck == nil ? "Waiting for more reliable readings." : checking)
         }
 
@@ -445,7 +447,7 @@ final class BatteryLearner {
             if case .learning = reason { label = "Learning" } else { label = nil }
             return BatteryForecastEvaluation(
                 label: label, detail: statusDetail(message), rangeHours: nil, suppressionReason: reason,
-                lastPercent: reading.percent, isCharging: false, isFresh: true
+                lastPercent: reading.percent, isCharging: false, isFresh: true, phase: phase, readingAge: readingAge
             )
         case .range(let estimate): range = estimate
         }
@@ -457,7 +459,7 @@ final class BatteryLearner {
         let label = calibrated ? shortText : "Early estimate · \(shortText)"
         let detail: String
         if calibrated {
-            detail = "About \(shortText)"
+            detail = "About \(shortText) · \(progress)"
         } else {
             let suffix = pendingCheck == nil ? "" : " · \(checking)"
             detail = "\(label) · \(progress)\(suffix)"
@@ -469,7 +471,7 @@ final class BatteryLearner {
             suppressionReason: nil,
             lastPercent: reading.percent,
             isCharging: false,
-            isFresh: true
+            isFresh: true, phase: phase, readingAge: readingAge
         )
     }
 }

@@ -35,6 +35,11 @@ public enum HeadsetError: Error, Equatable, Sendable, CustomStringConvertible {
     case refused(WireError)
     case notConfirmed
 
+    package static let verifiedModelsMessage: String = {
+        let names = DeviceProfile.known.filter { $0.status == .verified }.map(\.id)
+        return "Verified on \(names.formatted(.list(type: .and)))."
+    }()
+
     public var description: String {
         switch self {
         case .noHeadphones: return "No connected headphones with the control service. Connect them for audio first."
@@ -48,7 +53,7 @@ public enum HeadsetError: Error, Equatable, Sendable, CustomStringConvertible {
                 + "and check Bluetooth permission in System Settings > Privacy & Security.", UInt32(bitPattern: code))
         case .channelMissing: return "macOS reported the control channel open but returned no channel."
         case .handshakeFailed: return "The headphones didn't answer the handshake as expected."
-        case .notSupported(let model): return "\(model) isn't supported yet. At the moment, support is verified for the WH-1000XM6."
+        case .notSupported(let model): return "\(model) isn't supported yet. \(Self.verifiedModelsMessage)"
         case .timedOut: return "The headphones stopped answering."
         case .disconnected: return "The control channel closed."
         case .refused(let error): return "Refused by the safety gate: \(error)"

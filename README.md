@@ -8,15 +8,17 @@
 
 Control your Sony headphones from the Mac menu bar. On the WH-1000XM6, **Quick Listen** lets voices through for 10 seconds, then restores your previous noise mode. Save noise control, EQ and DSEE settings together as **Scenes**.
 
-<img src="docs/panel.png" alt="Muffle’s WH-1000XM6 panel with Coding, Music and Walking Scenes, noise cancelling selected, and Quick Listen controls" width="320">
+<img src="docs/panel.png" alt="Muffle’s WH-1000XM6 panel with Coding, Music and Walking Scenes, noise cancelling selected, and Quick Listen controls" width="398">
 
-> **Status:** Verified on the **WH-1000XM6**. Other Sony models are either built in as untested or detected automatically — if you own any wireless Sony headphones or earbuds, [help test Muffle](https://github.com/sarzgit/muffle/issues/new?template=model-support.yml).
+> **Status:** Verified on **WH-1000XM6** and **ULT WEAR (WH-ULT900N)**. See [supported models](#supported-models) or [help test another model](https://github.com/sarzgit/muffle/issues/new?template=model-support.yml).
 >
 > *Muffle is an independent open-source project and is not affiliated with or endorsed by Sony. "Sony", "Sound Connect", and model names are trademarks of their respective owners.*
 
 ## What it does
 
-- **Status at a glance:** Battery level (including left, right, and case on earbuds), active Bluetooth codec, and firmware version (hover the model name).
+Crema opens by default. Use the sun or moon to switch between light and dark, or the gear for Settings. Drag the headphones to rotate them, hold Shift while dragging to roll, and double-click to reset. If the menu bar icon is hidden, open Muffle from Finder or Spotlight.
+
+- **Status at a glance:** Battery level (including left, right, and case on earbuds), active Bluetooth codec, and firmware version.
 - **Noise control:** Off, Noise Cancelling, and Ambient Sound (levels 1–20 plus Focus on Voice). On the WH-1000XM6, changing noise control from Muffle turns Auto Ambient Sound off and sets adaptive sensitivity to Standard.
 - **Equalizer:** Switch headphone presets or drag the curve directly (10 bands on the WH-1000XM6; Clear Bass + 5 bands on the WH-1000XM5, WF-1000XM5 and ULT WEAR).
 - **DSEE Extreme:** Toggle audio upscaling on the WH-1000XM6, WH-1000XM5 and WF-1000XM5.
@@ -27,14 +29,14 @@ Muffle does not switch Bluetooth codecs (macOS chooses the codec, so LDAC is not
 
 ### Scenes and listening tools
 
-On a WH-1000XM6, choose **Coding**, **Music** or **Walking** to apply noise control and an EQ preset together. In **Manage > Scenes**, choose from six custom icons, pin up to three Scenes, and set noise control, EQ and DSEE individually. Unchanged settings stay as they are. A Scene can open a signed local Mac app once the headphones confirm the settings. A failed change can leave earlier settings applied. Check the panel before retrying.
+On a WH-1000XM6, choose **Coding**, **Music** or **Walking** to apply noise control and an EQ preset together. In **Settings > Scenes**, choose from six custom icons, pin up to three Scenes, and set noise control, EQ and DSEE individually. Unchanged settings stay as they are. A Scene can open a signed local Mac app once the headphones confirm the settings. A failed change can leave earlier settings applied. Check the panel before retrying.
 
 - **Quick Listen** temporarily switches Ambient Sound to level 20 with Focus on Voice. Click **10 sec** or hold **Quick Listen** for up to 30 seconds. On XM6 firmware 3.1.5, start from Noise Cancelling, Off or Ambient. Muffle restores the saved Ambient level and Focus on Voice first, then returns to your original mode. Other firmware needs verification. If interrupted, check the current noise setting. See the [hardware checks](docs/xm6-capture.md#temporary-noise-control-on-firmware-315-2026-12-18).
-- **Manage > Shortcuts** assigns global combinations to Scenes, noise modes and Quick Listen. No keys are assigned by default. **Overlay** controls visual feedback.
-- **Manage > Data** has separate opt-ins for Listening History and battery learning. You can pause or clear either while offline. History estimates active audio output to the connected headset on this Mac while Muffle runs. It needs macOS 14.2 or later. Calls, silent streams and short pauses can count. It cannot see phone playback.
-- **Battery learning** shows an **Early estimate** of time until 10% once Muffle observes about 30 percentage points of stable discharge. Enable **Learn discharge rate** in **Manage > Data**. Short sessions count, and you can recharge whenever you like.
-  - Click the battery for details. Muffle updates the range as it learns. When a continuous session runs from the 20% to 30% range down to 10%, Muffle can check its original prediction. Four accurate results in the last five checks remove the early label automatically.
-  - If there are too few recent checks, the estimate stays preliminary. Unreliable readings, excessive uncertainty or a failed accuracy check across five runs hide the range. Clearing battery samples resets learning and calibration.
+- **Settings > Shortcuts** assigns global combinations to Scenes, noise modes and Quick Listen. No keys are assigned by default. **Overlay** controls visual feedback.
+- **Settings > Data** has separate opt-ins for Listening History and battery learning. You can pause or clear either while offline. History estimates active audio output to the connected headset on this Mac while Muffle runs. It needs macOS 14.2 or later. Calls, silent streams and short pauses can count. It cannot see phone playback.
+- **Battery learning** shows an **Early estimate** of time until 10% once Muffle observes about 30 percentage points of stable discharge. Enable **Learn discharge rate** in **Settings > Data**. Short sessions count, and you can recharge whenever you like.
+  - Click the battery to see the estimate and progress. A dotted circle means learning, a ring shows calibration checks, a pause icon means learning is paused, and circular arrows mean Muffle is rechecking the forecast. When a continuous session runs from the 20% to 30% range down to 10%, Muffle can check its original prediction. When at least four of the last five checks match and all five ranges are narrow enough, a checkmark appears on the clock. Muffle shows a one-time notice for that headset in the active panel.
+  - If there are too few recent checks, the estimate stays preliminary. Unreliable readings, excessive uncertainty or a failed accuracy check across five runs hide the range. Clearing battery samples resets learning and calibration. The one-time notice stays dismissed.
 
 Muffle keeps hourly totals for up to 12 months and battery observations for up to 30 days under the user’s Application Support folder. It stores no audio, track names or list of playing apps. The optional app you choose for a Scene is saved locally with that Scene.
 
@@ -45,17 +47,16 @@ Muffle discovers headphones by the Sony Bluetooth control service they advertise
 | Model | Status | Notes |
 | --- | --- | --- |
 | **WH-1000XM6** | **Verified** | Tested against real hardware on firmware 3.1.5. Changing noise control turns Auto Ambient Sound off and sets adaptive sensitivity to Standard. |
+| **ULT WEAR (WH-ULT900N)** | **Verified** | An owner confirmed Muffle 0.2.2 works on this model. Battery, codec, firmware, noise control and six-band EQ. Use the headphones' ULT button to change bass mode. [Protocol evidence](docs/models.md#ult-wear-wh-ult900n) |
 | **WH-1000XM5, WF-1000XM5** | **Untested** | Built from public protocol notes ([sources](docs/models.md)). Marked **Untested** in the panel until an owner confirms each control. |
-| **ULT WEAR (WH-ULT900N)** | **Untested** | Battery, codec, firmware, noise control and six-band EQ. Use the headphones' ULT button to change bass mode. [Protocol evidence](docs/models.md#ult-wear-wh-ult900n) |
 | **Other newer-protocol models** (WF-1000XM4, LinkBuds S, LinkBuds Clip, WH-CH720N, WF-C700N, …) | **Detected** | Muffle identifies the model and links to the tester form. It only performs the initial handshake and model query. |
 | **Older-protocol models** (WH-1000XM4, WH-1000XM3, …) | **Detected** | Named from Bluetooth without opening a control channel. Newer-protocol reads can reportedly power off the WH-1000XM4. |
 
 ### Help test other models
 
-So far, Muffle has only been tested hands-on with a WH-1000XM6. If you have any other Sony wireless headphones or earbuds, install Muffle and [submit a model report](https://github.com/sarzgit/muffle/issues/new?template=model-support.yml) — even if Muffle says your model isn't supported yet:
+If you have another Sony headset, [submit a model report](https://github.com/sarzgit/muffle/issues/new?template=model-support.yml) even if Muffle only identifies it.
 
 - **WH-1000XM5 / WF-1000XM5:** Already built in. Let us know which controls work (noise control, EQ, DSEE, and battery).
-- **ULT WEAR (WH-ULT900N):** Please check battery, noise cancelling, Ambient Sound, Focus on Voice and EQ. Confirm that changing a preset or band keeps your ULT mode.
 - **WF-1000XM4, LinkBuds S, LinkBuds Clip, WH-CH720N, WF-C700N:** Muffle detects these; sharing your model and firmware version helps add support.
 - **WH-1000XM4 / WH-1000XM3:** Older protocol; Muffle does not connect to them yet, and we need owners willing to run safe test builds.
 
@@ -80,7 +81,7 @@ Download `Muffle-x.y.z.dmg` from [Releases](https://github.com/sarzgit/muffle/re
 
 Muffle is signed with a Developer ID and notarized by Apple, so it opens normally on macOS and asks for Bluetooth permission on first launch.
 
-> **One control app at a time:** Sony headphones only accept a single control connection. If Muffle can't connect, force-quit **Sound Connect** on your phone (music keeps playing) and click **Try again**.
+> **One control app at a time:** Sony headphones only accept a single control connection. If Muffle can't connect, force-quit **Sound Connect** on your phone (music keeps playing) and click **Connect**.
 
 ## Command line
 
@@ -154,7 +155,7 @@ scripts/package-release.sh
 ### Running tests
 
 ```sh
-swift test
+swift test --no-parallel
 ```
 
 Tests run without headphones. They cover frame encoding/decoding (escaping, checksums, streaming), the safety gate, the link state machine (ACKs, sequence numbers, single in-flight request, timeouts), and the panel model against a mock headset. Several fixtures are real replies captured from a WH-1000XM6 (see [docs/xm6-capture.md](docs/xm6-capture.md)).
@@ -165,7 +166,7 @@ Tests run without headphones. They cover frame encoding/decoding (escaping, chec
 | --- | --- |
 | `Sources/MuffleWire` | Frame encoder/decoder, safety gate, link state machine, and command codecs (pure Swift, no Bluetooth) |
 | `Sources/MuffleLink` | IOBluetooth discovery, RFCOMM channel handling, and panel state model |
-| `Sources/MuffleApp` | AppKit panel and SwiftUI settings |
+| `Sources/MuffleApp` | SwiftUI controls and Settings in AppKit windows |
 | `Sources/muffle` | Command-line tool |
 | `Tests/` | Unit tests and real WH-1000XM6 protocol fixtures |
 | `scripts/build-app.sh` | Builds `build/Muffle.app` with Developer ID when available, or ad-hoc signing |

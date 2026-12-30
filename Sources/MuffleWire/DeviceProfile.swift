@@ -4,8 +4,7 @@
 /// whose shape matches the profile's noise, EQ and DSEE layouts. Before the model is known, the
 /// `discovery` profile allows only the hello, model and firmware reads.
 ///
-/// Only the WH-1000XM6 has been tested with Muffle. The other profiles follow public, MIT-licensed
-/// protocol notes and captures (listed in docs/models.md) and are marked untested.
+/// See docs/models.md for hardware reports and protocol sources for each profile.
 public struct DeviceProfile: Equatable, Sendable, Identifiable {
     public enum Status: Equatable, Sendable {
         /// Tested with Muffle on real headphones.
@@ -80,7 +79,18 @@ public struct DeviceProfile: Equatable, Sendable, Identifiable {
     }
 
     /// Every read body this profile allows: identification plus its refresh reads.
+    // Cache only exact, immutable built-in profiles. Nonstandard profiles
+    // (including fixtures with a reused ID) retain their own rules.
     public var allowedReads: Set<[UInt8]> {
+        if self == .discovery { return Self.identifyReads }
+        if let entry = Self.readSets[id], entry.profile == self { return entry.reads }
+        return makeReadSet()
+    }
+
+    private static let readSets = Dictionary(uniqueKeysWithValues:
+        known.map { ($0.id, (profile: $0, reads: $0.makeReadSet())) })
+
+    private func makeReadSet() -> Set<[UInt8]> {
         var reads = Self.identifyReads
         for request in refreshReads { reads.insert(request.body) }
         return reads
@@ -125,9 +135,9 @@ public struct DeviceProfile: Equatable, Sendable, Identifiable {
         presets: sixBandPresets, battery: .earbuds(pair: 0x09, case: 0x0A),
         hasCodec: true, hasDSEE: true, hasSpeakToChat: true)
 
-    /// ULT WEAR reports its product name over v2. See docs/models.md for the captured layouts.
+    /// An owner confirmed ULT WEAR with Muffle 0.2.2. See docs/models.md for the captured layouts.
     public static let ultWear = DeviceProfile(
-        id: "ULT WEAR", aliases: ["WH-ULT900N"], status: .untested, noiseSubType: 0x17, equalizer: .ultSixBand,
+        id: "ULT WEAR", aliases: ["WH-ULT900N"], status: .verified, noiseSubType: 0x17, equalizer: .ultSixBand,
         presets: sixBandPresets, battery: .single, hasCodec: true, hasDSEE: false, hasSpeakToChat: false)
 
     /// Profiles Muffle can control. (LinkBuds S needs extra set-up reads before it answers feature

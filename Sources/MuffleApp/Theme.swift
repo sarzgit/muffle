@@ -1,29 +1,31 @@
 import AppKit
 import SwiftUI
 
-/// Technical Minimalism, dark: flat charcoal fields, fine rules, monospaced readouts, one blue accent.
+/// Warm roasted espresso and crema palette matching the Crema / Crema Dark menu bar panel.
 enum Theme {
-    static let ground = Color(red: 0.090, green: 0.094, blue: 0.102)       // #17181A
-    static let field = Color(red: 0.129, green: 0.133, blue: 0.145)        // #212225
-    static let fieldRaised = Color(red: 0.173, green: 0.180, blue: 0.196)  // #2C2E32
-    static let rule = Color.white.opacity(0.08)
-    static let text = Color(red: 0.925, green: 0.929, blue: 0.937)
-    static let secondary = Color(red: 0.600, green: 0.616, blue: 0.651)    // readable on field
-    static let accent = Color(red: 0.420, green: 0.596, blue: 0.890)       // muted blue
-    static let warning = Color(red: 0.902, green: 0.655, blue: 0.341)
-    static let critical = Color(red: 0.898, green: 0.392, blue: 0.369)
+    static let ground = Color(red: 0.067, green: 0.051, blue: 0.043)       // #110D0B
+    static let groundDark = Color(red: 0.055, green: 0.043, blue: 0.035)   // #0E0B09
+    static let field = Color(red: 0.086, green: 0.071, blue: 0.055)        // #16120E
+    static let fieldRaised = Color(red: 0.149, green: 0.122, blue: 0.098)  // #261F19
+    static let border = Color(red: 0.173, green: 0.141, blue: 0.114)       // #2C241D
+    static let rule = Color(red: 0.173, green: 0.141, blue: 0.114)         // #2C241D
+    static let text = Color(red: 0.953, green: 0.918, blue: 0.859)         // #F3EADB
+    static let secondary = Color(red: 0.608, green: 0.557, blue: 0.494)    // #9B8E7E
+    static let accent = Color(red: 0.890, green: 0.776, blue: 0.600)       // #E3C699
+    static let warning = Color(red: 0.941, green: 0.643, blue: 0.361)      // #F0A45C
+    static let critical = Color(red: 0.918, green: 0.400, blue: 0.329)     // #EA6654
 
-    static let nsGround = NSColor(srgbRed: 0.090, green: 0.094, blue: 0.102, alpha: 1)
-    static let nsField = NSColor(srgbRed: 0.129, green: 0.133, blue: 0.145, alpha: 1)
-    static let nsFieldRaised = NSColor(srgbRed: 0.173, green: 0.180, blue: 0.196, alpha: 1)
-    static let nsRule = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.08)
-    static let nsText = NSColor(srgbRed: 0.925, green: 0.929, blue: 0.937, alpha: 1)
-    static let nsSecondary = NSColor(srgbRed: 0.600, green: 0.616, blue: 0.651, alpha: 1)
-    static let nsAccent = NSColor(srgbRed: 0.420, green: 0.596, blue: 0.890, alpha: 1)
-    static let nsWarning = NSColor(srgbRed: 0.902, green: 0.655, blue: 0.341, alpha: 1)
-    static let nsCritical = NSColor(srgbRed: 0.898, green: 0.392, blue: 0.369, alpha: 1)
+    static let nsGround = NSColor(srgbRed: 0.067, green: 0.051, blue: 0.043, alpha: 1)
+    static let nsField = NSColor(srgbRed: 0.086, green: 0.071, blue: 0.055, alpha: 1)
+    static let nsFieldRaised = NSColor(srgbRed: 0.149, green: 0.122, blue: 0.098, alpha: 1)
+    static let nsRule = NSColor(srgbRed: 0.173, green: 0.141, blue: 0.114, alpha: 1)
+    static let nsText = NSColor(srgbRed: 0.953, green: 0.918, blue: 0.859, alpha: 1)
+    static let nsSecondary = NSColor(srgbRed: 0.608, green: 0.557, blue: 0.494, alpha: 1)
+    static let nsAccent = NSColor(srgbRed: 0.890, green: 0.776, blue: 0.600, alpha: 1)
+    static let nsWarning = NSColor(srgbRed: 0.941, green: 0.643, blue: 0.361, alpha: 1)
+    static let nsCritical = NSColor(srgbRed: 0.918, green: 0.400, blue: 0.329, alpha: 1)
 
-    static let radius: CGFloat = 8
+    static let radius: CGFloat = 10
     static let gutter: CGFloat = 12
     /// Between sections.
     static let gap: CGFloat = 8
@@ -32,10 +34,14 @@ enum Theme {
     /// Every switch or value row, so rows line up across sections.
     static let rowHeight: CGFloat = 22
 
+    static func surfaceGround(for theme: PanelTheme) -> Color {
+        theme == .cremaDark ? groundDark : ground
+    }
+
     /// Small uppercase technical label.
     static func label(_ text: String) -> some View {
         Text(text.uppercased())
-            .font(.system(size: 10, weight: .medium, design: .monospaced))
+            .font(.system(size: 10, weight: .semibold, design: .monospaced))
             .tracking(0.8)
             .foregroundStyle(secondary)
     }
@@ -44,6 +50,10 @@ enum Theme {
 extension View {
     func field() -> some View {
         padding(Theme.gutter)
-            .background(Theme.field, in: RoundedRectangle(cornerRadius: Theme.radius))
+            .background(Theme.field, in: RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.radius, style: .continuous)
+                    .strokeBorder(Theme.border, lineWidth: 1)
+            }
     }
 }

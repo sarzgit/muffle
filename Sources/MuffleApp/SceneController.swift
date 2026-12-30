@@ -12,10 +12,16 @@ final class SceneController {
     let shortcuts: ShortcutCenter
     private let markerDefaults: UserDefaults?
     let sample: Bool
-    var showHistory = false
+    let panel = PanelVisibility()
+    var sampleTheme = PanelTheme.crema
+    var showHistory = false {
+        didSet { if showHistory { panel.invalidateEdits() } }
+    }
     var manageTab: ManageTab = .scenes
     private(set) var active: UUID?
-    private(set) var applying: UUID?
+    private(set) var applying: UUID? {
+        didSet { if applying != nil { panel.invalidateEdits() } }
+    }
     private var actionIssue: String?
     var issue: String? {
         if let actionIssue { return actionIssue }
@@ -23,7 +29,9 @@ final class SceneController {
         return "A shortcut is unavailable. Change or clear it in Manage > Shortcuts."
     }
     @ObservationIgnored private var sceneTask: Task<Void, Never>?
-    private(set) var quickSource: HoldSource?
+    private(set) var quickSource: HoldSource? {
+        didSet { if quickSource != nil { panel.invalidateEdits() } }
+    }
     private(set) var locked = false
     var overlay: Bool {
         didSet {
@@ -111,7 +119,10 @@ final class SceneController {
     }
 
     func setLocked(_ value: Bool) {
-        if value { lockRevision += 1 }
+        if value {
+            lockRevision += 1
+            panel.invalidateEdits()
+        }
         locked = value
         if value {
             sceneTask?.cancel()
@@ -323,12 +334,15 @@ final class SceneController {
             let host = NSHostingController(rootView: root)
             host.sizingOptions = [.minSize]
             let window = NSWindow(contentViewController: host)
-            window.title = "Manage Muffle"
+            window.title = "Muffle Settings"
+            window.backgroundColor = Theme.nsGround
+            window.titlebarAppearsTransparent = true
+            window.titlebarSeparatorStyle = .none
             window.appearance = NSAppearance(named: .darkAqua)
             window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
             window.isReleasedWhenClosed = false
             let available = NSScreen.main?.visibleFrame.height ?? 540
-            window.setContentSize(NSSize(width: 510, height: min(470, max(360, available - 70))))
+            window.setContentSize(NSSize(width: 560, height: min(470, max(360, available - 70))))
             window.center()
             manageWindow = window
         }

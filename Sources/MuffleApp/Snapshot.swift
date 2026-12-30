@@ -2,7 +2,7 @@ import AppKit
 import MuffleLink
 import MuffleWire
 
-/// `MuffleApp --snapshot <file.png> [ambient|disconnected|xm5|wfxm5|ult|unsupported]` renders the real panel with sample data
+/// `MuffleApp --snapshot <file.png> [variant]` renders the real panel with sample data
 /// and exits. Used for the README image and for checking the layout without headphones.
 @MainActor
 enum Snapshot {
@@ -19,7 +19,7 @@ enum Snapshot {
         guard arguments[flag] == "--snapshot", values.count <= 2, let path = values.first,
               !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !path.hasPrefix("-") else { return .invalid }
         let variant = values.dropFirst().first ?? "default"
-        guard ["default", "ambient", "disconnected", "xm5", "wfxm5", "ult", "unsupported"].contains(variant) else { return .invalid }
+        guard ["default", "ambient", "disconnected", "xm5", "wfxm5", "ult", "unsupported", "warning", "critical"].contains(variant) else { return .invalid }
         return .image(path, variant)
     }
 
@@ -52,18 +52,18 @@ enum Snapshot {
         controls.start()
         if mode == .demo {
             let size = PanelSize()
-            let vc = NativePanelViewController(size: size, model: model, loginItem: .offline(), controller: controls)
+            let vc = CremaWindowController(size: size, loginItem: .offline(), controller: controls)
             _ = vc.view
-            let window = NSWindow(contentViewController: vc)
+            let window = PanelWindow(contentViewController: vc)
             window.title = "Muffle · Offline demo"
-            window.styleMask = [.titled, .closable, .fullSizeContentView]
+            window.styleMask = [.borderless]
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.titlebarSeparatorStyle = .none
             window.backgroundColor = Theme.nsGround
             window.isReleasedWhenClosed = false
             window.appearance = NSAppearance(named: .darkAqua)
-            window.setContentSize(NSSize(width: 320, height: vc.fittedWindowHeight))
+            window.setContentSize(NSSize(width: 398, height: vc.fittedWindowHeight))
             vc.prepareForDisplay()
             window.center()
             window.makeKeyAndOrderFront(nil)
@@ -77,8 +77,8 @@ enum Snapshot {
         guard case .image(let path, _) = mode else { exit(1) }
         let size = PanelSize()
         size.available = 2000
-        let vc = NativePanelViewController(size: size, model: model, loginItem: .offline(),
-                                           showUpdatesButton: true, controller: controls)
+        let vc = CremaWindowController(size: size, loginItem: .offline(),
+                                           controller: controls, snapshot: true)
         let panelSize = vc.layoutForSnapshot()
         let contentView = vc.snapshotContentView
         contentView.removeFromSuperview()
@@ -161,7 +161,12 @@ final class SampleHeadset: HeadsetControl {
             }
             return
         }
-        state.battery = Battery(percent: 62, charging: false)
+        let percent = switch variant {
+        case "warning": 30
+        case "critical": 15
+        default: 62
+        }
+        state.battery = Battery(percent: percent, charging: false)
         state.codec = .aac
         state.firmware = "3.1.5"
         state.noise = variant == "ambient"

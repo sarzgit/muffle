@@ -407,6 +407,20 @@ final class ListeningMetrics {
         recomputePublishedState()
     }
 
+    /// Called only by the visible panel. Never mark a different or previously selected headset.
+    func claimCalibrationNotice(for deviceID: String) -> Bool {
+        guard !stopped, !isSampleMode, !isSleeping, connectedDeviceID == deviceID,
+              let index = indexFile.devices.firstIndex(where: { $0.id == deviceID }),
+              indexFile.devices[index].calibrationNoticeShown != true,
+              evaluateBattery(for: deviceID).phase == .complete else { return false }
+        var updated = indexFile
+        updated.devices[index].calibrationNoticeShown = true
+        guard persistIndex(updated) else { return false }
+        indexFile = updated
+        devices = updated.devices
+        return true
+    }
+
     func setBatteryEnabled(_ enabled: Bool, for deviceID: String) {
         guard let idx = indexFile.devices.firstIndex(where: { $0.id == deviceID }) else { return }
         guard indexFile.devices[idx].batteryEnabled != enabled else { return }
@@ -975,12 +989,15 @@ final class ListeningMetrics {
         if let error = result.errors.first { storageError = error }
     }
 
-    private func persistIndex() {
-        guard let store, !isSampleMode, !protectedFromOverwrite.contains(.index) else { return }
+    @discardableResult
+    private func persistIndex(_ candidate: MetricsIndexFile? = nil) -> Bool {
+        guard let store, !isSampleMode, !protectedFromOverwrite.contains(.index) else { return false }
         do {
-            try store.saveIndex(indexFile)
+            try store.saveIndex(candidate ?? indexFile)
+            return true
         } catch {
             storageError = store.lastError ?? error.localizedDescription
+            return false
         }
     }
 

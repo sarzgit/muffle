@@ -3,11 +3,12 @@
 # build/Muffle-<version>.dmg, holding Muffle.app and a shortcut to Applications to drag it onto.
 #
 # Release order:
-# 1. Push the release commit to main and wait until CI is green on that exact commit.
-# 2. Run this script to build, sign, notarize, and package the universal DMG.
-# 3. Publish the GitHub release on that tested commit with the DMG attached.
-# 4. Commit and push the updated appcast.xml, then update the Homebrew tap with the matching
-#    version and SHA-256.
+# 1. Wait until CI is green on the exact release commit on main.
+# 2. Reuse an already tested, signed and notarized DMG only after verifying its inputs
+#    against that commit and rechecking its digest and signatures. Otherwise use this
+#    script for a fresh release and retest the new image and its update path.
+# 3. Publish the GitHub release on that tested commit and verify the public download.
+# 4. Publish the matching signed appcast.xml, then update the Homebrew version and SHA-256.
 # Give each release time to settle before cutting another one unless fixing an urgent bug.
 #
 # When the app is Developer ID signed, the app and then the disk image are notarized and stapled.
@@ -54,7 +55,15 @@ if [ -n "$identity" ]; then
     ditto -c -k --keepParent "$app" "$upload"
     notarize "$upload"
     rm -f "$upload"
-    xcrun stapler staple "$app"
+    # The ticket is added after signing. Other accounts must be able to read it.
+    (umask 022; xcrun stapler staple "$app")
+    ticket="$app/Contents/CodeResources"
+    if [ ! -f "$ticket" ] || [ -L "$ticket" ]; then
+        echo "Missing or invalid stapled app ticket." >&2
+        exit 1
+    fi
+    chmod 0644 "$ticket"
+    xcrun stapler validate "$app"
     spctl --assess --type execute --verbose=2 "$app"
 else
     echo "Not Developer ID signed: skipping notarization"
@@ -73,7 +82,8 @@ else
     temp=$(mktemp -d)
     trap 'rm -rf "$temp"' EXIT
     staging="$temp/Muffle"
-    mkdir -p "$staging"
+    # Only the image root is shared. mktemp keeps its parent private.
+    mkdir -m 0755 "$staging"
     ditto "$app" "$staging/Muffle.app"
     ln -s /Applications "$staging/Applications"
     hdiutil create -volname "Muffle" -srcfolder "$staging" -fs HFS+ -format UDZO -ov "$dmg" >/dev/null

@@ -37,7 +37,9 @@ struct NativePanelInteractionTests {
         try #require(model.profile == .ultWear)
         let panel = makePanel(controller)
         #expect(!controller.supported) // Scenes and Quick Listen are XM6-only.
-        _ = try panel.view.button("Untested model, report support")
+        #expect(!panel.view.descendants.contains {
+            $0.accessibilityLabel() == "Untested model, report support" && !$0.isHiddenOrHasHiddenAncestor
+        })
         let ambient = try panel.view.button("Ambient sound")
         try #require(ambient.accessibilityPerformPress())
         let graph = try #require(panel.view.descendants.compactMap { $0 as? NativeEqualizerGraphView }.first)
