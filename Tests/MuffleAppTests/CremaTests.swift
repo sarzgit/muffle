@@ -1,6 +1,7 @@
 import AppKit
 import MuffleLink
 import MuffleWire
+import SceneKit
 import SwiftUI
 import Testing
 @testable import MuffleApp
@@ -236,5 +237,17 @@ struct CremaTests {
         panel.handleWindowClose()
         print("Crema hidden reopen layout ns, first then 20 warm", times)
         #expect(!window.isVisible)
+    }
+
+    @Test func sceneKitFallsBackToOpenGLWhenMetalArchitectureIsUnavailable() {
+        let fallback = HeadphoneSCNView.resolvedOptions(nil, metalSupported: false)
+        #expect(fallback?[SCNView.Option.preferredRenderingAPI.rawValue] as? UInt == SCNRenderingAPI.openGLLegacy.rawValue)
+
+        let metalDefault = HeadphoneSCNView.resolvedOptions(nil, metalSupported: true)
+        #expect(metalDefault == nil)
+
+        let explicit: [String: Any] = [SCNView.Option.preferredRenderingAPI.rawValue: SCNRenderingAPI.metal.rawValue]
+        let preserved = HeadphoneSCNView.resolvedOptions(explicit, metalSupported: false)
+        #expect(preserved?[SCNView.Option.preferredRenderingAPI.rawValue] as? UInt == SCNRenderingAPI.metal.rawValue)
     }
 }

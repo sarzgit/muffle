@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Metal
 import SceneKit
 import simd
 import SwiftUI
@@ -66,8 +67,28 @@ final class HeadphoneSCNView: SCNView {
     private var settleRateWorkItem: DispatchWorkItem?
 
     override init(frame frameRect: NSRect, options: [String: Any]? = nil) {
-        super.init(frame: frameRect, options: options)
+        super.init(frame: frameRect, options: Self.resolvedOptions(options))
         setupScene()
+    }
+
+    private static var supportsMetalSceneKit: Bool {
+        guard let device = MTLCreateSystemDefaultDevice() else { return false }
+        let selector = NSSelectorFromString("architecture")
+        guard (device as AnyObject).responds(to: selector),
+              let arch = (device as AnyObject).perform(selector)?.takeUnretainedValue() as? MTLArchitecture,
+              !arch.name.isEmpty else {
+            return false
+        }
+        return true
+    }
+
+    static func resolvedOptions(_ options: [String: Any]?, metalSupported: Bool = supportsMetalSceneKit) -> [String: Any]? {
+        if options?[SCNView.Option.preferredRenderingAPI.rawValue] != nil || metalSupported {
+            return options
+        }
+        var resolved = options ?? [:]
+        resolved[SCNView.Option.preferredRenderingAPI.rawValue] = SCNRenderingAPI.openGLLegacy.rawValue
+        return resolved
     }
 
     required init?(coder: NSCoder) {
