@@ -180,12 +180,16 @@ struct NativePanelInteractionTests {
             _ = panel.layoutForSnapshot()
             try #require(!graph.isHiddenOrHasHiddenAncestor)
         }
-        try await Task.sleep(for: .milliseconds(600))
         if invalid != nil {
+            try await Task.sleep(for: .milliseconds(600))
             #expect(headset.state.equalizer == initial)
         } else {
             var expected = initial.bands
             expected[0] -= 1
+            let commitDeadline = ContinuousClock.now + .seconds(2)
+            while headset.state.equalizer?.bands != expected, ContinuousClock.now < commitDeadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
             #expect(headset.state.equalizer?.bands == expected)
         }
     }

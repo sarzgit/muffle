@@ -161,9 +161,21 @@ private struct StaticHeadphones: View {
     let mode: XM6Mode?
     let red: Bool
 
-    var body: some View {
+    private func renderSnapshot() -> NSImage {
         let scene = HeadphoneSCNView(frame: NSRect(x: 0, y: 0, width: 264, height: 184))
         scene.configure(hardware: hardware, noiseMode: mode, active: false, bloodMoon: red)
-        return Image(nsImage: scene.snapshot()).resizable()
+        return scene.snapshot()
+    }
+
+    var body: some View {
+        if HeadphoneSCNView.supportsMetalRendering {
+            Image(nsImage: renderSnapshot()).resizable()
+        } else {
+            Image(systemName: "headphones")
+                .resizable()
+                .scaledToFit()
+                .padding(36)
+                .foregroundStyle(Color.white.opacity(0.35))
+        }
     }
 }
