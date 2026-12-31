@@ -239,7 +239,7 @@ struct CremaTests {
         #expect(!window.isVisible)
     }
 
-    @Test func sceneKitFallsBackToOpenGLWhenMetalArchitectureIsUnavailable() {
+    @Test func sceneKitFallsBackToOpenGLWhenMetalArchitectureIsUnavailable() throws {
         let fallback = HeadphoneSCNView.resolvedOptions(nil, metalSupported: false)
         #expect(fallback?[SCNView.Option.preferredRenderingAPI.rawValue] as? UInt == SCNRenderingAPI.openGLLegacy.rawValue)
 
@@ -249,5 +249,20 @@ struct CremaTests {
         let explicit: [String: Any] = [SCNView.Option.preferredRenderingAPI.rawValue: SCNRenderingAPI.metal.rawValue]
         let preserved = HeadphoneSCNView.resolvedOptions(explicit, metalSupported: false)
         #expect(preserved?[SCNView.Option.preferredRenderingAPI.rawValue] as? UInt == SCNRenderingAPI.metal.rawValue)
+
+        // CoreGraphics terrain fallback renders cleanly without SwiftUI Canvas / MTLLoader.
+        let host = NSHostingView(rootView: EqualizerTerrainCanvas(
+            gains: [6, 4, 2, 0, -2, -1, 1, 3, 2, 0],
+            palette: PanelTheme.crema.palette,
+            activeBand: 2,
+            hotBand: 0,
+            limit: 6,
+            useMetal: false
+        ))
+        host.frame = NSRect(x: 0, y: 0, width: 220, height: 76)
+        host.layoutSubtreeIfNeeded()
+        let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        #expect(rep.pixelsWide >= 220 && rep.pixelsHigh >= 76)
     }
 }

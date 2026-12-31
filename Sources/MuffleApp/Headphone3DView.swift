@@ -71,7 +71,7 @@ final class HeadphoneSCNView: SCNView {
         setupScene()
     }
 
-    private static var supportsMetalSceneKit: Bool {
+    static var supportsMetalRendering: Bool {
         guard let device = MTLCreateSystemDefaultDevice() else { return false }
         let selector = NSSelectorFromString("architecture")
         guard (device as AnyObject).responds(to: selector),
@@ -82,7 +82,7 @@ final class HeadphoneSCNView: SCNView {
         return true
     }
 
-    static func resolvedOptions(_ options: [String: Any]?, metalSupported: Bool = supportsMetalSceneKit) -> [String: Any]? {
+    static func resolvedOptions(_ options: [String: Any]?, metalSupported: Bool = supportsMetalRendering) -> [String: Any]? {
         if options?[SCNView.Option.preferredRenderingAPI.rawValue] != nil || metalSupported {
             return options
         }

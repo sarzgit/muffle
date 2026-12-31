@@ -154,7 +154,8 @@ struct DripFrame: View {
     }
 
     var body: some View {
-        Canvas { context, size in
+        if HeadphoneSCNView.supportsMetalRendering {
+            Canvas { context, size in
             let mid = size.width / 2 + 18
             guard elapsed > 0 else { return }
             let settled = elapsed >= Self.fullTime
@@ -340,7 +341,8 @@ struct DripFrame: View {
             }
             spill(x: leftGap, impactX: hit, time: leftTime, age: age)
             spill(x: rightGap, impactX: mid + 86, time: rightTime, age: age - stagger)
+            }
+            .clipped()
         }
-        .clipped()
     }
 }
