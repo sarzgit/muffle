@@ -73,10 +73,16 @@ final class HeadphoneSCNView: SCNView {
 
     static var supportsMetalRendering: Bool {
         guard let device = MTLCreateSystemDefaultDevice() else { return false }
-        let selector = NSSelectorFromString("architecture")
-        guard (device as AnyObject).responds(to: selector),
-              let arch = (device as AnyObject).perform(selector)?.takeUnretainedValue() as? MTLArchitecture,
+        if device.name.localizedCaseInsensitiveContains("paravirtual") { return false }
+        let archSelector = NSSelectorFromString("architecture")
+        guard (device as AnyObject).responds(to: archSelector),
+              let arch = (device as AnyObject).perform(archSelector)?.takeUnretainedValue() as? MTLArchitecture,
               !arch.name.isEmpty else {
+            return false
+        }
+        let targetSelector = NSSelectorFromString("targetDeviceArchitecture")
+        if (device as AnyObject).responds(to: targetSelector),
+           (device as AnyObject).perform(targetSelector) == nil {
             return false
         }
         return true
