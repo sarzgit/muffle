@@ -9,16 +9,27 @@ import simd
 @testable import MuffleLink
 
 private final class Stage5InertAdapter: RFCOMMChannelAdapter {
-    var onWriteAsync: ((UnsafeMutableRawPointer, UInt16, UnsafeMutableRawPointer) -> Int32)?
+    private weak var engine: SessionEngine?
+    var onWrite: (([UInt8]) -> Void)?
+
+    init(engine: SessionEngine) {
+        self.engine = engine
+    }
 
     func writeAsync(_ ptr: UnsafeMutableRawPointer, length: UInt16, refcon: UnsafeMutableRawPointer) -> Int32 {
-        onWriteAsync?(ptr, length, refcon) ?? 0
+        // Seed reports also generate automatic ACKs before the test installs its observer.
+        let bytes = Array(UnsafeRawBufferPointer(start: ptr, count: Int(length)))
+        engine?.writeCompleted(token: UInt(bitPattern: refcon), status: 0)
+        onWrite?(bytes)
+        return 0
     }
 
     @discardableResult
     func closeChannel() -> Int32 { 0 }
 
-    func detachAndRelease(uncompletedTokens: [UInt]) {}
+    func detachAndRelease(uncompletedTokens: [UInt]) {
+        #expect(uncompletedTokens.isEmpty)
+    }
 }
 
 @MainActor
@@ -795,8 +806,8 @@ struct Stage5HostAndReleaseTests {
         ]
 
         for tc in invalidCases {
-            let adapter = Stage5InertAdapter()
             let engine = SessionEngine(profile: .wh1000xm6, logFrames: false)
+            let adapter = Stage5InertAdapter(engine: engine)
             engine.attachChannel(adapter)
             defer { engine.finish(.disconnected, allowDetach: true) }
 
@@ -811,6 +822,7 @@ struct Stage5HostAndReleaseTests {
                 engine.received([0x3E, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x02, 0x23, 0x00, 0xFF, 0x3C])
             }
 
+            #expect(engine.pendingWrites.inFlightCount == 0, "Outstanding seed ACK for \(tc.name)")
             let control = Stage5EngineBackedControl(engine: engine)
             let model = HeadsetModel(opener: { control })
             let controls = SceneController(model: model, sample: true)
@@ -821,10 +833,8 @@ struct Stage5HostAndReleaseTests {
 
             var noiseSetters: [[UInt8]] = []
             var noiseConfirms = 0
-            adapter.onWriteAsync = { [weak engine] ptr, len, refcon in
-                let bytes = Array(UnsafeRawBufferPointer(start: ptr, count: Int(len)))
-                engine?.writeCompleted(token: UInt(bitPattern: refcon), status: 0)
-                guard let dec = stage5DecodeOutgoing(bytes), dec.dataType == 0x0C else { return 0 }
+            adapter.onWrite = { [weak engine] bytes in
+                guard let dec = stage5DecodeOutgoing(bytes), dec.dataType == 0x0C else { return }
                 let ack = stage5RawFrame(dataType: 0x01, sequence: 1 - dec.seq, body: [])
                 if dec.body.first == 0x68 {
                     noiseSetters.append(dec.body)
@@ -833,7 +843,6 @@ struct Stage5HostAndReleaseTests {
                     noiseConfirms += 1
                     engine?.received(ack)
                 }
-                return 0
             }
 
             // BloodUI Msg.ToggleVoice sends modeCode=2, voice=1, inheritsLevel=2 -> MUST fail closed with 0 setters and 0 confirm reads.
@@ -851,8 +860,8 @@ struct Stage5HostAndReleaseTests {
 
         // Verified XM6 Ambient report (level 15, voice 0): BloodUI Voice toggle (inheritsLevel=2) submits exact
         // verified Voice toggle preserving level 15 even if caller supplies a different level argument.
-        let adapter = Stage5InertAdapter()
         let engine = SessionEngine(profile: .wh1000xm6, logFrames: false)
+        let adapter = Stage5InertAdapter(engine: engine)
         engine.attachChannel(adapter)
         defer { engine.finish(.disconnected, allowDetach: true) }
 
@@ -860,6 +869,7 @@ struct Stage5HostAndReleaseTests {
         engine.received(stage5RawFrame(dataType: 0x0C, sequence: rxSeq, body: [0x67, 0x19, 0x01, 0x01, 0x01, 0x00, 0x0F, 0x00, 0x00]))
         rxSeq = 1 - rxSeq
 
+        #expect(engine.pendingWrites.inFlightCount == 0)
         let control = Stage5EngineBackedControl(engine: engine)
         let model = HeadsetModel(opener: { control })
         let controls = SceneController(model: model, sample: true)
@@ -869,10 +879,8 @@ struct Stage5HostAndReleaseTests {
         try await settled { model.isConnected && model.liveNoise == NoiseControl(mode: .ambient, focusOnVoice: false, ambientLevel: 15) }
 
         var noiseSetters: [[UInt8]] = []
-        adapter.onWriteAsync = { [weak engine] ptr, len, refcon in
-            let bytes = Array(UnsafeRawBufferPointer(start: ptr, count: Int(len)))
-            engine?.writeCompleted(token: UInt(bitPattern: refcon), status: 0)
-            guard let dec = stage5DecodeOutgoing(bytes), dec.dataType == 0x0C else { return 0 }
+        adapter.onWrite = { [weak engine] bytes in
+            guard let dec = stage5DecodeOutgoing(bytes), dec.dataType == 0x0C else { return }
             let ack = stage5RawFrame(dataType: 0x01, sequence: 1 - dec.seq, body: [])
             if dec.body.first == 0x68 {
                 noiseSetters.append(dec.body)
@@ -882,7 +890,6 @@ struct Stage5HostAndReleaseTests {
                 rxSeq = 1 - rxSeq
                 engine?.received(ack + rep)
             }
-            return 0
         }
 
         host.setNoise(modeCode: 2, level: 3, voice: 1, inheritsLevel: 2, expectedEpoch: host.currentControlEpoch)
