@@ -611,7 +611,7 @@ package final class SessionEngine {
 
     // MARK: - Serialized Direct Setters (atomic ownership handoff; A2-S2-04, N2-S2-01, A3-S2-05)
 
-    private func withSerializedSetter<T>(_ body: () async throws -> T) async throws -> T {
+    private func withSerializedSetter(_ body: @MainActor () async throws -> Void) async throws {
         if closed { throw HeadsetError.disconnected }
         guard !control.reserved else { throw ActionFailure.busy }
         if activeSetter {
@@ -631,9 +631,8 @@ package final class SessionEngine {
         }
 
         do {
-            let result = try await body()
+            try await body()
             releaseSetterOwnership(failedWith: nil)
-            return result
         } catch {
             releaseSetterOwnership(failedWith: error)
             throw error
