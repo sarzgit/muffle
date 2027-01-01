@@ -1,3 +1,5 @@
+import BloodBridge
+import BloodMuffle
 import Foundation
 @preconcurrency import IOBluetooth
 import MuffleWire
@@ -45,7 +47,7 @@ public enum HeadsetError: Error, Equatable, Sendable, CustomStringConvertible {
         case .noHeadphones: return "No connected headphones with the control service. Connect them for audio first."
         case .bluetoothDenied:
             return "Bluetooth access is off for Muffle. Turn it on in System Settings > Privacy & Security > Bluetooth."
-        case .lockUnavailable: return "Could not access Muffle’s control lock in Application Support."
+        case .lockUnavailable: return "Could not access Muffle's control lock in Application Support."
         case .busy: return "Another Muffle process (app or CLI) is already talking to the headphones."
         case .openFailed(let code):
             return String(format: "Couldn't open the control channel (0x%08X). Close other headphone apps "
@@ -62,57 +64,644 @@ public enum HeadsetError: Error, Equatable, Sendable, CustomStringConvertible {
     }
 }
 
-/// One open control channel: RFCOMM bytes in and out, driven by a `Conversation`.
+/// Bridges `IOBluetoothRFCOMMChannel` + `SessionChannelDelegate` into `SessionEngine`'s `RFCOMMChannelAdapter`.
+@MainActor
+private final class LiveRFCOMMChannelAdapter: RFCOMMChannelAdapter {
+    let channelDelegate: SessionChannelDelegate
+    init(channelDelegate: SessionChannelDelegate) {
+        self.channelDelegate = channelDelegate
+    }
+    func writeAsync(_ ptr: UnsafeMutableRawPointer, length: UInt16, refcon: UnsafeMutableRawPointer) -> Int32 {
+        guard let channel = channelDelegate.channel else { return kIOReturnNotOpen }
+        return channel.writeAsync(ptr, length: length, refcon: refcon)
+    }
+    @discardableResult
+    func closeChannel() -> Int32 {
+        guard let channel = channelDelegate.channel else { return kIOReturnNotOpen }
+        return channel.close()
+    }
+    func detachAndRelease(uncompletedTokens: [UInt]) {
+        channelDelegate.detach(uncompletedTokens: uncompletedTokens)
+    }
+}
+
+/// Main-actor owner interface driven by `SessionChannelDelegate` (implemented by `HeadsetSession`
+/// in production and test harnesses for deterministic off-main delivery verification).
+@MainActor
+package protocol SessionChannelOwner: AnyObject {
+    func handleChannelEvents(_ events: [SessionTransportEvent])
+}
+
+/// Stable, non-expiring `IOBluetoothRFCOMMChannelDelegate` backed by `StableChannelRelay` (A5-S2-05).
+/// Installed once at `openRFCOMMChannelAsync` and strongly retained in `StableChannelRelay` until
+/// the channel is closed AND all in-flight async write buffers have completed, eliminating any
+/// unretained-delegate dangling race across off-main `HeadsetSession.deinit`.
+///
+/// All four IOBluetooth delegate callbacks enter a single lock-protected FIFO (`eventLock`) and
+/// stay intact across `.openComplete` (never splitting the batch). Off-main data callbacks reserve
+/// an ordered FIFO slot before copying payload bytes and drains only advance across contiguous
+/// published entries (preserving exact arrival order across overlapping callbacks). Write
+/// completions establish ownership at admission and deduplicate across both delegate and engine
+/// queues until consumption, while pulled events retain the owner and atomically reconcile
+/// mid-teardown orphan transitions (A-S5-58, A-S5-60, A-S5-61, A-S5-62, A-S5-63, A-S5-64, A-S5-66, A-S5-67).
+package final class SessionChannelDelegate: NSObject, IOBluetoothRFCOMMChannelDelegate, StableChannelTarget, SessionExternalEventGate, @unchecked Sendable {
+    package typealias MainScheduler = @Sendable (@escaping @MainActor @Sendable () -> Void) -> Void
+
+    private enum QueuedEventEntry {
+        case pendingData(id: UInt64)
+        case ready(SessionTransportEvent)
+    }
+
+    private struct EventQueueState {
+        var entries: [QueuedEventEntry] = []
+        var nextPendingDataID: UInt64 = 1
+        var drainScheduled = false
+        var detached = false
+        var admissionEpoch: UInt64 = 0
+        /// Number of main-thread or off-main `rfcommChannelData` invocations that have reserved an
+        /// ordered slot before copying payload bytes and have not yet published their payload
+        /// (A-S5-58, A-S5-66, A-S5-69, A-S5-70).
+        var pendingDataCount = 0
+        /// Active tokens whose first write completion has already been admitted into the FIFO (still
+        /// sitting in `entries` OR already pulled into `SessionEngine.pendingTransportEvents`).
+        /// Pruned against `writeTokenOwnership` under `eventLock` (bounded by `maxInFlight <= 32`)
+        /// so cross-queue duplicate failures never disrupt a healthy session (A-S5-64, N-S5-17-01).
+        var admittedWriteTokens: Set<UInt> = []
+        var writeTokenOwnership: (@Sendable (UInt) -> PendingChannelWrites.WriteTokenOwnership)?
+        var beforePublishOffMainDataForTest: (@Sendable () -> Void)?
+        var beforePublishOffMainDataSlotForTest: (@Sendable (UInt64) -> Void)?
+        var inSyncWriteSubmission = false
+        var offMainRaceError: HeadsetError?
+    }
+
+    package let relay = StableChannelRelay()
+    let lock = ChannelLock()
+    nonisolated(unsafe) package weak var session: (any SessionChannelOwner)?
+    nonisolated(unsafe) var channel: IOBluetoothRFCOMMChannel?
+    /// Thread-safe ownership predicate wired to `PendingChannelWrites.tokenOwnership` so unowned
+    /// future tokens, cross-session tokens, and duplicate failures are dropped at admission while
+    /// mid-teardown detached tokens reconcile atomically on the relay (A2-S2-10, A-S5-63, A-S5-64, A-S5-67).
+    nonisolated package var writeTokenOwnership: (@Sendable (UInt) -> PendingChannelWrites.WriteTokenOwnership)? {
+        get { eventLock.withLock { $0.writeTokenOwnership } }
+        set { eventLock.withLock { $0.writeTokenOwnership = newValue } }
+    }
+    /// Deterministic test barrier invoked on off-main threads after reserving an ordered slot and
+    /// copying bytes, before publishing into `eventLock.entries` (A-S5-58).
+    nonisolated package var beforePublishOffMainDataForTest: (@Sendable () -> Void)? {
+        get { eventLock.withLock { $0.beforePublishOffMainDataForTest } }
+        set { eventLock.withLock { $0.beforePublishOffMainDataForTest = newValue } }
+    }
+    /// Deterministic per-slot test barrier passing the monotonic reserved slot ID (`1, 2, ...`) so
+    /// tests can hold overlapping off-main callbacks deterministically (A-S5-66).
+    nonisolated package var beforePublishOffMainDataSlotForTest: (@Sendable (UInt64) -> Void)? {
+        get { eventLock.withLock { $0.beforePublishOffMainDataSlotForTest } }
+        set { eventLock.withLock { $0.beforePublishOffMainDataSlotForTest = newValue } }
+    }
+    private let eventLock = OSAllocatedUnfairLock<EventQueueState>(initialState: EventQueueState())
+    private let scheduleOffMain: MainScheduler
+
+    nonisolated private static func defaultScheduleOffMain(_ work: @escaping @MainActor @Sendable () -> Void) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated(work)
+        }
+    }
+
+    package init(scheduleOffMain: @escaping MainScheduler = SessionChannelDelegate.defaultScheduleOffMain) {
+        self.scheduleOffMain = scheduleOffMain
+        super.init()
+    }
+
+    @MainActor
+    package func attachToActiveLifecycle() {
+        relay.attach(target: self, retaining: self)
+    }
+
+    nonisolated package func detach(uncompletedTokens: [UInt], channelAlreadyClosed: Bool = false) {
+        // Mark detached and discard stale buffered/pending data immediately while retaining queued
+        // writeComplete / openComplete / closed events so detached relay reconciliation drains cleanly.
+        let shouldSchedule = eventLock.withLock { state -> Bool in
+            state.detached = true
+            state.admittedWriteTokens.removeAll()
+            state.entries.removeAll { entry in
+                switch entry {
+                case .pendingData, .ready(.data): return true
+                case .ready: return false
+                }
+            }
+            state.admissionEpoch &+= 1
+            if !state.drainScheduled, case .ready = state.entries.first {
+                state.drainScheduled = true
+                return true
+            }
+            return false
+        }
+        relay.beginDetachedDrain(
+            uncompletedTokens: uncompletedTokens,
+            channelAlreadyClosed: channelAlreadyClosed
+        )
+        if shouldSchedule {
+            scheduleOffMain {
+                self.drainEventsOnMain(fromScheduledDrain: true)
+            }
+        }
+    }
+
+    nonisolated private func pruneAdmittedWriteTokens(_ state: inout EventQueueState) {
+        guard !state.admittedWriteTokens.isEmpty else { return }
+        guard let ownershipFn = state.writeTokenOwnership else {
+            state.admittedWriteTokens.removeAll()
+            return
+        }
+        state.admittedWriteTokens = state.admittedWriteTokens.filter { ownershipFn($0) == .active }
+    }
+
+    nonisolated private func drainContiguousReadyPrefix(_ state: inout EventQueueState) -> [SessionTransportEvent] {
+        var readyCount = 0
+        while readyCount < state.entries.count {
+            if case .ready = state.entries[readyCount] {
+                readyCount += 1
+            } else {
+                break
+            }
+        }
+        guard readyCount > 0 else { return [] }
+        var out: [SessionTransportEvent] = []
+        out.reserveCapacity(readyCount)
+        for i in 0..<readyCount {
+            if case .ready(let ev) = state.entries[i] {
+                out.append(ev)
+            }
+        }
+        state.entries.removeFirst(readyCount)
+        return out
+    }
+
+    nonisolated private func hasOwnedTerminalEvent(in state: EventQueueState) -> Bool {
+        var consumedTokens: Set<UInt> = []
+        for entry in state.entries {
+            guard case .ready(let event) = entry else { continue }
+            switch event {
+            case .channelClosed:
+                return true
+            case .writeComplete(let token, let status):
+                guard token != 0, !consumedTokens.contains(token) else { continue }
+                guard (state.writeTokenOwnership?(token) ?? .unowned) == .active else { continue }
+                consumedTokens.insert(token)
+                if status != 0 { return true }
+            case .data, .openComplete:
+                break
+            }
+        }
+        return false
+    }
+
+    // MARK: - SessionExternalEventGate (A-S5-58, A-S5-61, A-S5-62, A-S5-63, A-S5-64, A-S5-66, A-S5-67)
+
+    @MainActor
+    package var hasPendingTerminalEvent: Bool {
+        if relay.isDetached { return true }
+        return eventLock.withLock { state in
+            state.detached || hasOwnedTerminalEvent(in: state)
+        }
+    }
+
+    @MainActor
+    package var hasPendingAdmittedData: Bool {
+        eventLock.withLock { state in
+            guard !state.detached else { return false }
+            if state.pendingDataCount > 0 { return true }
+            return state.entries.contains { entry in
+                switch entry {
+                case .pendingData, .ready(.data): return true
+                case .ready: return false
+                }
+            }
+        }
+    }
+
+    @MainActor
+    package func consumeRelayLifecycleBeforeEngine(_ event: SessionTransportEvent) -> Bool {
+        switch event {
+        case .data:
+            return relay.isDetached
+        case .openComplete(let error):
+            guard relay.isDetached else { return false }
+            handleDetachedOpenCompleteOnMain(error)
+            return true
+        case .writeComplete(let token, _):
+            let (detachedNow, _) = relay.handleWriteComplete(token: token)
+            if detachedNow { return true }
+            if (writeTokenOwnership?(token) ?? .unowned) == .detachedFromInstance {
+                // Active slot transferred into orphan storage on this instance during teardown
+                // before `beginDetachedDrain` published `detached = true`: reconcile atomically
+                // on the relay so the token is never orphaned or stranded (A-S5-63, A-S5-67).
+                _ = relay.recordWriteCompleteDuringOwnerDeinit(token: token)
+                return true
+            }
+            return false
+        case .channelClosed:
+            // Latch `relay.channelClosed = true` across attached->detached transitions (A6-S2-04);
+            // returns `true` iff already detached (handled exclusively by the relay).
+            return relay.handleChannelClosedOnMain()
+        }
+    }
+
+    @MainActor
+    package func reconcileDetachedWriteCompletion(token: UInt) {
+        let (detachedNow, _) = relay.handleWriteComplete(token: token)
+        if !detachedNow {
+            _ = relay.recordWriteCompleteDuringOwnerDeinit(token: token)
+        }
+    }
+
+    @MainActor
+    private func handleDetachedOpenCompleteOnMain(_ error: IOReturn) {
+        if error == kIOReturnSuccess {
+            let rc = channel?.close() ?? kIOReturnNotOpen
+            if rc == kIOReturnSuccess || rc == kIOReturnNotOpen {
+                _ = relay.handleChannelClosedOnMain()
+            }
+        } else {
+            _ = relay.handleChannelClosedOnMain()
+        }
+    }
+
+    @MainActor
+    private func reconcileWithoutOwnerOnMain(_ events: [SessionTransportEvent]) {
+        for event in events {
+            switch event {
+            case .data:
+                break
+            case .openComplete(let error):
+                if relay.isDetached {
+                    handleDetachedOpenCompleteOnMain(error)
+                }
+            case .writeComplete(let token, _):
+                let (detachedNow, _) = relay.handleWriteComplete(token: token)
+                if !detachedNow {
+                    // Owner's weak reference zeroed during off-main teardown before `beginDetachedDrain`
+                    // published `detached = true`: atomically reconcile on the relay (A6-S2-03, N6-S2-01, A-S5-63).
+                    _ = relay.recordWriteCompleteDuringOwnerDeinit(token: token)
+                }
+            case .channelClosed:
+                _ = relay.handleChannelClosedOnMain()
+            }
+        }
+    }
+
+    @MainActor
+    package func pullPendingTransportEvents() -> (events: [SessionTransportEvent], admissionEpoch: UInt64, ownerRetain: AnyObject?) {
+        // Capture strong owner reference ONCE before pulling and return it so the caller can
+        // keep the owner alive across pulled-event consumption (A-S5-63, A-S5-66).
+        let strongOwner = session
+        let (drained, epoch) = eventLock.withLock { state -> ([SessionTransportEvent], UInt64) in
+            let ready = drainContiguousReadyPrefix(&state)
+            return (ready, state.admissionEpoch)
+        }
+        guard !drained.isEmpty else { return ([], epoch, nil) }
+        if strongOwner == nil || relay.isDetached {
+            reconcileWithoutOwnerOnMain(drained)
+            return ([], epoch, nil)
+        }
+        return (drained, epoch, strongOwner)
+    }
+
+    @MainActor
+    package func beginRequestSubmission(expectedEpoch: UInt64) -> HeadsetError? {
+        if relay.isDetached { return .disconnected }
+        return eventLock.withLock { state in
+            if state.detached || hasOwnedTerminalEvent(in: state) {
+                return .disconnected
+            }
+            let hasData = state.entries.contains { entry in
+                switch entry {
+                case .pendingData, .ready(.data): return true
+                case .ready: return false
+                }
+            }
+            if state.pendingDataCount > 0 || hasData || state.admissionEpoch != expectedEpoch {
+                return .notConfirmed
+            }
+            state.inSyncWriteSubmission = true
+            state.offMainRaceError = nil
+            return nil
+        }
+    }
+
+    @MainActor
+    package func endRequestSubmission() -> HeadsetError? {
+        eventLock.withLock { state in
+            state.inSyncWriteSubmission = false
+            let err = state.offMainRaceError
+            state.offMainRaceError = nil
+            return err
+        }
+    }
+
+    @MainActor
+    private func drainEventsOnMain(fromScheduledDrain: Bool) {
+        // Retain strong owner reference across the entire collection + delivery (A-S5-63).
+        let strongOwner = session
+        let drained = eventLock.withLock { state -> [SessionTransportEvent] in
+            if fromScheduledDrain {
+                state.drainScheduled = false
+            }
+            return drainContiguousReadyPrefix(&state)
+        }
+        guard !drained.isEmpty else { return }
+        if let strongOwner, !relay.isDetached {
+            // Deliver the ENTIRE intact FIFO batch (including `.openComplete`) without splitting (A-S5-61).
+            strongOwner.handleChannelEvents(drained)
+        } else {
+            reconcileWithoutOwnerOnMain(drained)
+        }
+    }
+
+    nonisolated private func enqueueDelegateEvent(
+        _ event: SessionTransportEvent,
+        bumpsAdmissionEpoch: Bool,
+        offMainRaceError: HeadsetError?
+    ) {
+        if Thread.isMainThread {
+            let hasReadyPrefix = eventLock.withLock { state -> Bool in
+                state.entries.append(.ready(event))
+                if bumpsAdmissionEpoch {
+                    state.admissionEpoch &+= 1
+                }
+                if case .ready = state.entries.first { return true }
+                return false
+            }
+            if hasReadyPrefix {
+                MainActor.assumeIsolated {
+                    self.drainEventsOnMain(fromScheduledDrain: false)
+                }
+            }
+            return
+        }
+        let shouldSchedule = eventLock.withLock { state -> Bool in
+            state.entries.append(.ready(event))
+            if bumpsAdmissionEpoch {
+                state.admissionEpoch &+= 1
+            }
+            if state.inSyncWriteSubmission, let err = offMainRaceError {
+                if err == .disconnected {
+                    state.offMainRaceError = .disconnected
+                } else if state.offMainRaceError == nil {
+                    state.offMainRaceError = err
+                }
+            }
+            if state.drainScheduled {
+                return false
+            }
+            guard case .ready = state.entries.first else {
+                return false
+            }
+            state.drainScheduled = true
+            return true
+        }
+        if shouldSchedule {
+            scheduleOffMain {
+                self.drainEventsOnMain(fromScheduledDrain: true)
+            }
+        }
+    }
+
+    @MainActor
+    package func closeStableChannel() -> Int32 {
+        guard let channel else { return kIOReturnNotOpen }
+        return channel.close()
+    }
+
+    @MainActor
+    package func clearStableDelegate() {
+        channel?.setDelegate(nil)
+        channel = nil
+        writeTokenOwnership = nil
+    }
+
+    @MainActor
+    package func releaseStableLock() {
+        lock.release()
+    }
+
+    nonisolated package func rfcommChannelData(
+        _ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int
+    ) {
+        guard !relay.isDetached, let dataPointer, dataLength > 0 else { return }
+        let onMain = Thread.isMainThread
+        // Reserve an ordered FIFO slot BEFORE copying payload bytes on BOTH main and off-main threads
+        // so mixed-thread and overlapping off-main callbacks can never reverse arrival order and a
+        // callback paused before publishing cannot appear fresh after an intervening commit
+        // (A-S5-58, A-S5-66, A-S5-69, A-S5-70).
+        let (reservedSlotID, slotHook, legacyHook) = eventLock.withLock { state -> (UInt64?, (@Sendable (UInt64) -> Void)?, (@Sendable () -> Void)?) in
+            guard !state.detached else { return (nil, nil, nil) }
+            let slotID = state.nextPendingDataID
+            state.nextPendingDataID &+= 1
+            state.entries.append(.pendingData(id: slotID))
+            state.pendingDataCount += 1
+            state.admissionEpoch &+= 1
+            if !onMain && state.inSyncWriteSubmission && state.offMainRaceError == nil {
+                state.offMainRaceError = .notConfirmed
+            }
+            return (slotID, state.beforePublishOffMainDataSlotForTest, state.beforePublishOffMainDataForTest)
+        }
+        guard let slotID = reservedSlotID else { return }
+        let bytes = Array(UnsafeRawBufferPointer(start: dataPointer, count: dataLength))
+        slotHook?(slotID)
+        if !onMain {
+            legacyHook?()
+        }
+        enum PublishAction {
+            case none
+            case drainOnMainNow
+            case scheduleOffMainDrain
+        }
+        let action: PublishAction = eventLock.withLock { state in
+            state.pendingDataCount = max(0, state.pendingDataCount - 1)
+            let idx = state.entries.firstIndex { entry in
+                if case .pendingData(let id) = entry, id == slotID { return true }
+                return false
+            }
+            if state.detached {
+                if let idx { state.entries.remove(at: idx) }
+                return .none
+            }
+            guard let idx else { return .none }
+            state.entries[idx] = .ready(.data(bytes))
+            state.admissionEpoch &+= 1
+            if !onMain && state.inSyncWriteSubmission && state.offMainRaceError == nil {
+                state.offMainRaceError = .notConfirmed
+            }
+            guard case .ready = state.entries.first else {
+                return .none
+            }
+            if onMain {
+                return .drainOnMainNow
+            }
+            if state.drainScheduled {
+                return .none
+            }
+            state.drainScheduled = true
+            return .scheduleOffMainDrain
+        }
+        switch action {
+        case .none:
+            return
+        case .drainOnMainNow:
+            MainActor.assumeIsolated {
+                self.drainEventsOnMain(fromScheduledDrain: false)
+            }
+        case .scheduleOffMainDrain:
+            scheduleOffMain {
+                self.drainEventsOnMain(fromScheduledDrain: true)
+            }
+        }
+    }
+
+    nonisolated package func rfcommChannelOpenComplete(_ rfcommChannel: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
+        enqueueDelegateEvent(.openComplete(error), bumpsAdmissionEpoch: false, offMainRaceError: nil)
+    }
+
+    nonisolated package func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
+        enqueueDelegateEvent(.channelClosed, bumpsAdmissionEpoch: true, offMainRaceError: .disconnected)
+    }
+
+    nonisolated package func rfcommChannelWriteComplete(
+        _ rfcommChannel: IOBluetoothRFCOMMChannel!, refcon: UnsafeMutableRawPointer!, status error: IOReturn
+    ) {
+        let token = refcon.map { UInt(bitPattern: $0) } ?? 0
+        let (handledAsDetached, _) = relay.handleWriteComplete(token: token)
+        if handledAsDetached { return }
+        guard token != 0 else { return }
+
+        switch writeTokenOwnership?(token) ?? .unowned {
+        case .unowned:
+            // Unallocated future token, retired token, or another session's token: drop at
+            // admission so it can never collide with a future allocation, touch another relay's
+            // orphan, or disconnect a healthy session (A2-S2-10, A-S5-64, A-S5-67).
+            return
+        case .detachedFromInstance:
+            // Genuine token already transferred to orphan storage on this instance during teardown
+            // before `beginDetachedDrain` published `detached = true`: reconcile atomically (A6-S2-03, A-S5-63, A-S5-67).
+            _ = relay.recordWriteCompleteDuringOwnerDeinit(token: token)
+            return
+        case .active:
+            break
+        }
+
+        enum EnqueueAction {
+            case ignored
+            case drainOnMainNow
+            case scheduleOffMainDrain
+            case reconcileDetached
+        }
+        let onMain = Thread.isMainThread
+        let action: EnqueueAction = eventLock.withLock { state in
+            if state.detached {
+                return .reconcileDetached
+            }
+            pruneAdmittedWriteTokens(&state)
+            if state.admittedWriteTokens.contains(token) {
+                return .ignored
+            }
+            switch state.writeTokenOwnership?(token) ?? .unowned {
+            case .unowned:
+                return .ignored
+            case .detachedFromInstance:
+                return .reconcileDetached
+            case .active:
+                break
+            }
+            state.admittedWriteTokens.insert(token)
+            state.entries.append(.ready(.writeComplete(token: token, status: error)))
+            if error != 0 {
+                state.admissionEpoch &+= 1
+                if !onMain && state.inSyncWriteSubmission {
+                    state.offMainRaceError = .disconnected
+                }
+            }
+            if onMain {
+                if case .ready = state.entries.first {
+                    return .drainOnMainNow
+                }
+                return .ignored
+            }
+            if state.drainScheduled {
+                return .ignored
+            }
+            guard case .ready = state.entries.first else {
+                return .ignored
+            }
+            state.drainScheduled = true
+            return .scheduleOffMainDrain
+        }
+        switch action {
+        case .ignored:
+            return
+        case .reconcileDetached:
+            let (detachedNow, _) = relay.handleWriteComplete(token: token)
+            if !detachedNow {
+                _ = relay.recordWriteCompleteDuringOwnerDeinit(token: token)
+            }
+        case .drainOnMainNow:
+            MainActor.assumeIsolated {
+                self.drainEventsOnMain(fromScheduledDrain: false)
+            }
+        case .scheduleOffMainDrain:
+            scheduleOffMain {
+                self.drainEventsOnMain(fromScheduledDrain: true)
+            }
+        }
+    }
+}
+
+/// One open control channel: RFCOMM bytes in and out, driven by `SessionEngine`.
 ///
 /// Everything runs on the main actor. IOBluetooth calls the delegate on the run loop of the thread
 /// that opened the channel, which is the main thread here, so callbacks, timers and requests are
 /// naturally serialized. Callback bytes are copied before the callback returns.
 @MainActor
-public final class HeadsetSession: NSObject {
-    public private(set) var state = HeadsetState()
+public final class HeadsetSession: NSObject, SessionChannelOwner {
+    public var state: HeadsetState { engine.state }
     public let deviceName: String
     public let address: String
     /// The model's command profile. `discovery` until the headphones have identified themselves.
-    public var profile: DeviceProfile { conversation.profile }
+    public var profile: DeviceProfile { engine.profile }
+    /// True iff a verified, non-malformed live raw noise observation backs `state.noise` (A8-S2-02).
+    public var hasVerifiedLiveNoise: Bool { engine.hasVerifiedLiveNoise }
+    /// Verified raw noise bytes from this connection for CLI setting inheritance (A8-S2-02).
+    public var latestRawNoiseBody: [UInt8]? { engine.latestRawNoiseBody }
 
     /// Called whenever `state` changes, from replies or notifications.
-    public var onStateChange: ((HeadsetState) -> Void)?
+    public var onStateChange: ((HeadsetState) -> Void)? {
+        get { engine.onStateChange }
+        set { engine.onStateChange = newValue }
+    }
     /// Called once when the channel closes or breaks. The session is finished after this.
-    public var onClose: ((HeadsetError) -> Void)?
+    public var onClose: ((HeadsetError) -> Void)? {
+        get { engine.onClose }
+        set { engine.onClose = newValue }
+    }
 
-    private let control = HeadsetCoordinator()
-    public var coordinator: HeadsetCoordinator? { control }
+    public var coordinator: HeadsetCoordinator? { engine.control }
 
     private let device: IOBluetoothDevice
     private let channelID: BluetoothRFCOMMChannelID
-    /// Channel, timer and lock. Released together by `finish`, or by the holder's deinit if the
-    /// session is dropped without being closed.
-    private let resources = ChannelResources()
-    private var conversation = Conversation()
-    private var waiting: [Conversation.RequestID: (Result<Packet?, Error>) -> Void] = [:]
+    /// Stable delegate owning the channel and lock across submission through final completion (A5-S2-05).
+    private let channelDelegate = SessionChannelDelegate()
+    private let channelAdapter: LiveRFCOMMChannelAdapter
+    private let engine: SessionEngine
     private var opening: CheckedContinuation<OpenOutcome, Never>?
-    private var closed = false
-    /// After a timed-out open the system may still connect. Until it confirms the channel is closed,
-    /// the session keeps the channel, its delegate role and the lock, and holds itself alive here,
-    /// then closes any late success.
     private var drainingOpen = false
     private var openInProgress = false
     private enum OpenOutcome {
-        /// A definite status returned by `openRFCOMMChannelAsync` or `rfcommChannelOpenComplete`.
         case completed(IOReturn)
-        /// Our own open timer fired before the system answered; the channel may still connect late.
         case timedOut
-        /// The open call reported success but handed back no channel handle.
         case missingChannel
     }
     private static var draining: [ObjectIdentifier: HeadsetSession] = [:]
-    /// Longest Muffle waits for that confirmation before letting go anyway.
     static let drainTimeout: Duration = .seconds(20)
-    /// After the system itself reported a failed open, a late connection is unlikely but not ruled
-    /// out (an "is not open" channel may still be opening), so the channel is still drained, briefly.
     static let failedOpenDrainTimeout: Duration = .seconds(3)
-
-    /// How long to wait for the headphones to accept the channel.
     static let openTimeout: Duration = .seconds(10)
 
     private init(device: IOBluetoothDevice, channel: BluetoothRFCOMMChannelID) {
@@ -120,30 +709,60 @@ public final class HeadsetSession: NSObject {
         self.channelID = channel
         self.deviceName = device.name ?? "Headphones"
         self.address = device.addressString ?? ""
+        self.channelAdapter = LiveRFCOMMChannelAdapter(channelDelegate: channelDelegate)
+        self.engine = SessionEngine(profile: .discovery, drainTimeout: Self.failedOpenDrainTimeout)
         super.init()
-        control.useHardwareRestorePolicy()
-        control.idle = { [weak self] in
+        let writes = self.engine.pendingWrites
+        self.channelDelegate.session = self
+        self.channelDelegate.writeTokenOwnership = { token in
+            writes.tokenOwnership(token)
+        }
+        self.engine.externalEventGate = self.channelDelegate
+        self.engine.onChannelOpenComplete = { [weak self] status in
+            self?.handleChannelOpenComplete(status: status)
+        }
+        self.engine.onBeforeChannelClosed = { [weak self] in
             guard let self else { return false }
-            return !closed && !conversation.isBroken && waiting.isEmpty && conversation.pendingCount == 0
+            if self.drainingOpen {
+                self.finishDraining()
+                return true
+            }
+            self.opened(.completed(kIOReturnNotOpen))
+            return false
         }
-        control.incompleteFrame = { [weak self] in self?.conversation.incompleteFrame ?? true }
-        control.send = { [weak self] request, completion in
-            guard let self, !closed else { return completion(.failure(HeadsetError.disconnected)) }
-            enqueue(request, completion: completion)
+        self.engine.onBeginWriteDrain = { [weak self] in
+            guard let self else { return }
+            Self.draining[ObjectIdentifier(self)] = self
         }
+        self.engine.onDrainedClose = { [weak self] in
+            guard let self else { return }
+            Self.draining[ObjectIdentifier(self)] = nil
+        }
+    }
+
+    deinit {
+        // Synchronously detach uncompleted buffers and mark the stable delegate detached BEFORE
+        // returning (zero unretained-delegate dangling window and ChannelLock releases only after
+        // channel.close() on the main actor) (A4-S2-06, A5-S2-05).
+        let orphaned = engine.pendingWrites.detachUncompletedForDeinit()
+        channelDelegate.detach(uncompletedTokens: orphaned)
+    }
+
+    /// Defense-in-depth pre-open validation: requires live `.v2` family AND exact matching channel ID.
+    package static func validatePreOpen(
+        family: HeadphoneFinder.Family,
+        expectedChannel: BluetoothRFCOMMChannelID
+    ) -> Bool {
+        guard case .v2(let liveChannel) = family else { return false }
+        return liveChannel == expectedChannel
     }
 
     /// Finds the connected headphones, opens the control channel, identifies the model and reads
     /// everything its profile allows.
-    ///
-    /// Nothing but the hello, model and firmware reads is sent until the headphones have proved they
-    /// speak the v2 protocol (an exact eight-byte hello reply) and named a model Muffle has a profile for.
     public static func open(device: IOBluetoothDevice? = nil, forPanel: Bool = false) async throws -> HeadsetSession {
         try await open(device: device, mode: forPanel ? .panel : .full)
     }
 
-    /// The CLI prints each probe reply as it arrives. Reading the full profile here would
-    /// repeat every request and swallow the first failed read before it could be diagnosed.
     package static func openForProbe() async throws -> HeadsetSession {
         try await open(device: nil, mode: .probe)
     }
@@ -157,15 +776,14 @@ public final class HeadsetSession: NSObject {
             devices.map { ($0, HeadphoneFinder.family(of: $0)) },
             name: { $0.name ?? "These headphones" }, resolve: HeadphoneFinder.resolve
         ) { device, channel in
-            // A failed open can still own the lock until its channel finishes draining.
             if !Self.draining.isEmpty { await Self.waitForDrains() }
             let session = HeadsetSession(device: device, channel: channel)
             do {
                 try await session.openChannel()
-                try await session.identify()
+                try await session.engine.identify()
                 switch mode {
-                case .full: try await session.refresh()
-                case .panel: try await session.refreshForPanel()
+                case .full: try await session.engine.refresh()
+                case .panel: try await session.engine.refreshForPanel(address: session.address)
                 case .probe: break
                 }
                 return session
@@ -176,27 +794,17 @@ public final class HeadsetSession: NSObject {
         }
     }
 
-    /// The gate stays in discovery mode through both identification reads.
-    private func identify() async throws {
-        let (helloQuery, modelQuery) = (DeviceProfile.identifySequence[0], DeviceProfile.identifySequence[1])
-        let hello = try await perform(.read(helloQuery))
-        guard let hello, Handshake.isV2Reply(hello.body) else { throw HeadsetError.handshakeFailed }
-        let reply = try await perform(.read(modelQuery))
-        guard let reply, let model = ModelName.parse(body: reply.body) else { throw HeadsetError.handshakeFailed }
-        guard let profile = DeviceProfile.profile(forModel: model) else { throw HeadsetError.notSupported(model) }
-        conversation.profile = profile
-    }
-
-    /// Opens the control channel asynchronously and waits for the headphones to accept it.
-    ///
-    /// Not `openRFCOMMChannelSync`: on macOS 27 it returns "timed out" within a millisecond when called
-    /// from Swift concurrency on the main actor, while the system goes on to connect anyway. That
-    /// channel then has no owner and blocks the headphones' only control slot until their link drops.
-    /// With the async call Muffle always holds the channel object, so a failure can close it.
     private func openChannel() async throws {
-        try resources.lock.acquire()
-        // While the open is in flight, `finish` must not release the lock: the channel handle only
-        // arrives when the call returns, and it has to be closed before anyone else may open.
+        // Bound unresolved orphan buffer retention across repeated disconnects (A3-S2-08).
+        guard !PendingChannelWrites.isOrphanStorageExhausted else {
+            throw HeadsetError.openFailed(kIOReturnNoResources)
+        }
+        // Recheck live service records AFTER waiting for drains: reject legacy devices AND stale channel IDs.
+        guard Self.validatePreOpen(family: HeadphoneFinder.family(of: device), expectedChannel: channelID) else {
+            throw HeadsetError.notSupported(deviceName)
+        }
+        try channelDelegate.lock.acquire()
+        channelDelegate.attachToActiveLifecycle()
         openInProgress = true
         defer { openInProgress = false }
 
@@ -204,46 +812,40 @@ public final class HeadsetSession: NSObject {
             try? await Task.sleep(for: Self.openTimeout)
             self?.opened(.timedOut)
         }
-        // The waiter is installed before the open starts, so callbacks delivered during the call
-        // (open complete, or closed) are never lost.
         let outcome = await withCheckedContinuation { continuation in
             opening = continuation
             var handle: IOBluetoothRFCOMMChannel?
-            let started = device.openRFCOMMChannelAsync(&handle, withChannelID: channelID, delegate: self)
-            if let handle { resources.channel = handle }
+            let started = device.openRFCOMMChannelAsync(&handle, withChannelID: channelID, delegate: channelDelegate)
+            if let handle { channelDelegate.channel = handle }
             if started != kIOReturnSuccess {
                 opened(.completed(started))
-            } else if resources.channel == nil {
+            } else if channelDelegate.channel == nil {
                 opened(.missingChannel)
-            } else if resources.channel?.isOpen() == true {
-                opened(.completed(kIOReturnSuccess))  // already open: no further notification comes
+            } else if channelDelegate.channel?.isOpen() == true {
+                opened(.completed(kIOReturnSuccess))
             }
         }
         timeout.cancel()
 
-        if closed {
-            // Closed during the open: close the handle, then release the lock.
-            resources.tearDown()
+        if engine.closed {
+            channelDelegate.detach(uncompletedTokens: [])
             throw HeadsetError.disconnected
         }
         switch outcome {
         case .missingChannel:
-            resources.tearDown()
+            channelDelegate.detach(uncompletedTokens: [])
             throw HeadsetError.channelMissing
         case .timedOut:
-            if resources.channel == nil {
-                resources.tearDown()
+            if channelDelegate.channel == nil {
+                channelDelegate.detach(uncompletedTokens: [])
             } else {
                 abandonOpen(.openFailed(kIOReturnTimeout))
             }
             throw HeadsetError.openFailed(kIOReturnTimeout)
         case .completed(let status) where status != kIOReturnSuccess:
-            if resources.channel == nil {
-                // No channel was ever created, so nothing can connect later: release the lock now.
-                resources.tearDown()
+            if channelDelegate.channel == nil {
+                channelDelegate.detach(uncompletedTokens: [])
             } else {
-                // The system reported a failure, but a channel object exists and could in principle
-                // still finish opening. Keep owning it, but only briefly, so "Try again" works soon.
                 abandonOpen(.openFailed(status), drainFor: Self.failedOpenDrainTimeout)
             }
             throw HeadsetError.openFailed(status)
@@ -251,11 +853,7 @@ public final class HeadsetSession: NSObject {
             break
         }
 
-        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.tick() }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        resources.timer = timer
+        engine.attachChannel(channelAdapter)
     }
 
     private func opened(_ outcome: OpenOutcome) {
@@ -263,24 +861,18 @@ public final class HeadsetSession: NSObject {
         opening = nil
     }
 
-    /// The open timed out or failed with a channel object in hand. Ask the channel to close but keep
-    /// owning it (and the lock) until the system confirms or `drainFor` passes, so a connection that
-    /// completes late is closed instead of stranding the slot.
     private func abandonOpen(_ reason: HeadsetError, drainFor: Duration = drainTimeout) {
-        guard !closed else { return }
-        closed = true
+        guard !engine.closed else { return }
         drainingOpen = true
         Self.draining[ObjectIdentifier(self)] = self
-        resources.channel?.close()
-        onClose?(reason)
+        engine.finish(reason, allowDetach: false)
+        _ = channelDelegate.channel?.close()
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: drainFor)
             self?.finishDraining()
         }
     }
 
-    /// Waits, at most `drainTimeout`, until every abandoned open has been closed. A process that is
-    /// about to exit calls this so a connection completing late is closed rather than left behind.
     public static func waitForDrains() async {
         let deadline = ContinuousClock.now + drainTimeout + .seconds(1)
         while !draining.isEmpty, ContinuousClock.now < deadline {
@@ -291,353 +883,109 @@ public final class HeadsetSession: NSObject {
     private func finishDraining() {
         guard drainingOpen else { return }
         drainingOpen = false
-        resources.tearDown()
+        let orphaned = engine.pendingWrites.finalizeAfterChannelClosed()
+        channelDelegate.detach(uncompletedTokens: orphaned)
         Self.draining[ObjectIdentifier(self)] = nil
     }
 
-    // MARK: - Requests
+    // MARK: - Requests and Setters (all routed through shared SessionEngine)
 
-    /// Sends one request through the queue and waits for its ACK or reply.
     @discardableResult
     public func perform(_ request: Request) async throws -> Packet? {
-        if closed { throw HeadsetError.disconnected }
-        guard !control.reserved else { throw ActionFailure.busy }
-        // Raw requests cannot bypass the live ULT mode check or write confirmation.
-        if profile == .ultWear, request.reply == nil, let opcode = request.body.first {
-            throw HeadsetError.refused(.malformedCommand(opcode))
-        }
-        return try await withCheckedThrowingContinuation { continuation in
-            enqueue(request) { continuation.resume(with: $0) }
-        }
+        try await engine.performRead(request)
     }
 
-    private func enqueue(_ request: Request, completion: @escaping HeadsetCoordinator.Completion) {
-        let (id, events) = conversation.enqueue(request, now: Self.clock())
-        waiting[id] = completion
-        run(events)
+    package func verifiedRefreshReads() throws -> [Request] {
+        try engine.verifiedRefreshReads()
     }
 
-    /// Enqueues every request into `Conversation` up front so the next frame leaves the Mac
-    /// synchronously inside the previous reply's RFCOMM callback (strictly one request in flight,
-    /// zero async hop delay between reads).
-    private func performBatch(_ requests: [Request]) async throws {
-        guard !requests.isEmpty else { return }
-        if closed { throw HeadsetError.disconnected }
-        guard !control.reserved else { throw ActionFailure.busy }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            var remaining = requests.count
-            var settled = false
-            for request in requests {
-                if closed || settled {
-                    if !settled {
-                        settled = true
-                        continuation.resume(throwing: HeadsetError.disconnected)
-                    }
-                    return
-                }
-                let (id, events) = conversation.enqueue(request, now: Self.clock())
-                waiting[id] = { result in
-                    if settled { return }
-                    switch result {
-                    case .success:
-                        remaining -= 1
-                        if remaining == 0 {
-                            settled = true
-                            continuation.resume()
-                        }
-                    case .failure(let error):
-                        settled = true
-                        continuation.resume(throwing: error)
-                    }
-                }
-                run(events)
-            }
-        }
-    }
-
-    /// Enqueues a setter and its confirmation read together so the read leaves synchronously
-    /// inside the setter's ACK callback (strictly one request in flight, zero async hop).
-    private func performWriteAndRead(_ writeBody: [UInt8], confirm readBody: [UInt8]) async throws -> Packet? {
-        if closed { throw HeadsetError.disconnected }
-        guard !control.reserved else { throw ActionFailure.busy }
-        return try await withCheckedThrowingContinuation { continuation in
-            var settled = false
-            let (writeID, writeEvents) = conversation.enqueue(.write(writeBody), now: Self.clock())
-            waiting[writeID] = { result in
-                if settled { return }
-                if case .failure(let error) = result {
-                    settled = true
-                    continuation.resume(throwing: error)
-                }
-            }
-            run(writeEvents)
-            if closed || settled { return }
-            let (readID, readEvents) = conversation.enqueue(.read(readBody), now: Self.clock())
-            waiting[readID] = { result in
-                if settled { return }
-                settled = true
-                continuation.resume(with: result)
-            }
-            run(readEvents)
-        }
-    }
-
-    /// Re-reads everything the profile covers.
-    public func refresh() async throws {
-        try await performBatch(profile.refreshReads)
-    }
-
-    /// Fast initial refresh for the menu bar panel: uses cached static EQ metadata when available
-    /// so only the live state reads block first paint, then refreshes static metadata and firmware
-    /// in the background right after the panel appears.
-    private func refreshForPanel() async throws {
-        // Only this connection's advertised presets may authorize ULT writes.
-        if profile == .ultWear { return try await refresh() }
-        let reads = profile.refreshReads
-        let needsFrequencies = reads.contains { $0.body == Equalizer.frequencyQuery }
-        let cached = StaticHeadsetCache.load(address: address, profile: profile, needsFrequencies: needsFrequencies)
-        if let cached {
-            state.equalizerCapability = cached.equalizerCapability
-            state.bandFrequencies = cached.bandFrequencies
-            state.firmware = cached.firmware
-        }
-
-        var primary: [Request] = []
-        var deferred: [Request] = []
-        for request in reads where request.body != SpeakToChat.query {
-            let metadata = request.body == Equalizer.describeQuery || request.body == Equalizer.frequencyQuery
-            if request.body == Firmware.query || (cached != nil && metadata) {
-                deferred.append(request)
-            } else {
-                primary.append(request)
-            }
-        }
-        try await performBatch(primary)
-        if cached == nil {
-            StaticHeadsetCache.save(state: state, address: address, profile: profile)
-        }
-
-        if !deferred.isEmpty {
-            control.refresh(.metadata) { [weak self] in
-                guard let self, !self.closed else { return }
-                try? await self.performBatch(deferred)
-                if !self.closed {
-                    StaticHeadsetCache.save(state: self.state, address: self.address, profile: self.profile)
-                }
-            }
-        }
-    }
-
-    /// Re-reads battery and codec, which change on their own.
-    public func refreshLive() async throws {
-        let live = profile.refreshReads.filter { [0x22, 0x12].contains($0.body[0]) }
-        try await performBatch(live)
-    }
-
-    public func refreshBattery() async throws {
-        guard profile == .wh1000xm6 else { return }
-        try await perform(.read(Battery.query))
-    }
-
-    // MARK: - Setters. Each writes, then confirms with a fresh read.
+    public func refresh() async throws { try await engine.refresh() }
+    public func refreshLive() async throws { try await engine.refreshLive() }
+    public func refreshBattery() async throws { try await engine.refreshBattery() }
 
     public func setNoise(_ target: NoiseControl) async throws {
-        guard let subType = profile.noiseSubType else { throw HeadsetError.refused(.malformedCommand(0x68)) }
-        if profile == .ultWear, state.noise == nil { throw HeadsetError.notConfirmed }
-        let reply = try await performWriteAndRead(target.command(subType: subType), confirm: [0x66, subType])
-        // The reply must decode; then compare `state`, which holds the newest frame on the wire.
-        guard let reply, Self.confirmsNoise(reply.body, target: target, profile: profile, latest: state)
-        else { throw HeadsetError.notConfirmed }
+        try await engine.setNoise(target)
+    }
+
+    public func setNoise(_ target: NoiseControl, inheritsLevel: Bool) async throws {
+        try await engine.setNoise(target, inheritsLevel: inheritsLevel)
+    }
+
+    public func captureNoiseAdmission(target: NoiseControl, inheritsLevel: Bool) -> ControlAdmissionToken? {
+        engine.captureNoiseAdmission(target: target, inheritsLevel: inheritsLevel)
+    }
+
+    public func setNoise(_ target: NoiseControl, inheritsLevel: Bool, admission: ControlAdmissionToken) async throws {
+        try await engine.setNoise(target, inheritsLevel: inheritsLevel, admission: admission)
     }
 
     package static func presetCode(_ text: String, capability: EqualizerCapability?) -> UInt8? {
-        guard let presets = capability?.presets else { return nil }
-        if let named = presets.first(where: { $0.name.lowercased() == text.lowercased() }) { return named.code }
-        let digits = text.lowercased().hasPrefix("0x") ? String(text.dropFirst(2)) : text
-        guard let code = UInt8(digits, radix: 16), presets.contains(where: { $0.code == code }) else { return nil }
-        return code
+        CLICommandGuard.resolvePreset(text, capability: capability)
+    }
+
+    public func captureEQAdmission(for preset: UInt8, manualCurve: [Int]? = nil) -> EQAdmissionToken? {
+        engine.captureEQAdmission(for: preset, manualCurve: manualCurve)
     }
 
     public func selectPreset(_ code: UInt8) async throws {
-        if profile == .ultWear { return try await setULTEqualizer(preset: code, bands: nil) }
-        guard state.equalizerCapability?.presets.contains(where: { $0.code == code }) == true else {
-            throw HeadsetError.refused(.malformedCommand(0x58))
-        }
-        let reply = try await performWriteAndRead(Equalizer.selectPreset(code), confirm: Equalizer.query)
-        guard let reply, EqualizerSetting(body: reply.body, center: center) != nil,
-              state.equalizer?.preset == code
-        else { throw HeadsetError.notConfirmed }
+        try await engine.selectPreset(code)
     }
 
-    /// Writes a manual curve (preset A0) in dB.
+    public func selectPreset(_ code: UInt8, admission: EQAdmissionToken) async throws {
+        try await engine.selectPreset(code, admission: admission)
+    }
+
     public func setManualCurve(_ decibels: [Int]) async throws {
-        if profile == .ultWear { return try await setULTEqualizer(preset: Equalizer.manualPreset, bands: decibels) }
-        guard let layout = profile.equalizer, let command = Equalizer.manualCurve(decibels, layout: layout) else {
-            throw HeadsetError.refused(.malformedCommand(0x58))
-        }
-        let reply = try await performWriteAndRead(command, confirm: Equalizer.query)
-        let expected = decibels.map { min(max($0, -center), center) }
-        guard let reply, EqualizerSetting(body: reply.body, center: center) != nil,
-              let now = state.equalizer, now.preset == Equalizer.manualPreset, now.bands == expected
-        else { throw HeadsetError.notConfirmed }
+        try await engine.setManualCurve(decibels)
     }
 
-    private func setULTEqualizer(preset: UInt8, bands: [Int]?) async throws {
-        let edit = ULTEqualizerEdit(preset: preset, bands: bands, droppedFrames: conversation.droppedFrames)
-        let current = try await perform(.read(Equalizer.ultQuery))
-        // A queued write could undo a button press while another request is in flight.
-        let command = try edit.command(after: current, state: state, link: conversation)
-        let reply = try await performWriteAndRead(command, confirm: Equalizer.ultQuery)
-        guard edit.confirmed(reply, state: state, mode: command[3], link: conversation) else { throw HeadsetError.notConfirmed }
+    public func setManualCurve(_ decibels: [Int], admission: EQAdmissionToken) async throws {
+        try await engine.setManualCurve(decibels, admission: admission)
     }
 
     public func setDSEE(_ enabled: Bool) async throws {
-        guard profile.hasDSEE else { throw HeadsetError.refused(.malformedCommand(0xE8)) }
-        let reply = try await performWriteAndRead(DSEE.command(enabled: enabled), confirm: DSEE.query)
-        guard let reply, DSEE.isEnabled(body: reply.body) != nil, state.dsee == enabled else {
-            throw HeadsetError.notConfirmed
-        }
+        try await engine.setDSEE(enabled)
+    }
+
+    public func captureDSEEAdmission() -> ControlAdmissionToken? {
+        engine.captureDSEEAdmission()
+    }
+
+    public func setDSEE(_ enabled: Bool, admission: ControlAdmissionToken) async throws {
+        try await engine.setDSEE(enabled, admission: admission)
     }
 
     public func close() {
         finish(.disconnected)
     }
 
-    /// True once the channel has closed, for whatever reason. A closed session never reopens.
-    public var isClosed: Bool { closed }
-
-    // MARK: - Internals
-
-    private var center: Int { state.equalizerCapability?.center ?? profile.equalizer.map { Int($0.maxLevel) / 2 } ?? 6 }
+    public var isClosed: Bool { engine.closed }
 
     static func confirmsNoise(_ body: [UInt8], target: NoiseControl, profile: DeviceProfile, latest: HeadsetState) -> Bool {
-        guard let type = profile.noiseSubType, let reported = NoiseControl(body: body, subType: type),
-              let now = latest.noise, matches(now, target) else { return false }
-        guard profile == .ultWear else { return true }
-        guard body.count == 7, matches(reported, target) else { return false }
-        return target.mode != .ambient || (Int(body[6]) == target.ambientLevel && latest.ultAmbientLevel == body[6])
+        SessionEngine.confirmsNoise(body, target: target, profile: profile, latest: latest)
     }
 
-    /// Off and Noise Cancelling don't use the ambient level or Focus on Voice; confirm on mode alone.
     static func matches(_ actual: NoiseControl, _ target: NoiseControl) -> Bool {
-        guard actual.mode == target.mode else { return false }
-        switch target.mode {
-        case .off, .noiseCancelling: return true
-        case .ambient: return actual.ambientLevel == target.ambientLevel && actual.focusOnVoice == target.focusOnVoice
-        }
-    }
-
-    private static func clock() -> Double { ProcessInfo.processInfo.systemUptime }
-
-    private func tick() {
-        run(conversation.tick(now: Self.clock()))
-    }
-
-    private func received(_ bytes: [UInt8]) {
-        // Raw, before decoding: ACKs, duplicates and frames the decoder drops all show up.
-        logTraffic("in ", bytes)
-        let dropped = conversation.droppedFrames
-        let events = conversation.receiveObserved(bytes, now: Self.clock(), observe: control.observe)
-        if conversation.droppedFrames != dropped { control.corruptFrame() }
-        run(events)
-    }
-
-    private func run(_ events: [Conversation.Event]) {
-        defer { control.didSettle() }
-        for event in events {
-            // A callback below may close the session; nothing after that point may run.
-            if closed { return }
-            switch event {
-            case .write(let bytes):
-                write(bytes)
-            case .finished(let id, let result):
-                guard let completion = waiting.removeValue(forKey: id) else { continue }
-                switch result {
-                case .success(let packet): completion(.success(packet))
-                case .failure(.refused(let error)): completion(.failure(HeadsetError.refused(error)))
-                case .failure(.timedOut): completion(.failure(HeadsetError.timedOut))
-                case .failure(.disconnected): completion(.failure(HeadsetError.disconnected))
-                }
-            case .received(let packet):
-                absorb(packet)
-            case .broken:
-                finish(.timedOut)
-            }
-        }
-    }
-
-    private func absorb(_ packet: Packet) {
-        if profile == .wh1000xm6 { control.received(packet) }
-        if state.apply(packet, profile: profile) { onStateChange?(state) }
-    }
-
-    private func write(_ bytes: [UInt8]) {
-        guard let channel = resources.channel, !closed else { return }
-        logTraffic("out", bytes)
-        var buffer = bytes
-        // Non-blocking write so sending commands and ACKs never stalls the main thread on RFCOMM I/O.
-        let result = buffer.withUnsafeMutableBytes { raw in
-            channel.writeAsync(raw.baseAddress, length: UInt16(raw.count), refcon: nil)
-        }
-        if result != kIOReturnSuccess {
-            traffic.error("write failed: \(String(format: "0x%08X", result), privacy: .public)")
-            finish(.disconnected)
-        }
+        SessionEngine.matches(actual, target)
     }
 
     private func finish(_ reason: HeadsetError) {
-        guard !closed else { return }
-        closed = true
-        control.close()
         opened(.completed(kIOReturnAborted))
-        let pending = conversation.disconnect()
-        if !openInProgress { resources.tearDown() }  // otherwise openChannel tears down after the call returns
-        // Fail anything still waiting with the real reason.
-        for event in pending {
-            if case .finished(let id, _) = event { waiting.removeValue(forKey: id)?(.failure(reason)) }
-        }
-        for completion in waiting.values { completion(.failure(reason)) }
-        waiting.removeAll()
-        onClose?(reason)
-    }
-}
-
-extension HeadsetSession: IOBluetoothRFCOMMChannelDelegate {
-    nonisolated public func rfcommChannelData(
-        _ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int
-    ) {
-        guard let dataPointer, dataLength > 0 else { return }
-        let bytes = Array(UnsafeRawBufferPointer(start: dataPointer, count: dataLength))
-        MainActor.assumeIsolated { self.received(bytes) }
+        engine.finish(reason, allowDetach: !openInProgress)
     }
 
-    nonisolated public func rfcommChannelOpenComplete(_ rfcommChannel: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
-        MainActor.assumeIsolated {
-            if self.drainingOpen {
-                // Connected after Muffle gave up: close it now; `rfcommChannelClosed` finishes the drain.
-                if error == kIOReturnSuccess { self.resources.channel?.close() } else { self.finishDraining() }
-                return
-            }
-            self.opened(.completed(error))
-        }
+    package func handleChannelEvents(_ events: [SessionTransportEvent]) {
+        // Forward the ENTIRE FIFO batch (data, openComplete, writeComplete, channelClosed) atomically
+        // to SessionEngine without splitting on openComplete or channelClosed (A-S5-61).
+        engine.enqueueExternalEvents(events)
     }
 
-    nonisolated public func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
-        MainActor.assumeIsolated {
-            if self.drainingOpen { return self.finishDraining() }
-            self.opened(.completed(kIOReturnNotOpen))
-            self.finish(.disconnected)
+    private func handleChannelOpenComplete(status error: IOReturn) {
+        if drainingOpen {
+            if error == kIOReturnSuccess { _ = channelDelegate.channel?.close() } else { finishDraining() }
+            return
         }
-    }
-
-    nonisolated public func rfcommChannelWriteComplete(
-        _ rfcommChannel: IOBluetoothRFCOMMChannel!, refcon: UnsafeMutableRawPointer!, status error: IOReturn
-    ) {
-        guard error != kIOReturnSuccess else { return }
-        MainActor.assumeIsolated {
-            traffic.error("async write failed: \(String(format: "0x%08X", error), privacy: .public)")
-            self.finish(.disconnected)
-        }
+        opened(.completed(error))
     }
 }
 
@@ -647,7 +995,6 @@ struct ULTEqualizerEdit {
     let bands: [Int]?
     let droppedFrames: Int
 
-    // Even a valid read can share a Bluetooth callback with a lost ULT button notification.
     private func intact(_ link: Conversation) -> Bool {
         !link.isBroken && !link.incompleteFrame && link.droppedFrames == droppedFrames
     }
@@ -658,7 +1005,20 @@ struct ULTEqualizerEdit {
     }
 
     func command(after reply: Packet?, state: HeadsetState, link: Conversation) throws -> [UInt8] {
-        guard intact(link), link.pendingCount == 0, let current = report(reply),
+        let current = report(reply)
+        let safe = (try? BloodRuntime.call {
+            muffle_session_ult_edit_is_safe(
+                UInt64(droppedFrames),
+                UInt64(link.droppedFrames),
+                link.incompleteFrame ? 1 : 0,
+                link.isBroken ? 1 : 0,
+                current?.ultMode != nil ? 1 : 0,
+                current?.ultMode ?? 255,
+                state.equalizer?.ultMode != nil ? 1 : 0,
+                state.equalizer?.ultMode ?? 255
+            ) == 1
+        }) ?? false
+        guard safe, link.pendingCount == 0, let current,
               let mode = current.ultMode, state.equalizer == current else {
             throw HeadsetError.notConfirmed
         }
@@ -713,26 +1073,4 @@ struct StaticHeadsetCache: Codable, Equatable {
             defaults.set(data, forKey: key(address: address, profileID: profile.id))
         }
     }
-}
-
-/// What an open session holds outside Swift's memory management: the RFCOMM channel, the tick timer
-/// and the cross-process lock. `tearDown` is idempotent; `deinit` calls it so a session dropped without
-/// `close()` still closes the channel and releases the lock, in that order.
-final class ChannelResources {
-    let lock = ChannelLock()
-    var channel: IOBluetoothRFCOMMChannel?
-    var timer: Timer?
-
-    func tearDown() {
-        timer?.invalidate()
-        timer = nil
-        if let channel {
-            channel.setDelegate(nil)
-            channel.close()
-        }
-        channel = nil
-        lock.release()
-    }
-
-    deinit { tearDown() }
 }

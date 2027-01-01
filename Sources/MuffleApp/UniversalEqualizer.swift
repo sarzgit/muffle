@@ -18,15 +18,15 @@ struct EqualizerInput: Equatable {
     @MainActor
     init?(_ controls: SceneController) {
         let model = controls.model
-        guard let layout = model.profile.equalizer, let setting = model.state.equalizer,
-              layout != .ultSixBand || model.state.equalizerCapability != nil else { return nil }
+        guard let layout = model.profile.equalizer, let setting = model.liveEqualizer,
+              layout != .ultSixBand || model.liveEqualizerCapability != nil else { return nil }
         edit = PanelEdit(controls)
         address = model.deviceAddress
         revision = model.controlRevision
         selections = model.presetSelections
         profile = model.profile
-        capability = model.state.equalizerCapability
-        frequencies = layout.hasClearBass ? nil : model.state.bandFrequencies
+        capability = model.liveEqualizerCapability
+        frequencies = layout.hasClearBass ? nil : model.liveBandFrequencies
         self.setting = setting
         self.layout = layout
         available = edit.permitted
@@ -105,10 +105,12 @@ struct EqualizerEditor {
             cancel()
             return
         }
-        let top: CGFloat = 23
-        let bottom = Self.height - 8
-        let unit = 1 - 2 * (y - top) / (bottom - top)
-        preview = Preview(source: source, index: index, gain: min(1, max(-1, unit)) * CGFloat(source.limit))
+        // Fail closed if Blood drag projection traps or rejects (A-S5-17, plan-r6.md:79).
+        guard let projected = BloodUIStateBridge.eqDragGain(y: y, height: Self.height, limit: source.limit) else {
+            cancel()
+            return
+        }
+        preview = Preview(source: source, index: index, gain: projected.continuous)
     }
 
     mutating func release(_ model: HeadsetModel) {
@@ -138,8 +140,12 @@ struct EqualizerEditor {
         guard !suspended, source.editable, source.edit.permitted, source.edit.controls.model === model,
               EqualizerInput(source.edit.controls) == source else { return }
         var bands = source.setting.bands
-        bands[index] = min(source.limit, max(-source.limit, gain))
-        if bands != source.setting.bands { model.setCurve(bands) }
+        // Fail closed on any Blood clamp or changed-mask failure; never fall back to Swift on writes (A-S5-17).
+        guard let clamped = BloodUIStateBridge.eqClampBandChecked(gain, limit: source.limit) else { return }
+        bands[index] = clamped
+        guard let mask = BloodUIStateBridge.eqChangedMaskChecked(previous: source.setting.bands, current: bands),
+              mask != 0 else { return }
+        model.setCurve(bands)
     }
 
     mutating func select(_ code: UInt8, source: EqualizerInput, model: HeadsetModel) {
@@ -159,7 +165,6 @@ struct UniversalEqualizer: View {
     @State private var editor = EqualizerEditor()
     @State private var hovered: Int?
     @FocusState private var focused: Int?
-    @GestureState private var dragging = false
 
     var body: some View {
         let source = EqualizerInput(controls)
@@ -191,7 +196,6 @@ struct UniversalEqualizer: View {
         }
         .onChange(of: disabled) { _, value in editor.setSuspended(value) }
         .onChange(of: source) { _, _ in editor.cancel() }
-        .onChange(of: dragging) { _, active in if !active { editor.resetGesture() } }
         .onDisappear {
             editor.setSuspended(true)
             hovered = nil
@@ -245,9 +249,12 @@ struct UniversalEqualizer: View {
             if let preview, preview.index == index { return preview.gain }
             return CGFloat(bands[index])
         }
-        let peak = gains.max() ?? 0
-        let peakIndex = gains[2] == peak ? 2 : gains.firstIndex(of: peak)
-        let hot: Int? = p.hotAccent == nil ? nil : (active ?? peakIndex)
+        let focusInfo = BloodUIStateBridge.eqBandFocus(
+            gains: gains,
+            activeBand: active,
+            hasHotAccent: p.hotAccent != nil
+        )
+        let hot: Int? = focusInfo.hot
         let labels = source.labels
 
         return ZStack(alignment: .topLeading) {
@@ -257,31 +264,93 @@ struct UniversalEqualizer: View {
                 .accessibilityHidden(true)
             HStack(spacing: 0) {
                 ForEach(bands.indices, id: \.self) { index in
-                    band(index, source: source, label: labels[index], gain: Int(gains[index].rounded()),
-                         active: active == index, hot: hot == index)
+                    BandControl(
+                        index: index,
+                        source: source,
+                        label: labels[index],
+                        gain: Int(gains[index].rounded()),
+                        active: active == index,
+                        hot: hot == index,
+                        isFocused: focused == index,
+                        disabled: disabled,
+                        palette: p,
+                        focusBinding: $focused,
+                        onHover: { inside in
+                            if inside { hovered = index }
+                            else if hovered == index { hovered = nil }
+                        },
+                        onDragChanged: { y in
+                            editor.drag(index, y: y, source: source)
+                        },
+                        onDragEnded: { y in
+                            guard editor.preview != nil else { editor.resetGesture(); return }
+                            editor.drag(index, y: y, source: source)
+                            editor.release(model)
+                        },
+                        onDragCancelled: {
+                            editor.resetGesture()
+                        },
+                        onArrow: { key in
+                            editor.arrow(key, index: index, source: source, model: model)
+                        },
+                        onAdjust: { direction in
+                            editor.adjust(direction, index: index, source: source, model: model)
+                        }
+                    )
+                    .equatable()
                 }
             }
             .padding(.trailing, 13)
         }
     }
+}
 
-    private func band(_ index: Int, source: EqualizerInput, label: String, gain: Int, active: Bool, hot: Bool) -> some View {
-        let p = theme.palette
-        let color = hot ? (p.hotAccent ?? p.text) : (active ? p.text : p.quiet)
-        return VStack(spacing: 3) {
+/// Equatable per-band EQ control (#33): during an interactive drag, only the dragged band
+/// changes its equatable inputs so SwiftUI skips re-evaluating the untouched bands.
+struct BandControl: View, Equatable {
+    let index: Int
+    let source: EqualizerInput
+    let label: String
+    let gain: Int
+    let active: Bool
+    let hot: Bool
+    let isFocused: Bool
+    let disabled: Bool
+    let palette: PanelPalette
+    let focusBinding: FocusState<Int?>.Binding
+    let onHover: (Bool) -> Void
+    let onDragChanged: (CGFloat) -> Void
+    let onDragEnded: (CGFloat) -> Void
+    let onDragCancelled: () -> Void
+    let onArrow: (KeyEquivalent) -> Void
+    let onAdjust: (AccessibilityAdjustmentDirection) -> Void
+
+    @GestureState private var dragging = false
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.index == rhs.index
+            && lhs.source == rhs.source
+            && lhs.label == rhs.label
+            && lhs.gain == rhs.gain
+            && lhs.active == rhs.active
+            && lhs.hot == rhs.hot
+            && lhs.isFocused == rhs.isFocused
+            && lhs.disabled == rhs.disabled
+            && lhs.palette == rhs.palette
+    }
+
+    var body: some View {
+        let color = hot ? (palette.hotAccent ?? palette.text) : (active ? palette.text : palette.quiet)
+        VStack(spacing: 3) {
             Color.clear
                 .frame(height: EqualizerEditor.height)
                 .contentShape(Rectangle())
                 .gesture(DragGesture(minimumDistance: 0)
                     .updating($dragging) { _, state, _ in state = true }
-                    .onChanged { event in editor.drag(index, y: event.location.y, source: source) }
-                    .onEnded { event in
-                        guard editor.preview != nil else { editor.resetGesture(); return }
-                        editor.drag(index, y: event.location.y, source: source)
-                        editor.release(model)
-                    })
+                    .onChanged { event in onDragChanged(event.location.y) }
+                    .onEnded { event in onDragEnded(event.location.y) })
             Text(label)
-                .underline(focused == index)
+                .underline(isFocused)
                 .consoleFont(8.5, weight: hot || active ? .semibold : .regular, design: .monospaced)
                 .lineLimit(1)
                 .minimumScaleFactor(0.68)
@@ -289,21 +358,21 @@ struct UniversalEqualizer: View {
                 .frame(height: 12)
         }
         .frame(maxWidth: .infinity)
-        .onHover { inside in
-            if inside { hovered = index }
-            else if hovered == index { hovered = nil }
+        .onHover(perform: onHover)
+        .onChange(of: dragging) { _, active in
+            if !active { onDragCancelled() }
         }
         .focusable(source.editable && !disabled)
         .focusEffectDisabled()
-        .focused($focused, equals: index)
+        .focused(focusBinding, equals: index)
         .onKeyPress(keys: [.upArrow, .downArrow], phases: .down) { key in
-            editor.arrow(key.key, index: index, source: source, model: model)
+            onArrow(key.key)
             return .handled
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(source.spokenLabel(index))
         .accessibilityValue("\(gain) decibels")
-        .accessibilityAdjustableAction { editor.adjust($0, index: index, source: source, model: model) }
+        .accessibilityAdjustableAction(onAdjust)
         .help("\(source.spokenLabel(index)), \(gain) dB")
     }
 }

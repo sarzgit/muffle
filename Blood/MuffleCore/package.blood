@@ -1,0 +1,6 @@
+Package {
+    name: "muffle_core"
+    ffi: Ffi {
+        symbols: ["muffle_*"]
+    }
+}

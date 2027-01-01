@@ -22,7 +22,7 @@ struct AmbientEdit {
 
     @MainActor func result(model: HeadsetModel, enabled: Bool) -> NoiseControl? {
         guard enabled, !cancelled, edit.permitted, edit.controls.model === model, value.isFinite,
-              initial.mode == .ambient, model.state.noise == initial,
+              initial.mode == .ambient, model.liveNoise == initial,
               model.deviceAddress == address, model.controlRevision == revision else { return nil }
         var next = initial
         next.ambientLevel = Int(min(20, max(1, value.rounded())))
@@ -40,7 +40,7 @@ struct AmbientControls: View {
     private var enabled: Bool { !disabled && controls.canEditPanel }
 
     private func commit(_ edit: AmbientEdit) {
-        if let noise = edit.result(model: model, enabled: enabled) { model.setNoise(noise) }
+        if let noise = edit.result(model: model, enabled: enabled) { model.setNoise(noise, inheritsLevel: false) }
     }
 
     var body: some View {
@@ -64,9 +64,9 @@ struct AmbientControls: View {
             }).accessibilityLabel("Ambient level")
             Text("\(Int(value.rounded()))").monospacedDigit().frame(width: 20)
             SwitchRow(title: "Voice", value: noise.focusOnVoice, toggle: {
-                guard enabled, var current = model.state.noise, current.mode == .ambient else { return }
+                guard enabled, var current = model.liveNoise, current.mode == .ambient else { return }
                 current.focusOnVoice.toggle()
-                model.setNoise(current)
+                model.setNoise(current, inheritsLevel: true)
             }, compact: true).frame(width: 74)
         }
         .font(.caption).groupSurface(padding: 7).disabled(disabled)

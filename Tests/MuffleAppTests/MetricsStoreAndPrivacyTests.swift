@@ -678,54 +678,63 @@ struct MetricsStoreAndPrivacyTests {
         defer { metrics.stop() }
         await metrics.waitForRetentionSweep()
 
-        let readback = MetricsStore(baseDirectory: dir)
+        // Each readback uses a fresh independent store instance so it observes external disk deletions
+        // cleanly without reusing an earlier trusted digest from before `metrics` pruned the files.
+        func freshReadback() -> MetricsStore { MetricsStore(baseDirectory: dir) }
+
         // Nothing expired yet at t = 0.
-        #expect(try readback.loadBattery(deviceID: devSelected.id).lastReading == reading)
-        #expect(try readback.loadBattery(deviceID: devUnselected.id).lastReading == reading)
-        #expect(try readback.loadHistory(deviceID: devSelected.id).buckets == [bucket])
-        #expect(try readback.loadHistory(deviceID: devUnselected.id).buckets == [bucket])
+        #expect(try freshReadback().loadBattery(deviceID: devSelected.id).lastReading == reading)
+        #expect(try freshReadback().loadBattery(deviceID: devUnselected.id).lastReading == reading)
+        #expect(try freshReadback().loadHistory(deviceID: devSelected.id).buckets == [bucket])
+        #expect(try freshReadback().loadHistory(deviceID: devUnselected.id).buckets == [bucket])
 
         // Advance clock 29 days (data is now 31 days old -> past 30-day battery retention, still within 12-month history).
         clock.advanceBoth(seconds: 29 * 86_400)
 
+        let b1URL = freshReadback().batteryURL(for: devSelected.id)
+        let b2URL = freshReadback().batteryURL(for: devUnselected.id)
         let batteryDeadline = ContinuousClock.now + .seconds(2)
         while ContinuousClock.now < batteryDeadline {
-            let b1 = try readback.loadBattery(deviceID: devSelected.id)
-            let b2 = try readback.loadBattery(deviceID: devUnselected.id)
-            if b1.segments.isEmpty && b1.lastReading == nil && b2.segments.isEmpty && b2.lastReading == nil {
+            if !FileManager.default.fileExists(atPath: b1URL.path) &&
+               !FileManager.default.fileExists(atPath: b2URL.path) {
                 break
             }
             try await Task.sleep(for: .milliseconds(15))
         }
+        await metrics.waitForRetentionSweep()
 
         for id in [devSelected.id, devUnselected.id] {
-            let battery = try readback.loadBattery(deviceID: id)
+            let rb = freshReadback()
+            let battery = try rb.loadBattery(deviceID: id)
             #expect(battery.segments.isEmpty)
             #expect(battery.lastReading == nil)
-            #expect(!FileManager.default.fileExists(atPath: readback.batteryURL(for: id).path))
+            #expect(!FileManager.default.fileExists(atPath: rb.batteryURL(for: id).path))
             #expect(!metrics.hasBatteryData(for: id))
             #expect(metrics.evaluateBattery(for: id).lastPercent == nil)
             // History is only 31 days old, so it must still be preserved on disk.
-            #expect(try readback.loadHistory(deviceID: id).buckets == [bucket])
+            #expect(try rb.loadHistory(deviceID: id).buckets == [bucket])
         }
 
         // Advance clock another 340 days (total ~371 days -> past 12-month history retention).
         clock.advanceBoth(seconds: 340 * 86_400)
 
+        let h1URL = freshReadback().historyURL(for: devSelected.id)
+        let h2URL = freshReadback().historyURL(for: devUnselected.id)
         let historyDeadline = ContinuousClock.now + .seconds(2)
         while ContinuousClock.now < historyDeadline {
-            let h1 = try readback.loadHistory(deviceID: devSelected.id)
-            let h2 = try readback.loadHistory(deviceID: devUnselected.id)
-            if h1.buckets.isEmpty && h2.buckets.isEmpty {
+            if !FileManager.default.fileExists(atPath: h1URL.path) &&
+               !FileManager.default.fileExists(atPath: h2URL.path) {
                 break
             }
             try await Task.sleep(for: .milliseconds(15))
         }
+        await metrics.waitForRetentionSweep()
 
         for id in [devSelected.id, devUnselected.id] {
-            let history = try readback.loadHistory(deviceID: id)
+            let rb = freshReadback()
+            let history = try rb.loadHistory(deviceID: id)
             #expect(history.buckets.isEmpty)
-            #expect(!FileManager.default.fileExists(atPath: readback.historyURL(for: id).path))
+            #expect(!FileManager.default.fileExists(atPath: rb.historyURL(for: id).path))
             #expect(!metrics.hasHistoryData(for: id))
         }
     }

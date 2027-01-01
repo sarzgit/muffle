@@ -69,3 +69,12 @@ On the same firmware, a planned two-step return restored the complete report in 
 The integrated controller also returned to the exact pre-hold state from each of Cancel, Off and Ambient with a panel refresh and battery poll requested during the hold. The remembered voice preference, EQ and DSEE remained unchanged. If the saved Ambient pair already matches, skip its write. If a reply conflicts, the session changes or the first step cannot be verified, never send the next step. No failed write is retried.
 
 A matching notification can arrive after the read reply. On a 3.1.5 hold, one level-20 notification followed the matching full reply by 34 ms. Before a subsequent noise write, the controller waits for the outstanding Ambient notification and repeats the fresh read if it had to wait. Missing or conflicting confirmation stops the sequence and surfaces manual recovery. The headset has no conditional write, so the final physical-button race remains possible.
+
+## Unsolicited 10-band EQ notification subtype `0x04` (2026-12-31)
+
+Captured live on WH-1000XM6 firmware 3.1.5 during W8 CLI validation:
+
+- After `58 00 30 00` (Heavy preset), the headphones emitted `59 04 30 0A 0A 0A 05 05 06 06 06 06 06 06` before replying `57 00 30 0A 0A 0A 05 05 06 06 06 06 06 06` to `56 00`.
+- After `58 00 A0 0A 0C 0C 0C 03 03 06 08 08 07 08` (Manual curve), the headphones emitted `59 04 A0 0A 0C 0C 0C 03 03 06 08 08 07 08` before replying `57 00 A0 0A 0C 0C 0C 03 03 06 08 08 07 08` to `56 00`.
+
+The unsolicited `0x59` notification uses subtype `0x04` (matching `51 04` capability), while the explicit `56 00` readback reply keeps subtype `0x00` (`57 00`). Muffle accepts `59 04` strictly for exact 14-byte, 10-band, center-6 WH-1000XM6 notifications and continues to reject `57 04` and non-XM6 `59 04` frames.

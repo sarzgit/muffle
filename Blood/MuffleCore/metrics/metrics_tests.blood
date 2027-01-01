@@ -1,0 +1,244 @@
+namespace muffle_core.metrics
+
+test "gregorian_utc_boundaries_and_invalid_keys" {
+    let ep0 = hour_bucket_utc_start(1970, 1, 1, 0, 0)
+    assert ep0.valid == 1 && ep0.epoch_seconds == 0
+    let ep1 = hour_bucket_utc_start(2026, 12, 18, 12, 0)
+    assert ep1.valid == 1 && ep1.epoch_seconds == 1797595200
+
+    assert hour_bucket_utc_start(2000, 2, 29, 23, 19800).valid == 1
+    assert hour_bucket_utc_start(2024, 2, 29, 10, -18000).valid == 1
+    assert hour_bucket_utc_start(400, 2, 29, 12, 0).valid == 1
+    assert hour_bucket_utc_start(2025, 2, 29, 12, 0).valid == 0
+    assert hour_bucket_utc_start(1900, 2, 29, 0, 0).valid == 0
+    assert hour_bucket_utc_start(2100, 2, 29, 0, 0).valid == 0
+
+    assert hour_bucket_utc_start(1, 1, 1, 0, 64800).valid == 1
+    assert hour_bucket_utc_start(9999, 12, 31, 23, -64800).valid == 1
+    assert hour_bucket_utc_start(0, 1, 1, 0, 0).valid == 0
+    assert hour_bucket_utc_start(10000, 1, 1, 0, 0).valid == 0
+    assert hour_bucket_utc_start(2026, 12, 18, 24, 0).valid == 0
+    assert hour_bucket_utc_start(2026, 12, 18, -1, 0).valid == 0
+    assert hour_bucket_utc_start(2026, 12, 18, 12, 64801).valid == 0
+    assert hour_bucket_utc_start(2026, 12, 18, 12, -64801).valid == 0
+    // Full i64 extremes rejected cleanly
+    assert hour_bucket_utc_start(-9223372036854775807, 1, 1, 0, 0).valid == 0
+    assert hour_bucket_utc_start(2026, 12, 18, 12, 9223372036854775807).valid == 0
+}
+
+test "history_merge_prune_ref_precision_dst_order_and_rollups" {
+    let b1 = CHourBucket { year: 2026, month: 11, day: 1, hour: 1, utc_offset: -18000, seconds: 1200.0 }
+    let b2 = CHourBucket { year: 2026, month: 11, day: 1, hour: 1, utc_offset: -14400, seconds: 2500.0 }
+    let b2_dup = CHourBucket { year: 2026, month: 11, day: 1, hour: 1, utc_offset: -14400, seconds: 2000.0 }
+    let old_b = CHourBucket { year: 2025, month: 10, day: 1, hour: 10, utc_offset: 0, seconds: 1800.0 }
+    let bad_b = CHourBucket { year: 2026, month: 2, day: 30, hour: 10, utc_offset: 0, seconds: 1800.0 }
+
+    // Cutoff 2025-12-18T12:00:00Z in ReferenceDate seconds (1766059200 - 978307200 = 787752000.0)
+    let cutoff_ref = 787752000.0
+    let input: [CHourBucket; 5] = [b1, b2, b2_dup, old_b, bad_b]
+    let small: [CHourBucket; 1] = [b1]
+    let r_short = merge_prune_history(input, 1, cutoff_ref, mut small[0..1])
+    assert r_short.status == muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL && r_short.required == 2
+
+    let out: [CHourBucket; 4] = [b1; 4]
+    let r_ok = merge_prune_history(input, 1, cutoff_ref, mut out[0..4])
+    assert r_ok.status == muffle_core.wire.WIRE_OK && r_ok.written == 2
+    assert out[0].utc_offset == -14400 && out[0].seconds == 3600.0
+    assert out[1].utc_offset == -18000 && out[1].seconds == 1200.0
+
+    // ReferenceDate sub-ULP-of-Unix-epoch boundary check (A-S3-07 / N-S3-01):
+    // 2025-12-18 11:00Z ends at 787752000.0 ref seconds; 787752000.0 + 2^-23 is strictly after!
+    let boundary_b = CHourBucket { year: 2025, month: 12, day: 18, hour: 11, utc_offset: 0, seconds: 600.0 }
+    let b_arr: [CHourBucket; 1] = [boundary_b]
+    let b_out: [CHourBucket; 1] = [boundary_b]
+    let exact_r = filter_valid_history(b_arr, 1, 787752000.0, mut b_out[0..1])
+    assert exact_r.status == muffle_core.wire.WIRE_OK && exact_r.written == 1
+    let just_after_ref = 787752000.0 + (1.0 / 8388608.0) // + 2^-23 (1 ULP in ref seconds)
+    let after_r = filter_valid_history(b_arr, 1, just_after_ref, mut b_out[0..1])
+    assert after_r.status == muffle_core.wire.WIRE_OK && after_r.written == 0
+
+    // Accumulate bucket seconds clamping
+    assert accumulate_bucket_seconds(2500.0, 2000.0) == 3600.0
+    assert accumulate_bucket_seconds(100.0, 250.5) == 350.5
+
+    // Day, Week, Month rollups
+    let groups: [f64; 6] = [0.0; 6]
+    let dr = rollup_day(out[0..2], 2026, 11, 1, mut groups[0..6])
+    assert dr.status == muffle_core.wire.WIRE_OK && groups[0] == 4800.0 && dr.total_seconds == 4800.0
+
+    let wy: [i64; 7] = [2026, 2026, 2026, 2026, 2026, 2026, 2026]
+    let wm: [i64; 7] = [10, 10, 10, 10, 10, 10, 11]
+    let wd: [i64; 7] = [26, 27, 28, 29, 30, 31, 1]
+    let wout: [f64; 7] = [0.0; 7]
+    let wr = rollup_week(out[0..2], wy, wm, wd, mut wout[0..7])
+    assert wr.status == muffle_core.wire.WIRE_OK && wout[6] == 4800.0 && wr.total_seconds == 4800.0
+
+    let mout: [f64; 5] = [0.0; 5]
+    let mr = rollup_month(out[0..2], 2026, 11, 30, mut mout[0..5])
+    assert mr.status == muffle_core.wire.WIRE_OK && mr.count == 5 && mout[0] == 4800.0
+    let mf = rollup_month(out[0..2], 2026, 2, 28, mut mout[0..4])
+    assert mf.status == muffle_core.wire.WIRE_OK && mf.count == 4 && mf.total_seconds == 0.0
+}
+
+test "duration_and_freshness_formatting" {
+    let buf: [u8; 64] = [0; 64]
+    let r1 = format_short_duration(5400.0, 0, mut buf[0..64])
+    assert r1.status == muffle_core.wire.WIRE_OK && r1.written == 6
+    assert buf[0] == '1' && buf[1] == 'h' && buf[2] == ' ' && buf[3] == '3' && buf[4] == '0' && buf[5] == 'm'
+
+    let r2 = format_short_duration(30.0, 0, mut buf[0..64])
+    assert r2.status == muffle_core.wire.WIRE_OK && r2.written == 0
+    let r3 = format_short_duration(30.0, 1, mut buf[0..64])
+    assert r3.status == muffle_core.wire.WIRE_OK && r3.written == 2 && buf[0] == '0' && buf[1] == 'm'
+
+    let rs = format_spoken_duration(3660.0, mut buf[0..64])
+    assert rs.status == muffle_core.wire.WIRE_OK && rs.written == 15
+
+    let rf = format_relative_freshness(45.0, mut buf[0..64])
+    assert rf.status == muffle_core.wire.WIRE_OK && rf.written == 16
+    let rf2 = format_relative_freshness(7200.0, mut buf[0..64])
+    assert rf2.status == muffle_core.wire.WIRE_OK && rf2.written == 14
+}
+
+fn test_make_seg(now_ref: f64, idx: i32, actual: f64) -> CDischargeSegment {
+    CDischargeSegment {
+        recorded_at_ref: now_ref - (6 - idx).to_f64() * 12000.0,
+        duration_seconds: 12000.0,
+        drop_percent: 10,
+        has_check: 1,
+        pad0: 0, pad1: 0, pad2: 0,
+        check_low_hours: 3,
+        check_high_hours: 4,
+        check_actual_hours: actual,
+    }
+}
+
+test "battery_step_learning_calibration_and_early_estimates" {
+    let now_ref = 819288000.0 // 2026-12-18 12:00:00Z in ReferenceDate seconds
+    let cfg = CBatteryEvalConfig {
+        target_endpoint: 10,
+        required_groups: 3,
+        min_drop_per_group: 10,
+        sample_retention_days: 30,
+        display_freshness_limit: 900.0,
+        max_rate_variation_ratio: 2.0,
+        max_width_to_midpoint_ratio: 0.5,
+        external_calibrated: 0,
+        has_pending_check: 0,
+        pad0: 0, pad1: 0, pad2: 0, pad3: 0, pad4: 0, pad5: 0,
+    }
+
+    // Pure battery step transitions (A-S3-11)
+    let st_inv = step_battery_sample(0, 50, 0, 100.0, 1, 55, 50.0, 0, 0.0, 1800.0, 10)
+    assert st_inv.accepted == 0 && st_inv.clear_anchor == 1
+    let st_chg = step_battery_sample(1, 50, 1, 100.0, 1, 55, 50.0, 1, 10.0, 1800.0, 10)
+    assert st_chg.accepted == 1 && st_chg.clear_anchor == 1 && st_chg.emit_segment == 0
+    let st_chk = step_battery_sample(1, 10, 0, 14400.0, 1, 15, 13800.0, 1, 1800.0, 1800.0, 10)
+    assert st_chk.accepted == 1 && st_chk.emit_segment == 1 && st_chk.seg_drop_percent == 5
+    assert st_chk.completed_check == 1 && st_chk.check_actual_hours == 3.5 && st_chk.clear_pending_check == 1
+    let st_elig = step_battery_sample(1, 25, 0, 500.0, 0, 0, 0.0, 0, 0.0, 1800.0, 10)
+    assert st_elig.accepted == 1 && st_elig.check_eligible_for_prediction == 1
+
+    let segs_fail: [CDischargeSegment; 5] = [
+        test_make_seg(now_ref, 0, 5.0), test_make_seg(now_ref, 1, 5.0),
+        test_make_seg(now_ref, 2, 3.5), test_make_seg(now_ref, 3, 3.5), test_make_seg(now_ref, 4, 3.5),
+    ]
+    let ev_fail = evaluate_battery(segs_fail, now_ref, 1, 0, 1, 1, 70, 0, now_ref, 1, 10.0, cfg)
+    assert ev_fail.phase_kind == PHASE_RECHECKING && ev_fail.phase_has_count == 1 && ev_fail.phase_count == 3
+    assert ev_fail.has_range == 0 && ev_fail.suppression_kind == SUPPRESS_CALIBRATION_PENDING
+
+    let segs_pass: [CDischargeSegment; 5] = [
+        test_make_seg(now_ref, 0, 5.0), test_make_seg(now_ref, 1, 3.5),
+        test_make_seg(now_ref, 2, 3.5), test_make_seg(now_ref, 3, 3.5), test_make_seg(now_ref, 4, 3.5),
+    ]
+    let ev_pass = evaluate_battery(segs_pass, now_ref, 1, 0, 1, 1, 70, 0, now_ref, 1, 10.0, cfg)
+    assert ev_pass.phase_kind == PHASE_COMPLETE && ev_pass.is_calibrated == 1
+    assert ev_pass.has_range == 1 && ev_pass.range_low == 20 && ev_pass.range_high == 20
+    assert can_claim_calibration_notice(0, 0, 0, 1, 0, ev_pass.phase_kind) == 1
+    assert can_claim_calibration_notice(0, 0, 0, 1, 1, ev_pass.phase_kind) == 0
+
+    let old_seg = CDischargeSegment {
+        recorded_at_ref: now_ref - 31.0 * 86400.0, duration_seconds: 3600.0, drop_percent: 5,
+        has_check: 0, pad0: 0, pad1: 0, pad2: 0, check_low_hours: 0, check_high_hours: 0, check_actual_hours: 0.0,
+    }
+    let mixed: [CDischargeSegment; 2] = [old_seg, segs_pass[0]]
+    let pruned: [CDischargeSegment; 2] = [old_seg; 2]
+    let pr = prune_battery_segments(mixed, 30, now_ref, mut pruned[0..2])
+    assert pr.status == muffle_core.wire.WIRE_OK && pr.written == 1 && pruned[0].drop_percent == 10
+}
+
+test "stateless_json_codecs_round_trip_duplicates_and_schema_protection" {
+    let ref_ts = 819288000.0 // 2026-12-18T12:00:00Z
+    let b = CHourBucket { year: 2026, month: 12, day: 18, hour: 9, utc_offset: -18000, seconds: 1800.0 }
+    let bs: [CHourBucket; 1] = [b]
+    let jbuf: [u8; 512] = [0; 512]
+    let enc = encode_history_json(1, bs, mut jbuf[0..512])
+    assert enc.status == muffle_core.wire.WIRE_OK && enc.written > 0
+
+    let dec_out: [CHourBucket; 2] = [b; 2]
+    let dec = decode_history_json(jbuf[0..enc.written], 1, mut dec_out[0..2])
+    assert dec.status == JSON_OK && dec.count == 1
+    assert dec_out[0].year == 2026 && dec_out[0].utc_offset == -18000 && dec_out[0].seconds == 1800.0
+
+    // Extreme i64 legacy bucket decodes cleanly so retention pruning can drop just that bucket (A-S3-09)
+    let extreme_json = std.bytes.of_str("{\"schemaVersion\":1,\"buckets\":[{\"key\":{\"day\":18,\"hour\":9,\"month\":12,\"utcOffsetSeconds\":9223372036854775807,\"year\":-9223372036854775808},\"seconds\":600}]}")
+    let dex = decode_history_json(extreme_json.view_of(), 1, mut dec_out[0..2])
+    assert dex.status == JSON_OK && dex.count == 1 && dec_out[0].utc_offset == 9223372036854775807
+
+    // Duplicate recognized keys rejected (A-S3-09)
+    let dup_schema = std.bytes.of_str("{\"schemaVersion\":1,\"schemaVersion\":2,\"buckets\":[]}")
+    assert decode_history_json(dup_schema.view_of(), 1, mut dec_out[0..2]).status == JSON_ERR_CORRUPT
+    let dup_buckets = std.bytes.of_str("{\"schemaVersion\":1,\"buckets\":[],\"buckets\":[]}")
+    assert decode_history_json(dup_buckets.view_of(), 1, mut dec_out[0..2]).status == JSON_ERR_CORRUPT
+    let dup_sec = std.bytes.of_str("{\"schemaVersion\":1,\"buckets\":[{\"key\":{\"day\":1,\"hour\":1,\"month\":1,\"utcOffsetSeconds\":0,\"year\":2026},\"seconds\":10,\"seconds\":20}]}")
+    assert decode_history_json(dup_sec.view_of(), 1, mut dec_out[0..2]).status == JSON_ERR_CORRUPT
+
+    let future = std.bytes.of_str("{\"schemaVersion\":99,\"buckets\":[]}")
+    let df = decode_history_json(future.view_of(), 1, mut dec_out[0..2])
+    assert df.status == JSON_ERR_UNSUPPORTED_SCHEMA && df.found_version == 99
+
+    let junk = std.bytes.of_str("{\"schemaVersion\":1,\"buckets\":[]} trailing")
+    assert decode_history_json(junk.view_of(), 1, mut dec_out[0..2]).status == JSON_ERR_CORRUPT
+
+    // battery.json round trip + duplicate key rejection
+    let seg = CDischargeSegment {
+        recorded_at_ref: ref_ts,
+        duration_seconds: 12000.0,
+        drop_percent: 10,
+        has_check: 1,
+        pad0: 0, pad1: 0, pad2: 0,
+        check_low_hours: 3,
+        check_high_hours: 4,
+        check_actual_hours: 3.5,
+    }
+    let segs: [CDischargeSegment; 1] = [seg]
+    let benc = encode_battery_json(1, segs, 1, 62, 0, ref_ts, mut jbuf[0..512])
+    assert benc.status == muffle_core.wire.WIRE_OK
+    let bdec_out: [CDischargeSegment; 2] = [seg; 2]
+    let bdec = decode_battery_json(jbuf[0..benc.written], 1, mut bdec_out[0..2])
+    assert bdec.status == JSON_OK && bdec.count == 1 && bdec.has_last_reading == 1 && bdec.last_percent == 62
+    assert bdec_out[0].has_check == 1 && bdec_out[0].check_low_hours == 3 && bdec_out[0].check_actual_hours == 3.5
+
+    let dup_bat = std.bytes.of_str("{\"schemaVersion\":1,\"segments\":[],\"lastReading\":null,\"lastReading\":null}")
+    assert decode_battery_json(dup_bat.view_of(), 1, mut bdec_out[0..2]).status == JSON_ERR_CORRUPT
+
+    // index.json round trip + escaped key & alias + duplicate key rejection
+    let str_in = std.bytes.of_str("dev-abcHeadset 1")
+    let rec = CDeviceRecordMeta {
+        history_enabled: 1, history_paused: 0, battery_enabled: 1, battery_paused: 1,
+        notice_state: 0, pad0: 0, pad1: 0, pad2: 0,
+        created_ref: ref_ts - 86400.0, last_seen_ref: ref_ts,
+        id_offset: 0, id_len: 7, alias_offset: 7, alias_len: 9,
+    }
+    let recs: [CDeviceRecordMeta; 1] = [rec]
+    let ienc = encode_index_json(1, 2, recs, str_in.view_of(), mut jbuf[0..512])
+    assert ienc.status == muffle_core.wire.WIRE_OK
+    let irecs_out: [CDeviceRecordMeta; 2] = [rec; 2]
+    let istr_out: [u8; 64] = [0; 64]
+    let idec = decode_index_json(jbuf[0..ienc.written], 1, mut irecs_out[0..2], mut istr_out[0..64])
+    assert idec.status == JSON_OK && idec.count == 1 && idec.next_alias_number == 2
+    assert idec.required_bytes == 16 && irecs_out[0].notice_state == 0 && irecs_out[0].battery_paused == 1
+
+    let dup_idx = std.bytes.of_str("{\"schemaVersion\":1,\"nextAliasNumber\":1,\"nextAliasNumber\":2,\"devices\":[]}")
+    assert decode_index_json(dup_idx.view_of(), 1, mut irecs_out[0..2], mut istr_out[0..64]).status == JSON_ERR_CORRUPT
+}

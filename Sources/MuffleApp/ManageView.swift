@@ -22,7 +22,19 @@ enum ManageTab: String, CaseIterable {
 
 struct ManageView: View {
     @Bindable var controller: SceneController
+    let loginItem: LoginItem
+    let updates: UpdateController
     @AppStorage(PanelTheme.storageKey) private var themeName = PanelTheme.crema.rawValue
+
+    init(
+        controller: SceneController,
+        loginItem: LoginItem = AppDelegate.loginItem,
+        updates: UpdateController = AppDelegate.updates
+    ) {
+        self.controller = controller
+        self.loginItem = loginItem
+        self.updates = updates
+    }
     private var theme: PanelTheme {
         controller.sample ? controller.sampleTheme : PanelTheme.selected(themeName)
     }
@@ -68,7 +80,7 @@ struct ManageView: View {
                         Toggle("Show quick controls overlay", isOn: $controller.overlay)
                             .toggleStyle(.switch).frame(maxWidth: .infinity, alignment: .leading).field()
                         if !controller.sample {
-                            LaunchSettings(login: AppDelegate.loginItem, updates: AppDelegate.updates)
+                            LaunchSettings(login: loginItem, updates: updates)
                         }
                     }
                 }
@@ -119,7 +131,7 @@ private struct SceneManager: View {
                 }
             }
             Button {
-                draft = ListeningScene(name: "", glyph: .focus, pinned: scenes.filter(\.pinned).count < 3)
+                draft = ListeningScene(name: "", glyph: .focus, pinned: controller.library.canPin())
             } label: {
                 Label("New Scene", systemImage: "plus")
             }
@@ -133,15 +145,17 @@ private struct SceneManager: View {
         .alert("Delete \(removing?.name ?? "Scene")?", isPresented: Binding(
             get: { removing != nil }, set: { if !$0 { removing = nil } }), presenting: removing
         ) { scene in
-            Button("Delete", role: .destructive) { _ = controller.save(scenes.filter { $0.id != scene.id }) }
+            Button("Delete", role: .destructive) {
+                if let updated = controller.library.deleting(id: scene.id) {
+                    _ = controller.save(updated)
+                }
+            }
             Button("Cancel", role: .cancel) {}
         }
     }
 
     private func move(_ index: Int, by delta: Int) {
-        var result = controller.library.scenes
-        guard result.indices.contains(index + delta) else { return }
-        result.swapAt(index, index + delta)
+        guard let result = controller.library.reordered(from: index, by: delta) else { return }
         _ = controller.save(result)
     }
 }
@@ -154,7 +168,7 @@ private struct SceneEditor: View {
 
     var body: some View {
         let others = controller.library.scenes.filter { $0.id != scene.id }
-        let atLimit = others.filter(\.pinned).count >= 3
+        let atLimit = !controller.library.canPin(excluding: scene.id)
         VStack(alignment: .leading, spacing: 16) {
             TextField("Scene name", text: $scene.name)
                 .font(.title3).textFieldStyle(.roundedBorder)
@@ -230,13 +244,9 @@ private struct SceneEditor: View {
                 Button("Save") {
                     guard validation.canSave else { return }
                     scene.name = scene.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    var values = controller.library.scenes
-                    if let index = values.firstIndex(where: { $0.id == scene.id }) {
-                        values[index] = scene
-                    } else {
-                        values.append(scene)
+                    if let values = controller.library.upserting(scene), controller.save(values) {
+                        dismiss()
                     }
-                    if controller.save(values) { dismiss() }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(!validation.canSave || !SceneLibrary.valid(others + [scene]) || controller.busy)

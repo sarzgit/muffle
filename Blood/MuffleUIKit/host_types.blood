@@ -1,0 +1,116 @@
+namespace muffle_uikit
+
+// Shared flat C header struct matching Swift `MuffleHostHeaderC` (exact 104 bytes, zero implicit padding).
+// Field order and types are verified against Swift `MemoryLayout<MuffleHostHeaderC>.offset(of:)`.
+
+@repr(C)
+pub struct HostHeaderC {
+    // 0..43: 11 x 4-byte fields
+    pub cal_completed_checks: i32 = 0
+    pub cal_learning_done: i32 = 0
+    pub cal_learning_total: i32 = 0
+    pub history_total_seconds: u32 = 0u32
+    pub state_revision: u32 = 0u32
+    pub control_epoch: u32 = 0u32
+    pub all_scene_total: u32 = 0u32
+    pub history_device_count: u32 = 0u32
+    pub history_device_index: u32 = 0u32
+    pub issue_generation: u32 = 0u32
+    pub panel_max_height: u32 = 0u32
+
+    // 44..103: 60 x 1-byte fields (exact 1:1 order with Swift MuffleHostHeaderC)
+    pub connection_state: u8 = 0u8
+    pub hardware_code: u8 = 0u8
+    pub supported: u8 = 0u8
+    pub untested: u8 = 0u8
+    pub theme_code: u8 = 0u8
+    pub reduced_motion: u8 = 0u8
+    pub toggle_requested: u8 = 0u8
+    pub update_available: u8 = 0u8
+
+    pub has_battery: u8 = 0u8
+    pub battery_percent: u8 = 0u8
+    pub battery_charging: u8 = 0u8
+    pub has_earbuds: u8 = 0u8
+    pub earbud_left_pct: i8 = -1i8
+    pub earbud_left_charging: u8 = 0u8
+    pub earbud_right_pct: i8 = -1i8
+    pub earbud_right_charging: u8 = 0u8
+    pub earbud_case_pct: i8 = -1i8
+    pub earbud_case_charging: u8 = 0u8
+
+    pub cal_phase_kind: u8 = 0u8
+    pub cal_checking: u8 = 0u8
+    pub cal_has_range: u8 = 0u8
+    pub cal_suppression_kind: u8 = 0u8
+    pub cal_notice_active: u8 = 0u8
+
+    pub has_noise: u8 = 0u8
+    pub noise_mode: u8 = 0u8
+    pub ambient_level: u8 = 10u8
+    pub focus_on_voice: u8 = 0u8
+    pub has_dsee: u8 = 0u8
+    pub dsee_enabled: u8 = 0u8
+
+    pub busy: u8 = 0u8
+    pub locked: u8 = 0u8
+    pub quick_source: u8 = 0u8
+    pub has_issue: u8 = 0u8
+    pub has_model_message: u8 = 0u8
+
+    pub eq_has_graph: u8 = 0u8
+    pub eq_editable: u8 = 0u8
+    pub eq_band_count: u8 = 0u8
+    pub eq_limit: u8 = 6u8
+    pub eq_preset_code: u8 = 0u8
+    pub eq_has_clear_bass: u8 = 0u8
+    pub eq_preset_count: u8 = 0u8
+
+    pub pinned_scene_count: u8 = 0u8
+    pub active_scene_index: i8 = -1i8
+    pub pinned_scene_glyph_0: u8 = 0u8
+    pub pinned_scene_glyph_1: u8 = 0u8
+    pub pinned_scene_glyph_2: u8 = 0u8
+
+    pub history_supported: u8 = 0u8
+    pub history_paused: u8 = 0u8
+    pub history_enabled: u8 = 0u8
+    pub history_period: u8 = 1u8
+    pub history_bar_count: u8 = 0u8
+    pub batt_hist_enabled: u8 = 0u8
+    pub batt_hist_active: u8 = 0u8
+    pub batt_hist_bolt: u8 = 0u8
+
+    pub selected_history_bar: i8 = -1i8
+    pub panel_key_focused: u8 = 0u8
+    pub issue_dismissable: u8 = 0u8
+    pub initial_visible: u8 = 1u8
+    pub pad1: u8 = 0u8
+    pub pad2: u8 = 0u8
+}
+
+pub const HOST_HEADER_BYTES: u64 = 104u64
+
+pub const TEXT_MODEL_TITLE: u32 = 0u32
+pub const TEXT_CODEC_FIRMWARE: u32 = 1u32
+pub const TEXT_PRESET_NAME: u32 = 2u32
+pub const TEXT_SCENE_NAME: u32 = 3u32
+pub const TEXT_ISSUE: u32 = 4u32
+pub const TEXT_MODEL_MESSAGE: u32 = 5u32
+pub const TEXT_TODAY_LABEL: u32 = 6u32
+pub const TEXT_BATTERY_DETAIL: u32 = 7u32
+pub const TEXT_BATTERY_EXPLANATION: u32 = 8u32
+pub const TEXT_HISTORY_RANGE: u32 = 9u32
+pub const TEXT_HISTORY_PRIMARY: u32 = 10u32
+pub const TEXT_HISTORY_STATUS: u32 = 11u32
+pub const TEXT_HISTORY_BATT_VAL: u32 = 12u32
+pub const TEXT_HISTORY_BATT_SUB: u32 = 13u32
+pub const TEXT_HISTORY_DEVICE: u32 = 14u32
+pub const TEXT_HISTORY_TICK: u32 = 15u32
+pub const TEXT_HISTORY_DETAIL: u32 = 16u32
+pub const TEXT_PRESET_ENTRY: u32 = 17u32
+pub const TEXT_PINNED_SCENE_ID: u32 = 18u32
+pub const TEXT_ALL_SCENE_NAME: u32 = 19u32
+pub const TEXT_ALL_SCENE_ID: u32 = 20u32
+pub const TEXT_HISTORY_A11Y: u32 = 21u32
+pub const TEXT_METRICS_ERROR: u32 = 22u32

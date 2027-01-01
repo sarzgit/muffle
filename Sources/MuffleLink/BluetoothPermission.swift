@@ -42,12 +42,19 @@ enum BluetoothPermission {
         var callers: [CheckedContinuation<Status, Never>] = []
 
         nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
-            MainActor.assumeIsolated {
+            let deliver: @MainActor @Sendable () -> Void = {
                 guard CBManager.authorization != .notDetermined, BluetoothPermission.pending === self else { return }
                 BluetoothPermission.pending = nil
                 let answer: Status = CBManager.authorization == .allowedAlways ? .allowed : .denied
-                for caller in callers { caller.resume(returning: answer) }
-                callers.removeAll()
+                for caller in self.callers { caller.resume(returning: answer) }
+                self.callers.removeAll()
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated(deliver)
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated(deliver)
+                }
             }
         }
     }

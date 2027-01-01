@@ -739,4 +739,18 @@ extension HeadsetActionTests {
         #expect(fake.writes == [ambient.command])
         #expect(fake.background.isEmpty && !model.isConnected && !model.actionBusy && !fake.transport.reserved)
     }
+
+    @Test("Scene EQ preset confirms cleanly when live WH-1000XM6 emits a 59 04 unsolicited notification before 57 00 (W8)")
+    func scenePresetWithXM6NotificationSubtype04() async throws {
+        let fake = ActionHeadset()
+        let model = await fake.connect()
+        fake.after = { [weak fake] index in
+            if let fake, index > 0, fake.sent[index - 1].first == 0x58 {
+                fake.receive([0x59, 0x04, 0x31, 0x0A, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06])
+            }
+        }
+        try await model.applyScene(noise: nil, preset: 0x31, dsee: nil)
+        #expect(model.state.equalizer?.preset == 0x31)
+        #expect(!model.actionBusy && !fake.transport.reserved)
+    }
 }

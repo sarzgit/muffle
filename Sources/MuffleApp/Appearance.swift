@@ -26,12 +26,14 @@ package enum PanelTheme: String, CaseIterable, Identifiable, Sendable {
     }
 
     func switched(optionDown: Bool) -> Self {
-        if optionDown && self != .bloodMoon { return .bloodMoon }
-        return self == .crema ? .cremaDark : .crema
+        BloodScenesBridge.planThemeSwitch(self, optionDown: optionDown)
     }
 
     var palette: PanelPalette {
-        switch self {
+        if let bloodPalette = BloodUIStateBridge.panelPalette(self) {
+            return bloodPalette
+        }
+        return switch self {
         case .crema:
             PanelPalette(
                 ground: Color(hex: 0x110D0B),

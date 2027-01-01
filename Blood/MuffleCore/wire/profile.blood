@@ -1,0 +1,345 @@
+namespace muffle_core.wire
+
+// Built-in profile codes matching DeviceProfile in MuffleWire
+pub const PROFILE_DISCOVERY: u8 = 0
+pub const PROFILE_WH1000XM6: u8 = 1
+pub const PROFILE_WH1000XM5: u8 = 2
+pub const PROFILE_WF1000XM5: u8 = 3
+pub const PROFILE_ULT_WEAR: u8 = 4
+pub const PROFILE_CUSTOM: u8 = 255
+
+// Equalizer layout codes
+pub const EQ_LAYOUT_NONE: u8 = 0
+pub const EQ_LAYOUT_TEN_BAND: u8 = 1
+pub const EQ_LAYOUT_CLEAR_BASS_SIX: u8 = 2
+pub const EQ_LAYOUT_ULT_SIX: u8 = 3
+
+// Battery layout codes
+pub const BATTERY_NONE: u8 = 0
+pub const BATTERY_SINGLE: u8 = 1
+pub const BATTERY_EARBUDS: u8 = 2
+
+/// Flat C-compatible descriptor for any profile (built-in or test-fixture custom).
+/// Passing custom profile capabilities over C-ABI guarantees custom test profiles preserve
+/// their exact rules rather than falling back to a hardcoded ID.
+@derive(Copy, Eq)
+@repr(C)
+pub struct ProfileSpec {
+    pub built_in_id: u8,
+    pub noise_sub_type: u8,     // 0 = none, 0x19 = XM6, 0x17 = XM5/WF/ULT
+    pub eq_layout: u8,          // EQ_LAYOUT_*
+    pub battery_layout: u8,     // BATTERY_*
+    pub battery_pair_sub: u8,   // 0x09 for WF-1000XM5
+    pub battery_case_sub: u8,   // 0x0A for WF-1000XM5
+    pub has_codec: u8,
+    pub has_dsee: u8,
+    pub has_speak_to_chat: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub preset_bits_0: u64,     // bitmask for preset codes 0x00..0x3F
+    pub preset_bits_1: u64,     // bitmask for preset codes 0x40..0x7F
+    pub preset_bits_2: u64,     // bitmask for preset codes 0x80..0xBF
+    pub preset_bits_3: u64,     // bitmask for preset codes 0xC0..0xFF
+}
+
+pub fn preset_bit_lo(code: u8) -> u64 {
+    if code < 64 { 1u64 << code.to_u64() } else { 0 }
+}
+
+pub fn preset_bit_hi(code: u8) -> u64 {
+    if code >= 0x80 && code < 0xC0 { 1u64 << (code - 0x80).to_u64() } else { 0 }
+}
+
+pub fn spec_has_preset(spec: ProfileSpec, code: u8) -> bool {
+    if code < 64 {
+        (spec.preset_bits_0 & (1u64 << code.to_u64())) != 0
+    } else if code < 128 {
+        (spec.preset_bits_1 & (1u64 << (code - 64).to_u64())) != 0
+    } else if code < 192 {
+        (spec.preset_bits_2 & (1u64 << (code - 128).to_u64())) != 0
+    } else {
+        (spec.preset_bits_3 & (1u64 << (code - 192).to_u64())) != 0
+    }
+}
+
+pub fn eq_band_count(layout: u8) -> u64 {
+    if layout == EQ_LAYOUT_TEN_BAND { 10 } else if layout == EQ_LAYOUT_CLEAR_BASS_SIX || layout == EQ_LAYOUT_ULT_SIX { 6 } else { 0 }
+}
+
+pub fn eq_max_level(layout: u8) -> u8 {
+    if layout == EQ_LAYOUT_TEN_BAND { 12 } else if layout == EQ_LAYOUT_CLEAR_BASS_SIX || layout == EQ_LAYOUT_ULT_SIX { 20 } else { 0 }
+}
+
+pub fn xm6_preset_bits_lo() -> u64 {
+    preset_bit_lo(0x00) | preset_bit_lo(0x20) | preset_bit_lo(0x30) | preset_bit_lo(0x31) | preset_bit_lo(0x32) | preset_bit_lo(0x33)
+}
+
+pub fn six_band_preset_bits_lo() -> u64 {
+    preset_bit_lo(0x00)
+        | preset_bit_lo(0x10) | preset_bit_lo(0x11) | preset_bit_lo(0x12) | preset_bit_lo(0x13)
+        | preset_bit_lo(0x14) | preset_bit_lo(0x15) | preset_bit_lo(0x16) | preset_bit_lo(0x17)
+}
+
+pub fn custom_preset_bits_hi() -> u64 {
+    preset_bit_hi(0xA0) | preset_bit_hi(0xA1) | preset_bit_hi(0xA2)
+}
+
+pub fn profile_spec(built_in_id: u8) -> ProfileSpec {
+    if built_in_id == PROFILE_WH1000XM6 {
+        ProfileSpec {
+            built_in_id: PROFILE_WH1000XM6,
+            noise_sub_type: 0x19,
+            eq_layout: EQ_LAYOUT_TEN_BAND,
+            battery_layout: BATTERY_SINGLE,
+            battery_pair_sub: 0,
+            battery_case_sub: 0,
+            has_codec: 1,
+            has_dsee: 1,
+            has_speak_to_chat: 1,
+            pad0: 0, pad1: 0, pad2: 0,
+            preset_bits_0: xm6_preset_bits_lo(),
+            preset_bits_1: 0,
+            preset_bits_2: custom_preset_bits_hi(),
+            preset_bits_3: 0,
+        }
+    } else if built_in_id == PROFILE_WH1000XM5 {
+        ProfileSpec {
+            built_in_id: PROFILE_WH1000XM5,
+            noise_sub_type: 0x17,
+            eq_layout: EQ_LAYOUT_CLEAR_BASS_SIX,
+            battery_layout: BATTERY_SINGLE,
+            battery_pair_sub: 0,
+            battery_case_sub: 0,
+            has_codec: 1,
+            has_dsee: 1,
+            has_speak_to_chat: 1,
+            pad0: 0, pad1: 0, pad2: 0,
+            preset_bits_0: six_band_preset_bits_lo(),
+            preset_bits_1: 0,
+            preset_bits_2: custom_preset_bits_hi(),
+            preset_bits_3: 0,
+        }
+    } else if built_in_id == PROFILE_WF1000XM5 {
+        ProfileSpec {
+            built_in_id: PROFILE_WF1000XM5,
+            noise_sub_type: 0x17,
+            eq_layout: EQ_LAYOUT_CLEAR_BASS_SIX,
+            battery_layout: BATTERY_EARBUDS,
+            battery_pair_sub: 0x09,
+            battery_case_sub: 0x0A,
+            has_codec: 1,
+            has_dsee: 1,
+            has_speak_to_chat: 1,
+            pad0: 0, pad1: 0, pad2: 0,
+            preset_bits_0: six_band_preset_bits_lo(),
+            preset_bits_1: 0,
+            preset_bits_2: custom_preset_bits_hi(),
+            preset_bits_3: 0,
+        }
+    } else if built_in_id == PROFILE_ULT_WEAR {
+        ProfileSpec {
+            built_in_id: PROFILE_ULT_WEAR,
+            noise_sub_type: 0x17,
+            eq_layout: EQ_LAYOUT_ULT_SIX,
+            battery_layout: BATTERY_SINGLE,
+            battery_pair_sub: 0,
+            battery_case_sub: 0,
+            has_codec: 1,
+            has_dsee: 0,
+            has_speak_to_chat: 0,
+            pad0: 0, pad1: 0, pad2: 0,
+            preset_bits_0: six_band_preset_bits_lo(),
+            preset_bits_1: 0,
+            preset_bits_2: custom_preset_bits_hi(),
+            preset_bits_3: 0,
+        }
+    } else {
+        ProfileSpec {
+            built_in_id: PROFILE_DISCOVERY,
+            noise_sub_type: 0,
+            eq_layout: EQ_LAYOUT_NONE,
+            battery_layout: BATTERY_NONE,
+            battery_pair_sub: 0,
+            battery_case_sub: 0,
+            has_codec: 0,
+            has_dsee: 0,
+            has_speak_to_chat: 0,
+            pad0: 0, pad1: 0, pad2: 0,
+            preset_bits_0: 0,
+            preset_bits_1: 0,
+            preset_bits_2: 0,
+            preset_bits_3: 0,
+        }
+    }
+}
+
+/// Checks whether a read body is in this profile's exact allowedReads set (#29, zero heap allocs).
+pub fn is_allowed_read(body: [u8], spec: ProfileSpec) -> bool {
+    let n = body.len()
+    if n == 2 {
+        let op = body[0]
+        let sub = body[1]
+        // Identify reads (allowed on every profile including discovery)
+        if op == 0x00 && sub == 0x00 { return true } // Handshake.query
+        if op == 0x04 && sub == 0x01 { return true } // ModelName.query
+        if op == 0x04 && sub == 0x02 { return true } // Firmware.query
+        if op == 0x22 {
+            if spec.battery_layout == BATTERY_SINGLE && sub == 0x00 { return true }
+            if spec.battery_layout == BATTERY_EARBUDS && (sub == spec.battery_pair_sub || sub == spec.battery_case_sub) {
+                return true
+            }
+            return false
+        }
+        if op == 0x12 && sub == 0x02 { return spec.has_codec != 0 }
+        if op == 0x66 { return spec.noise_sub_type != 0 && sub == spec.noise_sub_type }
+        if op == 0x56 {
+            if spec.eq_layout == EQ_LAYOUT_ULT_SIX { return sub == 0x03 }
+            if spec.eq_layout == EQ_LAYOUT_TEN_BAND || spec.eq_layout == EQ_LAYOUT_CLEAR_BASS_SIX {
+                return sub == 0x00
+            }
+            return false
+        }
+        if op == 0x5A && sub == 0x00 { return spec.eq_layout == EQ_LAYOUT_TEN_BAND }
+        if op == 0xE6 && sub == 0x01 { return spec.has_dsee != 0 }
+        if op == 0xF6 && sub == 0x0C { return spec.has_speak_to_chat != 0 }
+        return false
+    }
+    if n == 3 && body[0] == 0x50 && body[2] == 0x01 {
+        if spec.eq_layout == EQ_LAYOUT_ULT_SIX { return body[1] == 0x03 }
+        if spec.eq_layout == EQ_LAYOUT_TEN_BAND || spec.eq_layout == EQ_LAYOUT_CLEAR_BASS_SIX {
+            return body[1] == 0x00
+        }
+        return false
+    }
+    false
+}
+
+fn ascii_upper(b: u8) -> u8 {
+    if b >= 97 && b <= 122 { b - 32 } else { b }
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20
+}
+
+fn eq_trimmed_ascii_ci(bytes: [u8], target: [u8]) -> bool {
+    let start: u64 = 0
+    let end: u64 = bytes.len()
+    while start < end && is_ascii_ws(bytes[start]) {
+        start += 1
+    }
+    while end > start && is_ascii_ws(bytes[end - 1]) {
+        end -= 1
+    }
+    if (end - start) != target.len() {
+        return false
+    }
+    for i in 0..target.len() {
+        if ascii_upper(bytes[start + i]) != target[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Plans the ordered refresh read list for any ProfileSpec into caller-owned `out`.
+/// Wire format: `[count, (body_len, match_sub_type, body_bytes...)*]`. Zero heap allocations.
+pub fn plan_refresh_reads(spec: ProfileSpec, mut out: [u8]) -> WireResult {
+    // Pass 1: compute exact required byte length and entry count
+    let count: u8 = 1 // Firmware [0x04, 0x02]
+    let needed: u64 = 1 + 4 // count + (len=2, match=1, 0x04, 0x02)
+    if spec.battery_layout == BATTERY_SINGLE {
+        count += 1
+        needed += 4
+    } else if spec.battery_layout == BATTERY_EARBUDS {
+        count += 2
+        needed += 8
+    }
+    if spec.has_codec != 0 {
+        count += 1
+        needed += 4
+    }
+    if spec.noise_sub_type != 0 {
+        count += 1
+        needed += 4
+    }
+    if spec.eq_layout == EQ_LAYOUT_ULT_SIX {
+        count += 2
+        needed += 5 + 4 // [50 03 01] (len=3, match=1) + [56 03] (len=2, match=1)
+    } else if spec.eq_layout == EQ_LAYOUT_TEN_BAND {
+        count += 3
+        needed += 5 + 4 + 4 // [50 00 01] (match=0) + [5A 00] + [56 00]
+    } else if spec.eq_layout == EQ_LAYOUT_CLEAR_BASS_SIX {
+        count += 2
+        needed += 5 + 4 // [50 00 01] (match=0) + [56 00]
+    }
+    if spec.has_dsee != 0 {
+        count += 1
+        needed += 4
+    }
+    if spec.has_speak_to_chat != 0 {
+        count += 1
+        needed += 4
+    }
+
+    if out.len() < needed {
+        return err_result(WIRE_ERR_BUFFER_TOO_SMALL, 0, needed)
+    }
+
+    // Pass 2: emit exact ordered reads matching DeviceProfile.refreshReads
+    out[0] = count
+    let pos: u64 = 1
+    // Firmware [0x04, 0x02], matchSubType=1
+    out[pos] = 2; out[pos + 1] = 1; out[pos + 2] = 0x04; out[pos + 3] = 0x02; pos += 4
+    if spec.battery_layout == BATTERY_SINGLE {
+        out[pos] = 2; out[pos + 1] = 1; out[pos + 2] = 0x22; out[pos + 3] = 0x00; pos += 4
+    } else if spec.battery_layout == BATTERY_EARBUDS {
+        out[pos] = 2; out[pos + 1] = 1; out[pos + 2] = 0x22; out[pos + 3] = spec.battery_pair_sub; pos += 4
+        out[pos] = 2; out[pos + 1] = 1; out[pos + 2] = 0x22; out[pos + 3] = spec.battery_case_sub; pos += 4
+    }
+    if spec.has_codec != 0 {
+        out[pos] = 2; out[pos + 1] = 1; out[pos + 2] = 0x12; out[pos + 3] = 0x02; pos += 4
+    }
+    if spec.noise_sub_type != 0 {
+        out[pos] = 2; out[pos + 1] = 1; out[pos + 2] = 0x66; out[pos + 3] = spec.noise_sub_type; pos += 4
+    }
+    if spec.eq_layout == EQ_LAYOUT_ULT_SIX {
+        out[pos] = 3; out[pos + 1] = 1; out[pos + 2] = 0x50; out[pos + 3] = 0x03; out[pos + 4] = 0x01; pos += 5
+        out[pos] = 2; out[pos + 1] = 1; out[pos + 2] = 0x56; out[pos + 3] = 0x03; pos += 4
+    } else if spec.eq_layout == EQ_LAYOUT_TEN_BAND {
+        out[pos] = 3; out[pos + 1] = 0; out[pos + 2] = 0x50; out[pos + 3] = 0x00; out[pos + 4] = 0x01; pos += 5
+        out[pos] = 2; out[pos + 1] = 1; out[pos + 2] = 0x5A; out[pos + 3] = 0x00; pos += 4
+        out[pos] = 2; out[pos + 1] = 1; out[pos + 2] = 0x56; out[pos + 3] = 0x00; pos += 4
+    } else if spec.eq_layout == EQ_LAYOUT_CLEAR_BASS_SIX {
+        out[pos] = 3; out[pos + 1] = 0; out[pos + 2] = 0x50; out[pos + 3] = 0x00; out[pos + 4] = 0x01; pos += 5
+        out[pos] = 2; out[pos + 1] = 1; out[pos + 2] = 0x56; out[pos + 3] = 0x00; pos += 4
+    }
+    if spec.has_dsee != 0 {
+        out[pos] = 2; out[pos + 1] = 1; out[pos + 2] = 0xE6; out[pos + 3] = 0x01; pos += 4
+    }
+    if spec.has_speak_to_chat != 0 {
+        out[pos] = 2; out[pos + 1] = 1; out[pos + 2] = 0xF6; out[pos + 3] = 0x0C; pos += 4
+    }
+    ok_result(pos, needed)
+}
+
+/// Exact whole-string model match (case-insensitive, space-trimmed). Returns PROFILE_DISCOVERY (0) for unknown/legacy.
+pub fn match_profile_model(model: [u8]) -> u8 {
+    if eq_trimmed_ascii_ci(model, [87, 72, 45, 49, 48, 48, 48, 88, 77, 54]) { // WH-1000XM6
+        return PROFILE_WH1000XM6
+    }
+    if eq_trimmed_ascii_ci(model, [87, 72, 45, 49, 48, 48, 48, 88, 77, 53]) { // WH-1000XM5
+        return PROFILE_WH1000XM5
+    }
+    if eq_trimmed_ascii_ci(model, [87, 70, 45, 49, 48, 48, 48, 88, 77, 53]) { // WF-1000XM5
+        return PROFILE_WF1000XM5
+    }
+    if eq_trimmed_ascii_ci(model, [85, 76, 84, 32, 87, 69, 65, 82]) { // ULT WEAR
+        return PROFILE_ULT_WEAR
+    }
+    if eq_trimmed_ascii_ci(model, [87, 72, 45, 85, 76, 84, 57, 48, 48, 78]) { // WH-ULT900N
+        return PROFILE_ULT_WEAR
+    }
+    PROFILE_DISCOVERY
+}

@@ -40,6 +40,7 @@ final class ListeningMetrics {
     }
     private(set) var historySupport: HistorySupportStatus = .supported
     private(set) var storageError: String?
+    @ObservationIgnored private var storageErrorKind: MetricsDataKind?
     private(set) var isSleeping = false
     private(set) var isAudioOutputActive = false
     private(set) var lastBatteryEvaluation = BatteryForecastEvaluation(
@@ -83,6 +84,8 @@ final class ListeningMetrics {
     @ObservationIgnored private var stopped = false
     /// Files that failed to decode or used a newer schema; never overwritten automatically.
     @ObservationIgnored private var protectedFromOverwrite: Set<MetricsDataKind> = []
+    /// Tracks an index save that failed with a transient retryable error so shutdown retries it (A-S3-05).
+    @ObservationIgnored private var dirtyIndex = false
 
     // MARK: - Initialization
 
@@ -202,6 +205,7 @@ final class ListeningMetrics {
             }
         } catch {
             storageError = store?.lastError ?? error.localizedDescription
+            storageErrorKind = nil
             connectedRawAddress = nil
             recomputePublishedState()
             return
@@ -292,6 +296,9 @@ final class ListeningMetrics {
         cancelCheckpointTimer()
         cancelBatteryTimers()
         cancelRetentionTasks()
+        if dirtyIndex {
+            _ = persistIndex()
+        }
         store?.flushPendingSaves()
         store?.drainIO()
         sleepObserverBag.removeAll()
@@ -408,11 +415,26 @@ final class ListeningMetrics {
     }
 
     /// Called only by the visible panel. Never mark a different or previously selected headset.
+    /// Short-circuits cheap preconditions before invoking `evaluateBattery` so stopped/sleeping/disconnected
+    /// calls never trigger synchronous disk loads or mutate `storageError` (N-S3-03).
     func claimCalibrationNotice(for deviceID: String) -> Bool {
-        guard !stopped, !isSampleMode, !isSleeping, connectedDeviceID == deviceID,
-              let index = indexFile.devices.firstIndex(where: { $0.id == deviceID }),
-              indexFile.devices[index].calibrationNoticeShown != true,
-              evaluateBattery(for: deviceID).phase == .complete else { return false }
+        guard let index = indexFile.devices.firstIndex(where: { $0.id == deviceID }) else { return false }
+        let alreadyShown = indexFile.devices[index].calibrationNoticeShown == true
+        let connectedMatch = connectedDeviceID == deviceID
+        let phase: BatteryCalibrationPhase?
+        if !stopped && !isSampleMode && !isSleeping && connectedMatch && !alreadyShown {
+            phase = evaluateBattery(for: deviceID).phase
+        } else {
+            phase = nil
+        }
+        guard BloodMetricsBridge.canClaimCalibrationNotice(
+            stopped: stopped,
+            sample: isSampleMode,
+            sleeping: isSleeping,
+            connectedMatch: connectedMatch,
+            alreadyShown: alreadyShown,
+            phase: phase
+        ) else { return false }
         var updated = indexFile
         updated.devices[index].calibrationNoticeShown = true
         guard persistIndex(updated) else { return false }
@@ -474,16 +496,33 @@ final class ListeningMetrics {
         guard let store, !isSampleMode else { return true }
         let priorError = store.protectionError(for: kind)
         do {
+            let cleanupWarning: String?
             switch kind {
-            case .history(let id): try store.clearHistory(deviceID: id)
-            case .battery(let id): try store.clearBattery(deviceID: id)
+            case .history(let id): cleanupWarning = try store.clearHistory(deviceID: id)
+            case .battery(let id): cleanupWarning = try store.clearBattery(deviceID: id)
             case .index: return false
             }
-            protectedFromOverwrite.remove(kind)
-            if let priorError, storageError == priorError { storageError = store.remainingProtectionError }
+            // Canonical deletion succeeded! Clear in-memory records in the caller regardless of any
+            // post-clear staging warning, while preserving genuine integrity protection if recovery
+            // discovered a modified staging conflict (A-S3-23).
+            if store.protectionError(for: kind) != nil {
+                protectedFromOverwrite.insert(kind)
+                storageError = cleanupWarning ?? store.lastError
+                storageErrorKind = kind
+            } else {
+                protectedFromOverwrite.remove(kind)
+                if let cleanupWarning {
+                    storageError = cleanupWarning
+                    storageErrorKind = kind
+                } else if storageErrorKind == kind || (priorError != nil && storageError == priorError) {
+                    storageError = store.remainingProtectionError
+                    storageErrorKind = nil
+                }
+            }
             return true
         } catch {
             storageError = store.lastError ?? error.localizedDescription
+            storageErrorKind = kind
             return false
         }
     }
@@ -792,6 +831,7 @@ final class ListeningMetrics {
         } catch {
             protectedFromOverwrite.insert(.index)
             storageError = store.lastError ?? error.localizedDescription
+            storageErrorKind = .index
         }
     }
 
@@ -869,14 +909,21 @@ final class ListeningMetrics {
                 do {
                     let file = try store.loadHistory(deviceID: deviceID)
                     let calendar = HistoryAggregator.gregorianCalendar(timeZone: clock.timeZone)
-                    let (prunedFile, didPrune) = MetricsStore.pruneHistoryFile(file, relativeTo: clock.now, calendar: calendar)
+                    let (prunedFile, didPrune) = try MetricsStore.pruneHistoryFileChecked(file, relativeTo: clock.now, calendar: calendar)
                     if didPrune {
                         needsDeferredDiskPrune = true
                     }
-                    historyTrackers[deviceID] = HistoryTracker(clock: clock, initialBuckets: prunedFile.buckets)
+                    // Initialize directly from already-checked buckets so no redundant second prune can fail silently (A-S3-01).
+                    historyTrackers[deviceID] = HistoryTracker(clock: clock, prevalidatedBuckets: prunedFile.buckets)
+                } catch let error as MetricsStoreError {
+                    if error.isIntegrityFailure { protectedFromOverwrite.insert(kind) }
+                    storageError = store.lastError ?? error.localizedDescription
+                    storageErrorKind = kind
+                    historyTrackers[deviceID] = HistoryTracker(clock: clock)
                 } catch {
                     protectedFromOverwrite.insert(kind)
-                    storageError = store.lastError ?? error.localizedDescription
+                    storageError = error.localizedDescription
+                    storageErrorKind = kind
                     historyTrackers[deviceID] = HistoryTracker(clock: clock)
                 }
             } else {
@@ -888,7 +935,7 @@ final class ListeningMetrics {
             if let store, !isSampleMode, !protectedFromOverwrite.contains(kind) {
                 do {
                     let file = try store.loadBattery(deviceID: deviceID)
-                    let (prunedFile, didPrune) = MetricsStore.pruneBatteryFile(
+                    let (prunedFile, didPrune) = try MetricsStore.pruneBatteryFileChecked(
                         file,
                         retentionDays: batteryConfig.sampleRetentionDays,
                         relativeTo: clock.now
@@ -896,15 +943,22 @@ final class ListeningMetrics {
                     if didPrune {
                         needsDeferredDiskPrune = true
                     }
+                    // Initialize directly from already-checked file so no redundant second prune can fail silently (A-S3-01).
                     batteryLearners[deviceID] = BatteryLearner(
                         clock: clock,
                         config: batteryConfig,
-                        initialFile: prunedFile,
+                        prevalidatedFile: prunedFile,
                         treatInitialReadingAsFresh: false
                     )
+                } catch let error as MetricsStoreError {
+                    if error.isIntegrityFailure { protectedFromOverwrite.insert(kind) }
+                    storageError = store.lastError ?? error.localizedDescription
+                    storageErrorKind = kind
+                    batteryLearners[deviceID] = BatteryLearner(clock: clock, config: batteryConfig)
                 } catch {
                     protectedFromOverwrite.insert(kind)
-                    storageError = store.lastError ?? error.localizedDescription
+                    storageError = error.localizedDescription
+                    storageErrorKind = kind
                     batteryLearners[deviceID] = BatteryLearner(clock: clock, config: batteryConfig)
                 }
             } else {
@@ -986,35 +1040,119 @@ final class ListeningMetrics {
             batteryRetentionDays: batteryConfig.sampleRetentionDays
         )
         guard !stopped else { return }
-        if let error = result.errors.first { storageError = error }
+        if let first = result.fileErrors.first {
+            storageError = first.message
+            storageErrorKind = first.kind
+        }
     }
 
     @discardableResult
     private func persistIndex(_ candidate: MetricsIndexFile? = nil) -> Bool {
         guard let store, !isSampleMode, !protectedFromOverwrite.contains(.index) else { return false }
         do {
-            try store.saveIndex(candidate ?? indexFile)
+            let outcome = try store.commitIndexWithOutcome(candidate ?? indexFile)
+            if candidate == nil { dirtyIndex = false }
+            if let conflict = outcome.integrityConflict {
+                // Canonical index commit succeeded, then final staging cleanup detected an integrity conflict:
+                // preserve conflict protection AND report committed success so receipts like calibrationNoticeShown
+                // are reconciled exactly once across current session and reopen (A-S3-27).
+                protectedFromOverwrite.insert(.index)
+                storageError = store.lastError ?? conflict.localizedDescription
+                storageErrorKind = .index
+            } else if let cleanupWarning = outcome.cleanupWarning {
+                storageError = cleanupWarning
+                storageErrorKind = .index
+            }
             return true
-        } catch {
+        } catch let error as MetricsStoreError {
+            if error.isIntegrityFailure {
+                protectedFromOverwrite.insert(.index)
+                dirtyIndex = false
+            } else if candidate == nil {
+                dirtyIndex = true
+            }
             storageError = store.lastError ?? error.localizedDescription
+            storageErrorKind = .index
+            return false
+        } catch {
+            if candidate == nil { dirtyIndex = true }
+            storageError = store.lastError ?? error.localizedDescription
+            storageErrorKind = .index
+            return false
+        }
+    }
+
+    private func flushHistorySync(deviceID: String, generation: UInt64) -> Bool {
+        let kind = MetricsDataKind.history(deviceID: deviceID)
+        guard let store, !isSampleMode, !protectedFromOverwrite.contains(kind), let tracker = historyTrackers[deviceID] else { return true }
+        let calendar = HistoryAggregator.gregorianCalendar(timeZone: clock.timeZone)
+        do {
+            let buckets = try tracker.exportBucketsChecked(relativeTo: clock.now, calendar: calendar)
+            let file = HistoryStoreFile(
+                schemaVersion: HistoryStoreFile.currentSchemaVersion,
+                buckets: buckets
+            )
+            if let warning = try store.persistHistorySync(file, deviceID: deviceID, generation: generation, removeIfEmpty: file.buckets.isEmpty),
+               store.currentGeneration(for: kind) == generation {
+                storageError = warning
+                storageErrorKind = kind
+            }
+            return true
+        } catch let error as MetricsStoreError {
+            guard store.currentGeneration(for: kind) == generation else { return true }
+            storageError = error.localizedDescription
+            storageErrorKind = kind
+            if error.isIntegrityFailure {
+                protectedFromOverwrite.insert(kind)
+                return true
+            }
+            return false
+        } catch {
+            guard store.currentGeneration(for: kind) == generation else { return true }
+            storageError = error.localizedDescription
+            storageErrorKind = kind
+            return false
+        }
+    }
+
+    private func flushBatterySync(deviceID: String, generation: UInt64) -> Bool {
+        let kind = MetricsDataKind.battery(deviceID: deviceID)
+        guard let store, !isSampleMode, !protectedFromOverwrite.contains(kind), let learner = batteryLearners[deviceID] else { return true }
+        do {
+            let file = try learner.exportFileChecked()
+            let isEmpty = file.segments.isEmpty && file.lastReading == nil
+            if let warning = try store.persistBatterySync(file, deviceID: deviceID, generation: generation, removeIfEmpty: isEmpty),
+               store.currentGeneration(for: kind) == generation {
+                storageError = warning
+                storageErrorKind = kind
+            }
+            return true
+        } catch let error as MetricsStoreError {
+            guard store.currentGeneration(for: kind) == generation else { return true }
+            storageError = error.localizedDescription
+            storageErrorKind = kind
+            if error.isIntegrityFailure {
+                protectedFromOverwrite.insert(kind)
+                return true
+            }
+            return false
+        } catch {
+            guard store.currentGeneration(for: kind) == generation else { return true }
+            storageError = error.localizedDescription
+            storageErrorKind = kind
             return false
         }
     }
 
     private func saveHistoryNow(deviceID: String) {
         let kind = MetricsDataKind.history(deviceID: deviceID)
-        guard let store, !isSampleMode, !protectedFromOverwrite.contains(kind), let tracker = historyTrackers[deviceID] else { return }
+        guard let store, !isSampleMode, !protectedFromOverwrite.contains(kind), historyTrackers[deviceID] != nil else { return }
         store.cancelPendingSave(for: kind)
         let gen = store.bumpGeneration(for: kind)
-        let calendar = HistoryAggregator.gregorianCalendar(timeZone: clock.timeZone)
-        let file = HistoryStoreFile(
-            schemaVersion: HistoryStoreFile.currentSchemaVersion,
-            buckets: MetricsStore.pruneHistoryBuckets(tracker.buckets, relativeTo: clock.now, calendar: calendar)
-        )
-        do {
-            try store.persistHistorySync(file, deviceID: deviceID, generation: gen, removeIfEmpty: file.buckets.isEmpty)
-        } catch {
-            storageError = store.lastError ?? error.localizedDescription
+        if !flushHistorySync(deviceID: deviceID, generation: gen) {
+            store.retainDirtySave(kind: kind, generation: gen) { [weak self] nextGen in
+                self?.flushHistorySync(deviceID: deviceID, generation: nextGen) ?? true
+            }
         }
     }
 
@@ -1024,29 +1162,42 @@ final class ListeningMetrics {
         store.scheduleSave(
             kind: kind,
             delay: saveDebounceDelay,
-            asyncWrite: { [weak self] generation in
-                guard let self, !self.protectedFromOverwrite.contains(kind), let tracker = self.historyTrackers[deviceID] else { return }
+            asyncWrite: { [weak self] generation -> Bool in
+                guard let self, !self.protectedFromOverwrite.contains(kind), let tracker = self.historyTrackers[deviceID] else { return true }
                 let calendar = HistoryAggregator.gregorianCalendar(timeZone: self.clock.timeZone)
-                let file = HistoryStoreFile(
-                    schemaVersion: HistoryStoreFile.currentSchemaVersion,
-                    buckets: MetricsStore.pruneHistoryBuckets(tracker.buckets, relativeTo: self.clock.now, calendar: calendar)
-                )
-                if let error = await store.persistHistoryAsync(file, deviceID: deviceID, generation: generation, removeIfEmpty: file.buckets.isEmpty) {
+                do {
+                    let buckets = try tracker.exportBucketsChecked(relativeTo: self.clock.now, calendar: calendar)
+                    let file = HistoryStoreFile(
+                        schemaVersion: HistoryStoreFile.currentSchemaVersion,
+                        buckets: buckets
+                    )
+                    let (error, warning) = await store.persistHistoryAsync(file, deviceID: deviceID, generation: generation, removeIfEmpty: file.buckets.isEmpty)
+                    if let error {
+                        // Recheck generation immediately after awaiting so a stale failure from before an explicit
+                        // clear or newer save cannot re-poison `protectedFromOverwrite` or `storageError` (A-S3-05).
+                        guard store.currentGeneration(for: kind) == generation else { return true }
+                        self.storageError = error.localizedDescription
+                        self.storageErrorKind = kind
+                        if error.isIntegrityFailure {
+                            self.protectedFromOverwrite.insert(kind)
+                            return true
+                        }
+                        return false
+                    }
+                    if let warning, store.currentGeneration(for: kind) == generation {
+                        self.storageError = warning
+                        self.storageErrorKind = kind
+                    }
+                    return true
+                } catch {
+                    guard store.currentGeneration(for: kind) == generation else { return true }
                     self.storageError = error.localizedDescription
+                    self.storageErrorKind = kind
+                    return false
                 }
             },
-            syncFlush: { [weak self] generation in
-                guard let self, !self.protectedFromOverwrite.contains(kind), let tracker = self.historyTrackers[deviceID] else { return }
-                let calendar = HistoryAggregator.gregorianCalendar(timeZone: self.clock.timeZone)
-                let file = HistoryStoreFile(
-                    schemaVersion: HistoryStoreFile.currentSchemaVersion,
-                    buckets: MetricsStore.pruneHistoryBuckets(tracker.buckets, relativeTo: self.clock.now, calendar: calendar)
-                )
-                do {
-                    try store.persistHistorySync(file, deviceID: deviceID, generation: generation, removeIfEmpty: file.buckets.isEmpty)
-                } catch {
-                    self.storageError = store.lastError ?? error.localizedDescription
-                }
+            syncFlush: { [weak self] generation -> Bool in
+                self?.flushHistorySync(deviceID: deviceID, generation: generation) ?? true
             }
         )
     }
@@ -1057,23 +1208,38 @@ final class ListeningMetrics {
         store.scheduleSave(
             kind: kind,
             delay: saveDebounceDelay,
-            asyncWrite: { [weak self] generation in
-                guard let self, !self.protectedFromOverwrite.contains(kind), let learner = self.batteryLearners[deviceID] else { return }
-                let file = learner.exportFile()
-                let isEmpty = file.segments.isEmpty && file.lastReading == nil
-                if let error = await store.persistBatteryAsync(file, deviceID: deviceID, generation: generation, removeIfEmpty: isEmpty) {
+            asyncWrite: { [weak self] generation -> Bool in
+                guard let self, !self.protectedFromOverwrite.contains(kind), let learner = self.batteryLearners[deviceID] else { return true }
+                do {
+                    let file = try learner.exportFileChecked()
+                    let isEmpty = file.segments.isEmpty && file.lastReading == nil
+                    let (error, warning) = await store.persistBatteryAsync(file, deviceID: deviceID, generation: generation, removeIfEmpty: isEmpty)
+                    if let error {
+                        // Recheck generation immediately after awaiting so a stale failure from before an explicit
+                        // clear or newer save cannot re-poison `protectedFromOverwrite` or `storageError` (A-S3-05).
+                        guard store.currentGeneration(for: kind) == generation else { return true }
+                        self.storageError = error.localizedDescription
+                        self.storageErrorKind = kind
+                        if error.isIntegrityFailure {
+                            self.protectedFromOverwrite.insert(kind)
+                            return true
+                        }
+                        return false
+                    }
+                    if let warning, store.currentGeneration(for: kind) == generation {
+                        self.storageError = warning
+                        self.storageErrorKind = kind
+                    }
+                    return true
+                } catch {
+                    guard store.currentGeneration(for: kind) == generation else { return true }
                     self.storageError = error.localizedDescription
+                    self.storageErrorKind = kind
+                    return false
                 }
             },
-            syncFlush: { [weak self] generation in
-                guard let self, !self.protectedFromOverwrite.contains(kind), let learner = self.batteryLearners[deviceID] else { return }
-                let file = learner.exportFile()
-                let isEmpty = file.segments.isEmpty && file.lastReading == nil
-                do {
-                    try store.persistBatterySync(file, deviceID: deviceID, generation: generation, removeIfEmpty: isEmpty)
-                } catch {
-                    self.storageError = store.lastError ?? error.localizedDescription
-                }
+            syncFlush: { [weak self] generation -> Bool in
+                self?.flushBatterySync(deviceID: deviceID, generation: generation) ?? true
             }
         )
     }

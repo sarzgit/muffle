@@ -1,0 +1,226 @@
+namespace muffle_core.session
+
+test "quick listen preflight refuses zero-level ambient, adaptive bytes, and non-3.1.5 firmware" {
+    let fw315: [u8; 5] = [51, 46, 49, 46, 53] // "3.1.5"
+    let fw314: [u8; 5] = [51, 46, 49, 46, 52] // "3.1.4"
+
+    let zero_lvl = plan_quick_listen_restore(fw315, [0x67, 0x19, 0x01, 1, 0, 0, 0, 0, 0])
+    assert zero_lvl.kind == QL_PLAN_REFUSED_ZERO_LEVEL
+    assert zero_lvl.step_count == 0
+
+    let adaptive = plan_quick_listen_restore(fw315, [0x67, 0x19, 0x01, 1, 0, 0, 12, 1, 0])
+    assert adaptive.kind == QL_PLAN_REFUSED_ADAPTIVE
+    assert adaptive.step_count == 0
+
+    let old_fw = plan_quick_listen_restore(fw314, [0x67, 0x19, 0x01, 1, 0, 0, 12, 0, 0])
+    assert old_fw.kind == QL_PLAN_REFUSED_FIRMWARE
+    assert old_fw.step_count == 0
+
+    let two_step = plan_quick_listen_restore(fw315, [0x67, 0x19, 0x01, 1, 0, 0, 12, 0, 0])
+    assert two_step.kind == QL_PLAN_TWO_STEP_RESTORE
+    assert two_step.step_count == 2
+    assert two_step.step1_mode == NOISE_MODE_AMBIENT && two_step.step1_level == 12 && two_step.step1_voice == 0
+    assert two_step.step2_mode == NOISE_MODE_CANCEL && two_step.step2_level == 12
+
+    let no_write = plan_quick_listen_restore(fw315, [0x67, 0x19, 0x01, 1, 1, 1, 20, 0, 0])
+    assert no_write.kind == QL_PLAN_NO_WRITE_NEEDED
+    assert no_write.step_count == 0
+}
+
+test "deadline parking returns negative sentinel when idle or broken" {
+    assert next_deadline(0, 0, 100.0, 10.0) < 0.0
+    assert next_deadline(1, 1, 100.0, 10.0) < 0.0
+    assert next_deadline(1, 0, 13.0, 10.0) == 13.0
+    assert next_deadline(1, 0, 9.0, 10.0) == 10.0
+    assert check_timeout(1, 10.0, 10.0) == 1
+    assert check_timeout(1, 10.1, 10.0) == 0
+    assert check_timeout(0, 10.0, 20.0) == 0
+}
+
+test "ult edit guard rejects dropped frames, incomplete frames, and mode conflicts" {
+    assert ult_edit_is_safe(0, 0, 0, 0, 1, 2, 1, 2)
+    assert !ult_edit_is_safe(0, 1, 0, 0, 1, 2, 1, 2)
+    assert !ult_edit_is_safe(0, 0, 1, 0, 1, 2, 1, 2)
+    assert !ult_edit_is_safe(0, 0, 0, 1, 1, 2, 1, 2)
+    assert !ult_edit_is_safe(0, 0, 0, 0, 1, 1, 1, 2)
+    assert !ult_edit_is_safe(0, 0, 0, 0, 1, 3, 1, 3)
+}
+
+test "noise confirmation enforces exact XM6 raw level + adaptive bytes and ULT 7-byte checks" {
+    let empty: [u8; 0] = []
+    let ult_reply: [u8; 7] = [0x67, 0x17, 0x01, 1, 1, 0, 14]
+    assert confirms_noise(ult_reply, PROFILE_ULT_WEAR, 0x17, NOISE_MODE_AMBIENT, 0, 14, 1, NOISE_MODE_AMBIENT, 0, 14, 1, ult_reply, 1, 14)
+    assert !confirms_noise(ult_reply, PROFILE_ULT_WEAR, 0x17, NOISE_MODE_AMBIENT, 0, 14, 1, NOISE_MODE_AMBIENT, 0, 14, 1, ult_reply, 1, 13)
+    let ult_bad_len: [u8; 8] = [0x67, 0x17, 0x01, 1, 1, 0, 14, 0]
+    assert !confirms_noise(ult_bad_len, PROFILE_ULT_WEAR, 0x17, NOISE_MODE_AMBIENT, 0, 14, 1, NOISE_MODE_AMBIENT, 0, 14, 0, empty, 1, 14)
+
+    // XM6 raw-zero Ambient level MUST NEVER confirm target level 1 (A3-S2-04)
+    let xm6_zero: [u8; 9] = [0x67, 0x19, 0x01, 1, 1, 0, 0, 0, 0]
+    assert !confirms_noise(xm6_zero, PROFILE_WH1000XM6, 0x19, NOISE_MODE_AMBIENT, 0, 1, 1, NOISE_MODE_AMBIENT, 0, 1, 1, xm6_zero, 0, 0)
+    // XM6 non-zero adaptive bytes rejected on both reply and latest raw
+    let xm6_adapt: [u8; 9] = [0x67, 0x19, 0x01, 1, 1, 0, 1, 1, 0]
+    let xm6_good: [u8; 9] = [0x67, 0x19, 0x01, 1, 1, 0, 1, 0, 0]
+    assert !confirms_noise(xm6_adapt, PROFILE_WH1000XM6, 0x19, NOISE_MODE_AMBIENT, 0, 1, 1, NOISE_MODE_AMBIENT, 0, 1, 1, xm6_good, 0, 0)
+    assert !confirms_noise(xm6_good, PROFILE_WH1000XM6, 0x19, NOISE_MODE_AMBIENT, 0, 1, 1, NOISE_MODE_AMBIENT, 0, 1, 1, xm6_adapt, 0, 0)
+    assert confirms_noise(xm6_good, PROFILE_WH1000XM6, 0x19, NOISE_MODE_AMBIENT, 0, 1, 1, NOISE_MODE_AMBIENT, 0, 1, 1, xm6_good, 0, 0)
+
+    // Live WH-1000XM5 / WF-1000XM5 (has_latest_raw == 1) also reject raw-zero Ambient confirmation (N4-S2-02)
+    let xm5_zero: [u8; 7] = [0x67, 0x17, 0x01, 1, 1, 0, 0]
+    let xm5_one: [u8; 7] = [0x67, 0x17, 0x01, 1, 1, 0, 1]
+    assert !confirms_noise(xm5_zero, PROFILE_WH1000XM5, 0x17, NOISE_MODE_AMBIENT, 0, 1, 1, NOISE_MODE_AMBIENT, 0, 1, 1, xm5_one, 0, 0)
+    assert !confirms_noise(xm5_one, PROFILE_WH1000XM5, 0x17, NOISE_MODE_AMBIENT, 0, 1, 1, NOISE_MODE_AMBIENT, 0, 1, 1, xm5_zero, 0, 0)
+    assert !confirms_noise(xm5_zero, PROFILE_WF1000XM5, 0x17, NOISE_MODE_AMBIENT, 0, 1, 1, NOISE_MODE_AMBIENT, 0, 1, 1, xm5_zero, 0, 0)
+    assert confirms_noise(xm5_one, PROFILE_WH1000XM5, 0x17, NOISE_MODE_AMBIENT, 0, 1, 1, NOISE_MODE_AMBIENT, 0, 1, 1, xm5_one, 0, 0)
+}
+
+test "quick listen hold state machine handles 10s timed, 30s hold, shortcut release, and recovery marker" {
+    let d_timed = step_quick_listen_hold(QL_EVENT_BEGIN_TIMED, QL_SOURCE_NONE, 0, 0, 0, 0, 1, 0, 0)
+    assert d_timed.allowed == 1 && d_timed.next_source == QL_SOURCE_TIMED && d_timed.timeout_seconds == 10
+
+    let d_panel = step_quick_listen_hold(QL_EVENT_BEGIN_PANEL, QL_SOURCE_NONE, 0, 0, 0, 0, 1, 0, 0)
+    assert d_panel.allowed == 1 && d_panel.next_source == QL_SOURCE_PANEL && d_panel.timeout_seconds == 30
+
+    let d_unsup = step_quick_listen_hold(QL_EVENT_BEGIN_SHORTCUT, QL_SOURCE_NONE, 0, 0, 0, 0, 0, 0, 0)
+    assert d_unsup.allowed == 0 && d_unsup.fail_reason == QL_FAIL_UNSUPPORTED
+
+    let d_up_wrong = step_quick_listen_hold(QL_EVENT_SHORTCUT_UP, QL_SOURCE_PANEL, 1, 0, 0, 0, 1, 0, 0)
+    assert d_up_wrong.allowed == 0
+    let d_up_ok = step_quick_listen_hold(QL_EVENT_SHORTCUT_UP, QL_SOURCE_SHORTCUT, 1, 0, 0, 0, 1, 0, 0)
+    assert d_up_ok.allowed == 1 && d_up_ok.should_end_action == 1
+    let d_up_early = step_quick_listen_hold(QL_EVENT_SHORTCUT_UP, QL_SOURCE_SHORTCUT, 1, 1, 0, 0, 1, 0, 0)
+    assert d_up_early.allowed == 1 && d_up_early.should_end_action == 0
+
+    let d_rst_keep = step_quick_listen_hold(QL_EVENT_RESET, QL_SOURCE_PANEL, 1, 0, 1, 0, 1, 0, 1)
+    assert d_rst_keep.allowed == 1 && d_rst_keep.clear_interrupted_marker == 0
+    let d_rst_clr = step_quick_listen_hold(QL_EVENT_RESET, QL_SOURCE_PANEL, 1, 0, 1, 0, 1, 0, 0)
+    assert d_rst_clr.allowed == 1 && d_rst_clr.clear_interrupted_marker == 1
+}
+
+test "simulate_xm6_reply handles extreme i32 band values without overflow" {
+    let out: [u8; 32] = [0; 32]
+    let presets: [u8; 1] = [0x00]
+    let extreme_bands: [i32; 10] = [2147483647, -2147483648, 0, 0, 0, 0, 0, 0, 0, 0]
+    let res = simulate_xm6_reply([0x56, 0x00], 0, 0, 0, 0, 1, 1, presets, 1, 0xA0, extreme_bands, 0, 0, mut out[0..32])
+    assert res.status == 0 && res.written == 14 && out[4] == 255 && out[5] == 0
+}
+
+test "panel read classifier keeps ULT reads primary and defers cached XM6 static metadata" {
+    assert classify_panel_read(PROFILE_ULT_WEAR, 0x50, 0x03, 1) == 1
+    assert classify_panel_read(PROFILE_ULT_WEAR, 0x04, 0x02, 1) == 1
+    assert classify_panel_read(PROFILE_WH1000XM6, 0xF6, 0x0C, 0) == 0
+    assert classify_panel_read(PROFILE_WH1000XM6, 0x04, 0x02, 0) == 2
+    assert classify_panel_read(PROFILE_WH1000XM6, 0x50, 0x00, 0) == 1
+    assert classify_panel_read(PROFILE_WH1000XM6, 0x50, 0x00, 1) == 2
+    assert classify_panel_read(PROFILE_WH1000XM6, 0x5A, 0x00, 1) == 2
+    assert classify_panel_read(PROFILE_WH1000XM6, 0x22, 0x00, 1) == 1
+}
+
+test "conversation step_receive, enqueue_check, and simulated XM6 replay" {
+    let empty: [u8; 0] = []
+    let xm6 = muffle_core.wire.profile_spec(PROFILE_WH1000XM6)
+
+    // Enqueue check (static + live advertised EQ capability enforcement, A5-S2-09)
+    let xm6_caps: [u8; 2] = [0x00, 0x30]
+    assert enqueue_check(0, [0xE8, 0x01, 0x01], xm6, 1, 1, 0, 0, 0, empty).status == 0
+    assert enqueue_check(0, [0xE8, 0x01, 0x01], xm6, 0, 1, 0, 0, 0, empty).status != 0 // mismatch read/setter
+    assert enqueue_check(1, [0x22, 0x00], xm6, 0, 1, 0, 0, 0, empty).status == 9 // broken
+    // EQ setter rejected when live capability is absent, has wrong dims, or omits the requested preset
+    assert enqueue_check(0, [0x58, 0x00, 0x30, 0x00], xm6, 1, 1, 0, 0, 0, empty).status != 0
+    assert enqueue_check(0, [0x58, 0x00, 0x30, 0x00], xm6, 1, 1, 1, 6, 13, xm6_caps).status != 0
+    assert enqueue_check(0, [0x58, 0x00, 0x31, 0x00], xm6, 1, 1, 1, 10, 13, xm6_caps).status != 0
+    assert enqueue_check(0, [0x58, 0x00, 0x30, 0x00], xm6, 1, 1, 1, 10, 13, xm6_caps).status == 0
+    // Backwards-compatible static-only enqueue check when require_live_eq_cap == 0
+    assert enqueue_check(0, [0x58, 0x00, 0x30, 0x00], xm6, 1, 0, 0, 0, 0, empty).status == 0
+
+    // ACK transitions via step_receive
+    let s1 = step_receive(0, 1, 0, 0, 1, 0, 1, 2, 0x01, 1, empty, 0, 0, 0, 0)
+    assert s1.action == RX_ACTION_ACK_FINISH_SETTER && s1.next_sequence == 1
+    let s2 = step_receive(0, 1, 0, 0, 0, 1, 1, 2, 0x01, 1, empty, 0x23, 1, 0x00, 0)
+    assert s2.action == RX_ACTION_ACK_FINISH_EARLY_REPLY && s2.next_sequence == 1
+    let s3 = step_receive(0, 1, 0, 0, 0, 0, 1, 2, 0x01, 1, empty, 0x23, 1, 0x00, 0)
+    assert s3.action == RX_ACTION_ACK_MARK_ACKED && s3.next_sequence == 1
+    // Non-empty ACK and invalid-sequence ACK are ignored without advancing state (A9-S2-03)
+    let bad_ack_body: [u8; 1] = [0xFF]
+    let s_bad_ack = step_receive(0, 1, 0, 0, 1, 0, 1, 2, 0x01, 1, bad_ack_body, 0, 0, 0, 0)
+    assert s_bad_ack.action == RX_ACTION_IGNORE
+    let s_bad_seq = step_receive(0, 1, 0, 0, 1, 0, 1, 2, 0x01, 2, empty, 0, 0, 0, 0)
+    assert s_bad_seq.action == RX_ACTION_IGNORE
+
+    // Matching acked reply delivers and finishes read
+    let bat: [u8; 4] = [0x23, 0x00, 80, 0]
+    let s4 = step_receive(0, 1, 1, 0, 0, 0, 1, 2, 0x0C, 0, bat, 0x23, 1, 0x00, 0)
+    assert s4.action == RX_ACTION_DELIVER_AND_FINISH_READ && s4.observe_expected == 1 && s4.send_ack == 1 && s4.deliver == 1
+
+    // Duplicate non-ACK sends ACK only
+    let s5 = step_receive(0, 1, 1, 0, 0, 0, 1, 2, 0x0C, 0, bat, 0x23, 1, 0x00, 1)
+    assert s5.action == RX_ACTION_DUP_SEND_ACK_ONLY && s5.send_ack == 1 && s5.deliver == 0
+
+    // Simulated XM6 replay: Cancel setter retains prior voice=1 and level=12
+    let out: [u8; 32] = [0; 32]
+    let presets: [u8; 2] = [0x00, 0x30]
+    let bands: [i32; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let cancel_set: [u8; 9] = [0x68, 0x19, 0x01, 1, 0, 0, 1, 0, 0]
+    let sim = simulate_xm6_reply(cancel_set, 1, 1, NOISE_MODE_AMBIENT, 1, 12, 1, presets, 1, 0x00, bands, 1, 1, mut out[0..32])
+    assert sim.status == 0 && sim.written == 9
+    assert out[0] == 0x69 && out[5] == 1 && out[6] == 12
+
+    // Strict DSEE & EQ confirmations
+    assert confirms_dsee([0xE7, 0x01, 0x01], 1, 1, 1)
+    assert !confirms_dsee([0xE7, 0x01, 0x01, 0x00], 1, 1, 1)
+    assert !confirms_dsee([0xE7, 0x01, 0x01], 1, 0, 1)
+    let good_eq: [u8; 14] = [0x57, 0x00, 0xA0, 10, 6, 7, 6, 6, 6, 6, 6, 6, 6, 6]
+    let exp_bands: [i32; 10] = [0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert confirms_eq(good_eq, 1, 6, 0xA0, 1, exp_bands, 1, 0xA0, 1)
+    assert !confirms_eq([0x57, 0x00, 0xA0, 0], 1, 6, 0xA0, 0, exp_bands, 1, 0xA0, 1)
+}
+
+test "plan_pump_queue_progression_and_incomplete_frame_guard" {
+    let xm6 = muffle_core.wire.profile_spec(PROFILE_WH1000XM6)
+    let caps: [u8; 2] = [0x00, 0x30]
+    let eq_set: [u8; 4] = [0x58, 0x00, 0x30, 0x00]
+    let bat_read: [u8; 2] = [0x22, 0x00]
+
+    // 1. Valid setter pumps cleanly when idle and no incomplete frame
+    let p_ok = plan_pump(0, 0, 2, 1, 0, 0, 1, eq_set, xm6, 1, 1, 1, 10, 13, caps, 10.0, 3.0)
+    assert p_ok.action == PUMP_ENCODE_AND_SEND && p_ok.deadline == 13.0
+
+    // 2. Setter refused + paired confirm read cancelled atomically when incomplete or corrupt frame active
+    let p_inc = plan_pump(0, 0, 2, 1, 1, 0, 1, eq_set, xm6, 1, 1, 1, 10, 13, caps, 10.0, 3.0)
+    assert p_inc.action == PUMP_FAIL_AND_CANCEL_PAIRED && p_inc.wire_status == PUMP_ERR_INCOMPLETE_FRAME
+    let p_cor = plan_pump(0, 0, 2, 1, 0, 1, 1, eq_set, xm6, 1, 1, 1, 10, 13, caps, 10.0, 3.0)
+    assert p_cor.action == PUMP_FAIL_AND_CANCEL_PAIRED && p_cor.wire_status == PUMP_ERR_INCOMPLETE_FRAME
+
+    // 3. Ordinary read still pumps normally even while an incomplete frame is buffered
+    let p_read = plan_pump(0, 0, 1, 1, 1, 0, 0, bat_read, xm6, 0, 1, 1, 10, 13, caps, 10.0, 3.0)
+    assert p_read.action == PUMP_ENCODE_AND_SEND && p_read.deadline == 13.0
+
+    // 4. Revoked live EQ capability refuses setter AND atomically cancels paired confirm read
+    let p_rev = plan_pump(0, 0, 2, 1, 0, 0, 1, eq_set, xm6, 1, 1, 0, 0, 0, caps, 10.0, 3.0)
+    assert p_rev.action == PUMP_FAIL_AND_CANCEL_PAIRED && p_rev.wire_status == muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND
+}
+
+test "handshake_progression_state_machine" {
+    let q: [u8; 4] = [0; 4]
+    let empty: [u8; 0] = []
+    let s0 = step_handshake(0, 0, empty, mut q[0..4])
+    assert s0.action == HS_SEND_QUERY && s0.next_stage == 1 && s0.query_len == 2 && q[0] == 0x00 && q[1] == 0x00
+
+    let good_hello: [u8; 8] = [0x01, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00]
+    let s1 = step_handshake(1, 1, good_hello, mut q[0..4])
+    assert s1.action == HS_SEND_QUERY && s1.next_stage == 2 && s1.query_len == 2 && q[0] == 0x04 && q[1] == 0x01
+
+    // Bad v2 hello rejected
+    let bad_hello: [u8; 8] = [0x01, 0x00, 0x00, 0x02, 0x00, 0x01, 0x01, 0x00]
+    assert step_handshake(1, 1, bad_hello, mut q[0..4]).action == HS_FAIL_HANDSHAKE
+
+    // Exact WH-1000XM6 model reply completes with PROFILE_WH1000XM6
+    let xm6_rep: [u8; 13] = [0x05, 0x01, 10, 87, 72, 45, 49, 48, 48, 48, 88, 77, 54]
+    let s2 = step_handshake(2, 1, xm6_rep, mut q[0..4])
+    assert s2.action == HS_COMPLETE && s2.profile_id == PROFILE_WH1000XM6
+
+    // Unknown printable model fails as unsupported; non-ASCII fails as handshake error
+    let other_rep: [u8; 8] = [0x05, 0x01, 5, 79, 84, 72, 69, 82]
+    assert step_handshake(2, 1, other_rep, mut q[0..4]).action == HS_FAIL_UNSUPPORTED
+    let bad_ascii: [u8; 4] = [0x05, 0x01, 1, 0x01]
+    assert step_handshake(2, 1, bad_ascii, mut q[0..4]).action == HS_FAIL_HANDSHAKE
+}

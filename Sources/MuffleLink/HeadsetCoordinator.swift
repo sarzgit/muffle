@@ -1,3 +1,5 @@
+import BloodBridge
+import BloodMuffle
 import Foundation
 import MuffleWire
 
@@ -5,31 +7,105 @@ import MuffleWire
 /// All admission checks and the final enqueue run synchronously on the channel's actor.
 @MainActor
 public final class HeadsetCoordinator {
-    typealias Completion = (Result<Packet?, Error>) -> Void
+    package typealias Completion = (Result<Packet?, Error>) -> Void
     typealias Send = (Request, @escaping Completion) -> Void
+    typealias SendAuthorized = (Request, WriteAuthorization?, @escaping Completion) -> Void
     enum Refresh: CaseIterable { case live, battery, metadata }
 
     var send: Send?
+    var sendAuthorized: SendAuthorized?
     var idle: () -> Bool = { true }
     var incompleteFrame: () -> Bool = { false }
     var onSample: ((Battery?) -> Void)?
     var onNoise: ((XM6Noise, Bool) -> Void)?
     // Only fresh firmware reports from this connection count, never the panel cache.
     private var liveFirmware: String?
-    private var restoreDisabled = false
+    private(set) var restoreDisabled = false
     var supportsRestore: (XM6Noise) -> Bool = { _ in false }
+    private var hardwareRestoreActive = false
+    /// Injectable Blood restore planner hook (defaults to `muffle_session_plan_quick_listen_restore`)
+    /// so tests can inject defective Blood plans and prove admission + restoration both reject them (A2-S2-07).
+    package var bloodRestorePlanner: ((String, XM6Noise) -> muffle_core_session_QuickListenRestorePlan?)?
 
     func useHardwareRestorePolicy() {
+        hardwareRestoreActive = true
         supportsRestore = { [weak self] report in
-            // Verified on 3.1.5 using a confirmed Ambient step before returning to
-            // Cancel or Off. See docs/xm6-capture.md for the measured transitions.
-            guard let self, !restoreDisabled, liveFirmware == "3.1.5" else { return false }
-            return report.reproducible != nil
+            // Verify the COMPLETE restoration plan BEFORE temporary Quick Listen activation (A2-S2-07).
+            guard let self else { return false }
+            return self.verifiedRestoreSteps(for: report, requireSupportCallback: false) != nil
         }
+    }
+
+    func bloodRestorePlan(firmware: String, report: XM6Noise) -> muffle_core_session_QuickListenRestorePlan? {
+        if let bloodRestorePlanner {
+            return bloodRestorePlanner(firmware, report)
+        }
+        let fwBytes = Array(firmware.utf8)
+        return try? BloodRuntime.call {
+            BloodRuntime.withNonNullInput(fwBytes) { fwPtr, fwLen in
+                BloodRuntime.withNonNullInput(report.rawBody) { repPtr, repLen in
+                    muffle_session_plan_quick_listen_restore(fwPtr, fwLen, repPtr, repLen)
+                }
+            }
+        }
+    }
+
+    /// Independently derives expected restoration steps in pure Swift from raw 9-byte `XM6Noise`
+    /// and verifies complete agreement with Blood `muffle_session_plan_quick_listen_restore`
+    /// (kind, step_count, step1 mode/voice/level, step2 mode/voice/level) at BOTH admission and restore.
+    func verifiedRestoreSteps(
+        for original: XM6Noise,
+        requireSupportCallback: Bool = true
+    ) -> (ambientStep: NoiseControl?, finalStep: NoiseControl?)? {
+        if requireSupportCallback {
+            guard supportsRestore(original) else { return nil }
+        }
+        guard !restoreDisabled, let target = original.reproducible else { return nil }
+        let ambient = NoiseControl(mode: .ambient, focusOnVoice: original.voice, ambientLevel: original.level)
+        let expectedAmbient: NoiseControl? = ambient != HeadsetAction.temporary ? ambient : nil
+        let expectedFinal: NoiseControl? = target.mode != .ambient ? target : nil
+
+        if hardwareRestoreActive {
+            guard let fw = liveFirmware, fw == "3.1.5",
+                  let plan = bloodRestorePlan(firmware: fw, report: original) else {
+                return nil
+            }
+            let expectedCount: UInt8 = (expectedAmbient != nil ? 1 : 0) + (expectedFinal != nil ? 1 : 0)
+            guard plan.step_count == expectedCount else { return nil }
+            if let expectedAmbient {
+                let expectedVoiceByte: UInt8 = expectedAmbient.focusOnVoice ? 1 : 0
+                guard plan.step1_mode == 2,
+                      plan.step1_voice == expectedVoiceByte,
+                      Int(plan.step1_level) == expectedAmbient.ambientLevel else { return nil }
+                if let expectedFinal {
+                    let finalMode: UInt8 = expectedFinal.mode == .off ? 0 : 1
+                    guard plan.kind == 6,
+                          plan.step2_mode == finalMode,
+                          plan.step2_voice == 0,
+                          Int(plan.step2_level) == expectedFinal.ambientLevel else { return nil }
+                } else {
+                    guard plan.kind == 5,
+                          plan.step2_mode == 0,
+                          plan.step2_voice == 0 else { return nil }
+                }
+            } else if let expectedFinal {
+                let finalMode: UInt8 = expectedFinal.mode == .off ? 0 : 1
+                guard plan.kind == 5,
+                      plan.step1_mode == finalMode,
+                      plan.step1_voice == 0,
+                      Int(plan.step1_level) == expectedFinal.ambientLevel,
+                      plan.step2_mode == 0,
+                      plan.step2_voice == 0 else { return nil }
+            } else {
+                guard plan.kind == 4 else { return nil }
+            }
+        }
+        return (expectedAmbient, expectedFinal)
     }
 
     func disableRestoration() {
         restoreDisabled = true
+        hardwareRestoreActive = false
         supportsRestore = { _ in false }
     }
 
@@ -90,7 +166,7 @@ public final class HeadsetCoordinator {
 
     /// Block new work immediately, drain existing manual writes and queued reads, then reserve.
     func acquire(_ action: HeadsetAction) async throws {
-        guard !closed, send != nil else { throw ActionFailure.unavailable }
+        guard !closed, send != nil || sendAuthorized != nil else { throw ActionFailure.unavailable }
         guard intent == nil else { throw ActionFailure.busy }
         intent = action
         try await withCheckedThrowingContinuation { continuation in
@@ -114,6 +190,18 @@ public final class HeadsetCoordinator {
         scheduleRefresh()
     }
 
+    /// Fails any Scene or Quick Listen operation currently waiting for manual transactions
+    /// to settle when a manual confirmation or transport integrity check fails (A3-S2-05),
+    /// and reschedules any eligible deferred refreshes (A4-S2-07).
+    func failWaiting(with error: ActionFailure) {
+        guard let waiting = waitingForIdle else { return }
+        waitingForIdle = nil
+        intent = nil
+        reservation = nil
+        waiting.resume(throwing: error)
+        scheduleRefresh()
+    }
+
     func close() {
         closed = true
         deferred.removeAll()
@@ -127,7 +215,10 @@ public final class HeadsetCoordinator {
         reservation?.observe(packet, expected: expected)
     }
 
-    func corruptFrame() { reservation?.invalidate(.malformed) }
+    func corruptFrame() {
+        reservation?.invalidate(.malformed)
+        failWaiting(with: .malformed)
+    }
 
     /// For panel preferences and metrics. Transport retransmissions have already been ACKed.
     func received(_ packet: Packet) {
@@ -152,14 +243,23 @@ public final class HeadsetCoordinator {
     }
 
     /// Never put a setter behind another request. Await the actual completion even on cancellation.
-    func perform(_ request: Request, for action: HeadsetAction) async throws -> Packet? {
+    func perform(
+        _ request: Request,
+        writeAuth: WriteAuthorization? = nil,
+        for action: HeadsetAction
+    ) async throws -> Packet? {
         try await withCheckedThrowingContinuation { continuation in
             do {
-                guard let send else { throw ActionFailure.unavailable }
+                guard sendAuthorized != nil || send != nil else { throw ActionFailure.unavailable }
+                if request.reply == nil, writeAuth == nil { throw ActionFailure.malformed }
                 try OpcodeGate.validate(request.body, for: .wh1000xm6)
                 try check(action)
                 try action.prepare(request)
-                send(request) { continuation.resume(with: $0) }
+                if let sendAuthorized {
+                    sendAuthorized(request, writeAuth) { continuation.resume(with: $0) }
+                } else if let send {
+                    send(request) { continuation.resume(with: $0) }
+                }
             } catch {
                 continuation.resume(throwing: error)
             }

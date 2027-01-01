@@ -9,7 +9,9 @@ enum AppMover {
     private static let skipKey = "SkipMoveToApplications"
 
     /// Asks when needed. Returns true when Muffle is moving and about to quit.
-    static func offerIfNeeded() -> Bool {
+    static func offerIfNeeded(
+        quit: () -> Void = { AppDelegate.model.disconnect(); NSApp.terminate(nil) }
+    ) -> Bool {
         let running = Bundle.main.bundleURL
         guard needsMove(running), !UserDefaults.standard.bool(forKey: skipKey) else { return false }
 
@@ -28,7 +30,7 @@ enum AppMover {
         do {
             let destination = try move(from: originalURL(of: running))
             do {
-                try relaunch(at: destination)
+                try relaunch(at: destination, quit: quit)
             } catch {
                 let failed = NSAlert()
                 failed.messageText = "Muffle moved but couldn’t restart"
@@ -146,7 +148,7 @@ enum AppMover {
 
     /// Quits first, so this copy lets go of the headphones and the lock, then opens the installed copy.
     static func relaunch(at destination: URL, run: (Process) throws -> Void = { try $0.run() },
-                         quit: () -> Void = { AppDelegate.model.disconnect(); NSApp.terminate(nil) }) throws {
+                         quit: () -> Void) throws {
         let opener = Process()
         opener.executableURL = URL(fileURLWithPath: "/bin/sh")
         opener.arguments = ["-c", "sleep 1; /usr/bin/open \"$0\"", destination.path]

@@ -1,0 +1,634 @@
+namespace muffle_core.wire
+
+// Noise modes matching Swift NoiseMode
+pub const NOISE_MODE_OFF: u8 = 0
+pub const NOISE_MODE_CANCEL: u8 = 1
+pub const NOISE_MODE_AMBIENT: u8 = 2
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct NoiseDecoded {
+    pub valid: u8,
+    pub mode: u8,
+    pub focus_on_voice: u8,
+    pub raw_level: u8,        // 0..=20 (exact raw level for XM6Noise / ULT)
+    pub clamped_level: u8,    // 1..=20 (display / NoiseControl level)
+    pub auto_ambient: u8,     // byte 7 on 0x19
+    pub sensitivity: u8,      // byte 8 on 0x19
+    pub reproducible: u8,     // 1 iff 0x19, 9 bytes, raw_level in 1..=20, auto_ambient==0, sensitivity==0, and (on==1 || ambient==0)
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct SliceSpan {
+    pub valid: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub pad3: u8,
+    pub pad4: u8,
+    pub pad5: u8,
+    pub pad6: u8,
+    pub offset: u64,
+    pub length: u64,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct BatteryDecoded {
+    pub valid: u8,
+    pub percent: u8,
+    pub charging: u8,
+    pub pad0: u8,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct EarbudBatteryDecoded {
+    pub valid: u8,
+    pub mask: u8,             // bit 0: left, bit 1: right, bit 2: case
+    pub left_percent: u8,
+    pub left_charging: u8,
+    pub right_percent: u8,
+    pub right_charging: u8,
+    pub case_percent: u8,
+    pub case_charging: u8,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct EqSettingDecoded {
+    pub valid: u8,
+    pub preset: u8,
+    pub band_count: u8,
+    pub has_ult_mode: u8,
+    pub ult_mode: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub b0: i8, pub b1: i8, pub b2: i8, pub b3: i8, pub b4: i8,
+    pub b5: i8, pub b6: i8, pub b7: i8, pub b8: i8, pub b9: i8,
+    pub pad3: u8, pub pad4: u8,
+}
+
+pub fn handshake_is_v2_reply(body: [u8]) -> bool {
+    body.len() == 8 && body[0] == 0x01 && body[1] == 0x00 && body[6] == 0x00
+}
+
+pub fn model_name_slice(body: [u8]) -> Option<(u64, u64)> {
+    if body.len() < 3 || body[0] != 0x05 || body[1] != 0x01 {
+        return .None
+    }
+    let length = body[2].to_u64()
+    if length == 0 || body.len() != 3 + length {
+        return .None
+    }
+    for i in 0..length {
+        let ch = body[3 + i]
+        if ch < 0x20 || ch >= 0x7F {
+            return .None
+        }
+    }
+    .Some((3, length))
+}
+
+pub fn firmware_version_slice(body: [u8]) -> Option<(u64, u64)> {
+    if body.len() < 3 || body[0] != 0x05 || body[1] != 0x02 {
+        return .None
+    }
+    let length = body[2].to_u64()
+    if length == 0 || body.len() < 3 + length {
+        return .None
+    }
+    .Some((3, length))
+}
+
+pub fn parse_battery(body: [u8]) -> BatteryDecoded {
+    let bad = BatteryDecoded { valid: 0, percent: 0, charging: 0, pad0: 0 }
+    if body.len() < 4 || (body[0] != 0x23 && body[0] != 0x25) || body[1] != 0x00 || body[2] > 100 || body[3] > 1 {
+        return bad
+    }
+    BatteryDecoded { valid: 1, percent: body[2], charging: body[3], pad0: 0 }
+}
+
+pub fn parse_earbud_battery(body: [u8], pair_sub: u8, case_sub: u8) -> EarbudBatteryDecoded {
+    let bad = EarbudBatteryDecoded {
+        valid: 0, mask: 0,
+        left_percent: 0, left_charging: 0,
+        right_percent: 0, right_charging: 0,
+        case_percent: 0, case_charging: 0,
+    }
+    if body.len() < 2 || (body[0] != 0x23 && body[0] != 0x25) {
+        return bad
+    }
+    if body[1] == pair_sub && body.len() >= 6 && body[2] <= 100 && body[4] <= 100 {
+        return EarbudBatteryDecoded {
+            valid: 1,
+            mask: 0x03,
+            left_percent: body[2],
+            left_charging: if body[3] == 1 { 1 } else { 0 },
+            right_percent: body[4],
+            right_charging: if body[5] == 1 { 1 } else { 0 },
+            case_percent: 0,
+            case_charging: 0,
+        }
+    }
+    if body[1] == case_sub && body.len() >= 4 && body[2] <= 100 {
+        return EarbudBatteryDecoded {
+            valid: 1,
+            mask: 0x04,
+            left_percent: 0, left_charging: 0,
+            right_percent: 0, right_charging: 0,
+            case_percent: body[2],
+            case_charging: if body[3] == 1 { 1 } else { 0 },
+        }
+    }
+    bad
+}
+
+pub fn parse_codec(body: [u8]) -> Option<u8> {
+    if body.len() < 3 || (body[0] != 0x13 && body[0] != 0x15) || body[1] != 0x02 {
+        return .None
+    }
+    .Some(body[2])
+}
+
+/// Speak-to-Chat (read-only): F7/F9 0C <state>; 00 = on, 01 = off.
+pub fn parse_speak_to_chat(body: [u8]) -> Option<bool> {
+    if body.len() < 3 || (body[0] != 0xF7 && body[0] != 0xF9) || body[1] != 0x0C || body[2] > 1 {
+        return .None
+    }
+    .Some(body[2] == 0)
+}
+
+/// DSEE: E7/E9 01 <on>; 01 = on, 00 = off. Exact 3-byte reply/notification.
+pub fn parse_dsee(body: [u8]) -> Option<bool> {
+    if body.len() != 3 || (body[0] != 0xE7 && body[0] != 0xE9) || body[1] != 0x01 || body[2] > 1 {
+        return .None
+    }
+    .Some(body[2] == 1)
+}
+
+pub fn parse_noise(body: [u8], sub_type: u8) -> NoiseDecoded {
+    let bad = NoiseDecoded {
+        valid: 0, mode: 0, focus_on_voice: 0, raw_level: 0,
+        clamped_level: 1, auto_ambient: 0, sensitivity: 0, reproducible: 0,
+    }
+    let expected_len: u64 = if sub_type == 0x19 { 9 } else if sub_type == 0x17 { 7 } else { return bad }
+    if body.len() != expected_len || (body[0] != 0x67 && body[0] != 0x69) || body[1] != sub_type || body[2] != 0x01 {
+        return bad
+    }
+    let on = body[3]
+    let ambient = body[4]
+    let voice = body[5]
+    let raw_level = body[6]
+    if on > 1 || ambient > 1 || voice > 1 || raw_level > 20 {
+        return bad
+    }
+    let mode: u8 = if on == 0 { NOISE_MODE_OFF } else if ambient == 1 { NOISE_MODE_AMBIENT } else { NOISE_MODE_CANCEL }
+    let clamped: u8 = if raw_level < 1 { 1 } else { raw_level }
+    let auto_amb: u8 = if sub_type == 0x19 { body[7] } else { 0 }
+    let sens: u8 = if sub_type == 0x19 { body[8] } else { 0 }
+    if sub_type == 0x19 && (auto_amb > 1 || sens > 2) {
+        return bad
+    }
+    let xm6_ok = sub_type == 0x19 && (on == 1 || ambient == 0)
+    let repro: u8 = if xm6_ok && raw_level >= 1 && raw_level <= 20 && auto_amb == 0 && sens == 0 { 1 } else { 0 }
+    NoiseDecoded {
+        valid: 1,
+        mode: mode,
+        focus_on_voice: voice,
+        raw_level: raw_level,
+        clamped_level: clamped,
+        auto_ambient: auto_amb,
+        sensitivity: sens,
+        reproducible: repro,
+    }
+}
+
+pub fn build_noise_command(mode: u8, focus_on_voice: u8, ambient_level: i32, sub_type: u8, mut out: [u8]) -> WireResult {
+    if mode > NOISE_MODE_AMBIENT || (sub_type != 0x19 && sub_type != 0x17) {
+        return err_result(WIRE_ERR_MALFORMED_COMMAND, 0x68, 0)
+    }
+    let needed: u64 = if sub_type == 0x19 { 9 } else { 7 }
+    if out.len() < needed {
+        return err_result(WIRE_ERR_BUFFER_TOO_SMALL, 0, needed)
+    }
+    let clamped: u8 = if ambient_level < 1 { 1 } else if ambient_level > 20 { 20 } else { ambient_level.to_u8() }
+    out[0] = 0x68
+    out[1] = sub_type
+    out[2] = 0x01
+    if mode == NOISE_MODE_OFF {
+        out[3] = 0; out[4] = 0; out[5] = 0
+    } else if mode == NOISE_MODE_CANCEL {
+        out[3] = 1; out[4] = 0; out[5] = 0
+    } else {
+        out[3] = 1; out[4] = 1; out[5] = if focus_on_voice != 0 { 1 } else { 0 }
+    }
+    out[6] = clamped
+    if sub_type == 0x19 {
+        out[7] = 0x00
+        out[8] = 0x00
+    }
+    ok_result(needed, needed)
+}
+
+pub fn parse_eq_setting(body: [u8], center: i32, layout: u8) -> EqSettingDecoded {
+    let bad = EqSettingDecoded {
+        valid: 0, preset: 0, band_count: 0, has_ult_mode: 0, ult_mode: 0,
+        pad0: 0, pad1: 0, pad2: 0,
+        b0: 0, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0, b6: 0, b7: 0, b8: 0, b9: 0,
+        pad3: 0, pad4: 0,
+    }
+    if body.len() < 4 || (body[0] != 0x57 && body[0] != 0x59) || center < 1 || center > 127 {
+        return bad
+    }
+    let is_ult = layout == EQ_LAYOUT_ULT_SIX
+    let ult_spec = profile_spec(PROFILE_ULT_WEAR)
+    if is_ult {
+        if body.len() != 11 || body[1] != 0x03 || !spec_has_preset(ult_spec, body[2])
+            || body[3] > 2 || body[4] != 6 || center != 10 {
+            return bad
+        }
+    } else {
+        // Real WH-1000XM6 (firmware 3.1.5) replies to 56 00 with 57 00, but emits unsolicited
+        // 10-band EQ notifications with subtype 04 (59 04 <preset> 0A <10 bands>), matching 51 04.
+        let xm6_spec = profile_spec(PROFILE_WH1000XM6)
+        let xm6_notify = body[0] == 0x59
+            && body[1] == 0x04
+            && (layout == EQ_LAYOUT_TEN_BAND || layout == EQ_LAYOUT_NONE)
+            && body.len() == 14
+            && body[3] == 10
+            && center == 6
+            && spec_has_preset(xm6_spec, body[2])
+        if body[1] != 0x00 && !xm6_notify {
+            return bad
+        }
+    }
+    let start: u64 = if is_ult { 5 } else { 4 }
+    let count = body[start - 1].to_u64()
+    if count == 0 || count > 10 || body.len() != start + count {
+        return bad
+    }
+    if layout != EQ_LAYOUT_NONE && count != eq_band_count(layout) {
+        return bad
+    }
+    let max_raw = center * 2
+    let mut_vals: [i8; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..count {
+        let raw = body[start + i].to_i32()
+        if raw > max_raw {
+            return bad
+        }
+        mut_vals[i] = (raw - center).to_i8()
+    }
+    EqSettingDecoded {
+        valid: 1,
+        preset: body[2],
+        band_count: count.to_u8(),
+        has_ult_mode: if is_ult { 1 } else { 0 },
+        ult_mode: if is_ult { body[3] } else { 0 },
+        pad0: 0, pad1: 0, pad2: 0,
+        b0: mut_vals[0], b1: mut_vals[1], b2: mut_vals[2], b3: mut_vals[3], b4: mut_vals[4],
+        b5: mut_vals[5], b6: mut_vals[6], b7: mut_vals[7], b8: mut_vals[8], b9: mut_vals[9],
+        pad3: 0, pad4: 0,
+    }
+}
+
+pub fn build_eq_manual_curve(bands: [i32], layout: u8, mut out: [u8]) -> WireResult {
+    if layout == EQ_LAYOUT_NONE || layout == EQ_LAYOUT_ULT_SIX {
+        return err_result(WIRE_ERR_MALFORMED_COMMAND, 0x58, 0)
+    }
+    let expected = eq_band_count(layout)
+    if bands.len() != expected {
+        return err_result(WIRE_ERR_MALFORMED_COMMAND, 0x58, 0)
+    }
+    let needed = 4 + expected
+    if out.len() < needed {
+        return err_result(WIRE_ERR_BUFFER_TOO_SMALL, 0, needed)
+    }
+    let center = (eq_max_level(layout) / 2).to_i32()
+    out[0] = 0x58
+    out[1] = 0x00
+    out[2] = EQ_MANUAL_PRESET
+    out[3] = expected.to_u8()
+    for i in 0..expected {
+        let g = bands[i]
+        let clamped = if g < -center { -center } else if g > center { center } else { g }
+        out[4 + i] = (clamped + center).to_u8()
+    }
+    ok_result(needed, needed)
+}
+
+pub fn build_eq_ult_command(preset: u8, has_bands: u8, bands: [i32], ult_mode: u8, mut out: [u8]) -> WireResult {
+    let ult_spec = profile_spec(PROFILE_ULT_WEAR)
+    if ult_mode > 2 || !spec_has_preset(ult_spec, preset) {
+        return err_result(WIRE_ERR_MALFORMED_COMMAND, 0x58, 0)
+    }
+    if has_bands == 0 {
+        if out.len() < 5 {
+            return err_result(WIRE_ERR_BUFFER_TOO_SMALL, 0, 5)
+        }
+        out[0] = 0x58
+        out[1] = 0x03
+        out[2] = preset
+        out[3] = ult_mode
+        out[4] = 0x00
+        return ok_result(5, 5)
+    }
+    if preset != EQ_MANUAL_PRESET || bands.len() != 6 {
+        return err_result(WIRE_ERR_MALFORMED_COMMAND, 0x58, 0)
+    }
+    for i in 0..6u64 {
+        if bands[i] < -10 || bands[i] > 10 {
+            return err_result(WIRE_ERR_MALFORMED_COMMAND, 0x58, 0)
+        }
+    }
+    if out.len() < 11 {
+        return err_result(WIRE_ERR_BUFFER_TOO_SMALL, 0, 11)
+    }
+    out[0] = 0x58
+    out[1] = 0x03
+    out[2] = preset
+    out[3] = ult_mode
+    out[4] = 6
+    for i in 0..6u64 {
+        out[5 + i] = (bands[i] + 10).to_u8()
+    }
+    ok_result(11, 11)
+}
+
+/// Strict profile-specific live `0x51` EQ capability table validator (A5-S2-09).
+/// Zero heap allocations (uses 256-bit duplicate bitmask). Rejects wrong subtype, mismatched
+/// band count or level steps, zero presets, duplicate preset codes, out-of-profile preset codes,
+/// malformed lengths, non-zero XM6 preset name lengths, and trailing bytes.
+pub fn validate_eq_capability(body: [u8], spec: ProfileSpec) -> bool {
+    let layout = spec.eq_layout
+    if layout == EQ_LAYOUT_NONE || body.len() < 5 || body[0] != 0x51 {
+        return false
+    }
+    let expected_bands = eq_band_count(layout).to_u8()
+    let expected_steps = eq_max_level(layout) + 1
+    let offset: u64 = 5
+    let preset_count: u64 = 0
+    if layout == EQ_LAYOUT_ULT_SIX {
+        if body.len() < 6 || body[1] != 0x03 || body[2] != 6 || body[3] != 21 || body[4] != 10 {
+            return false
+        }
+        preset_count = body[5].to_u64()
+        offset = 6
+    } else if layout == EQ_LAYOUT_TEN_BAND {
+        if body[1] != 0x04 || body[2] != expected_bands || body[3] != expected_steps {
+            return false
+        }
+        preset_count = body[4].to_u64()
+        offset = 5
+        if body.len() != 5 + preset_count * 2 {
+            return false
+        }
+    } else if layout == EQ_LAYOUT_CLEAR_BASS_SIX {
+        if body[1] > 0x02 || body[2] != expected_bands || body[3] != expected_steps {
+            return false
+        }
+        preset_count = body[4].to_u64()
+        offset = 5
+    } else {
+        return false
+    }
+
+    if preset_count == 0 {
+        return false
+    }
+
+    let seen0: u64 = 0
+    let seen1: u64 = 0
+    let seen2: u64 = 0
+    let seen3: u64 = 0
+    for _ in 0..preset_count {
+        if offset + 1 >= body.len() {
+            return false
+        }
+        let code = body[offset]
+        let name_len = body[offset + 1].to_u64()
+        if layout == EQ_LAYOUT_TEN_BAND && name_len != 0 {
+            return false
+        }
+        if !spec_has_preset(spec, code) {
+            return false
+        }
+        if code < 64 {
+            let bit = 1u64 << code.to_u64()
+            if (seen0 & bit) != 0 { return false }
+            seen0 = seen0 | bit
+        } else if code < 128 {
+            let bit = 1u64 << (code - 64).to_u64()
+            if (seen1 & bit) != 0 { return false }
+            seen1 = seen1 | bit
+        } else if code < 192 {
+            let bit = 1u64 << (code - 128).to_u64()
+            if (seen2 & bit) != 0 { return false }
+            seen2 = seen2 | bit
+        } else {
+            let bit = 1u64 << (code - 192).to_u64()
+            if (seen3 & bit) != 0 { return false }
+            seen3 = seen3 | bit
+        }
+        if offset + 2 + name_len > body.len() {
+            return false
+        }
+        offset += 2 + name_len
+    }
+    offset == body.len()
+}
+
+pub fn parse_model_name_span(body: [u8]) -> SliceSpan {
+    match model_name_slice(body) {
+        .Some((off, len)) => SliceSpan {
+            valid: 1, pad0: 0, pad1: 0, pad2: 0, pad3: 0, pad4: 0, pad5: 0, pad6: 0,
+            offset: off, length: len,
+        }
+        .None => SliceSpan {
+            valid: 0, pad0: 0, pad1: 0, pad2: 0, pad3: 0, pad4: 0, pad5: 0, pad6: 0,
+            offset: 0, length: 0,
+        }
+    }
+}
+
+pub fn parse_firmware_span(body: [u8]) -> SliceSpan {
+    match firmware_version_slice(body) {
+        .Some((off, len)) => SliceSpan {
+            valid: 1, pad0: 0, pad1: 0, pad2: 0, pad3: 0, pad4: 0, pad5: 0, pad6: 0,
+            offset: off, length: len,
+        }
+        .None => SliceSpan {
+            valid: 0, pad0: 0, pad1: 0, pad2: 0, pad3: 0, pad4: 0, pad5: 0, pad6: 0,
+            offset: 0, length: 0,
+        }
+    }
+}
+
+/// Decodes 5B band centre frequencies in Hz (`5B <type> <count> (<unit> <hi> <lo>)*count`) (A6-S2-08).
+pub fn parse_eq_frequencies(body: [u8], mut out: [i32]) -> WireResult {
+    if body.len() < 3 || body[0] != 0x5B {
+        return err_result(WIRE_ERR_MALFORMED_COMMAND, 0x5B, 0)
+    }
+    let count = body[2].to_u64()
+    if body.len() < 3 + count * 3 {
+        return err_result(WIRE_ERR_MALFORMED_COMMAND, 0x5B, 0)
+    }
+    if out.len() < count {
+        return err_result(WIRE_ERR_BUFFER_TOO_SMALL, 0, count)
+    }
+    for i in 0..count {
+        let base = 3 + i * 3
+        let hi = body[base + 1].to_i32()
+        let lo = body[base + 2].to_i32()
+        out[i] = (hi << 8) | lo
+    }
+    ok_result(count, count)
+}
+
+/// Builds a non-ULT EQ preset switch command (`58 00 <code> 00`) (A6-S2-08).
+pub fn build_eq_preset_command(code: u8, mut out: [u8]) -> WireResult {
+    if out.len() < 4 {
+        return err_result(WIRE_ERR_BUFFER_TOO_SMALL, 0, 4)
+    }
+    out[0] = 0x58
+    out[1] = 0x00
+    out[2] = code
+    out[3] = 0x00
+    ok_result(4, 4)
+}
+
+/// Builds a DSEE Extreme setter command (`E8 01 <0|1>`) (A6-S2-08).
+pub fn build_dsee_command(enabled: u8, mut out: [u8]) -> WireResult {
+    if out.len() < 3 {
+        return err_result(WIRE_ERR_BUFFER_TOO_SMALL, 0, 3)
+    }
+    out[0] = 0xE8
+    out[1] = 0x01
+    out[2] = if enabled != 0 { 1 } else { 0 }
+    ok_result(3, 3)
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct EqCapabilityHeader {
+    pub status: u32,           // 0 = ok, 4 = malformed, 8 = buffer too small
+    pub band_count: u8,
+    pub level_steps: u8,
+    pub preset_count: u8,
+    pub pad0: u8,
+    pub entries_written: u64,
+    pub entries_required: u64,
+}
+
+/// Complete general `0x51` EQ capability table decoder in pure Blood (A7-S2-09).
+/// Writes flat `[code, name_offset, name_length]` i32 triplets into `out_triples`.
+/// Pure & non-mutating on short-buffer retries (`status == 8`, `entries_required == preset_count * 3`).
+pub fn parse_eq_capability(body: [u8], layout: u8, mut out_triples: [i32]) -> EqCapabilityHeader {
+    let bad = EqCapabilityHeader {
+        status: WIRE_ERR_MALFORMED_COMMAND,
+        band_count: 0,
+        level_steps: 0,
+        preset_count: 0,
+        pad0: 0,
+        entries_written: 0,
+        entries_required: 0,
+    }
+    if body.len() < 5 || body[0] != 0x51 {
+        return bad
+    }
+    let is_ult = layout == EQ_LAYOUT_ULT_SIX
+    let ult_spec = profile_spec(PROFILE_ULT_WEAR)
+    if is_ult {
+        if body.len() < 6 || body[1] != 0x03 || body[2] != 6 || body[3] != 21 || body[4] != 10 {
+            return bad
+        }
+    } else if body[1] == 0x03 {
+        return bad
+    }
+    let bands = body[2]
+    let steps = body[3]
+    let preset_count = if is_ult { body[5].to_u64() } else { body[4].to_u64() }
+    if bands == 0 || steps < 3 || (steps % 2) != 1 || preset_count == 0 {
+        return bad
+    }
+
+    // Pass 1: validate structure, duplicate codes, ULT preset membership, and exact trailing length
+    // BEFORE mutating `out_triples` so short-buffer retries never partially write output.
+    let offset: u64 = if is_ult { 6 } else { 5 }
+    let seen0: u64 = 0
+    let seen1: u64 = 0
+    let seen2: u64 = 0
+    let seen3: u64 = 0
+    for _ in 0..preset_count {
+        if offset + 1 >= body.len() {
+            return bad
+        }
+        let code = body[offset]
+        let name_len = body[offset + 1].to_u64()
+        if is_ult && !spec_has_preset(ult_spec, code) {
+            return bad
+        }
+        if code < 64 {
+            let bit = 1u64 << code.to_u64()
+            if (seen0 & bit) != 0 { return bad }
+            seen0 = seen0 | bit
+        } else if code < 128 {
+            let bit = 1u64 << (code - 64).to_u64()
+            if (seen1 & bit) != 0 { return bad }
+            seen1 = seen1 | bit
+        } else if code < 192 {
+            let bit = 1u64 << (code - 128).to_u64()
+            if (seen2 & bit) != 0 { return bad }
+            seen2 = seen2 | bit
+        } else {
+            let bit = 1u64 << (code - 192).to_u64()
+            if (seen3 & bit) != 0 { return bad }
+            seen3 = seen3 | bit
+        }
+        if offset + 2 + name_len > body.len() {
+            return bad
+        }
+        offset += 2 + name_len
+    }
+    if offset != body.len() {
+        return bad
+    }
+
+    let required = preset_count * 3
+    if out_triples.len() < required {
+        return EqCapabilityHeader {
+            status: WIRE_ERR_BUFFER_TOO_SMALL,
+            band_count: bands,
+            level_steps: steps,
+            preset_count: preset_count.to_u8(),
+            pad0: 0,
+            entries_written: 0,
+            entries_required: required,
+        }
+    }
+
+    // Pass 2: emit `[code, name_offset, name_length]` triplets.
+    let pos: u64 = if is_ult { 6 } else { 5 }
+    for i in 0..preset_count {
+        let code = body[pos].to_i32()
+        let name_len = body[pos + 1].to_u64()
+        let name_off = (pos + 2).to_i32()
+        out_triples[i * 3] = code
+        out_triples[i * 3 + 1] = name_off
+        out_triples[i * 3 + 2] = name_len.to_i32()
+        pos += 2 + name_len
+    }
+
+    EqCapabilityHeader {
+        status: WIRE_OK,
+        band_count: bands,
+        level_steps: steps,
+        preset_count: preset_count.to_u8(),
+        pad0: 0,
+        entries_written: required,
+        entries_required: required,
+    }
+}

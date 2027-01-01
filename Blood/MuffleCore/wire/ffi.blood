@@ -1,0 +1,166 @@
+namespace muffle_core.wire
+
+// C-ABI exports for BloodBridge (MuffleWire / MuffleLink).
+// All functions here are stateless, non-mutating on short-buffer retries, and safe to call
+// directly on any thread registered via blood_thread_enter().
+
+@export("muffle_wire_version")
+pub fn muffle_wire_version() -> u32 {
+    1
+}
+
+@export("muffle_wire_checksum")
+pub fn muffle_wire_checksum(bytes: [u8]) -> u8 {
+    checksum(bytes)
+}
+
+@export("muffle_wire_profile_for_model")
+pub fn muffle_wire_profile_for_model(model: [u8]) -> u8 {
+    match_profile_model(model)
+}
+
+@export("muffle_wire_plan_refresh_reads")
+pub fn muffle_wire_plan_refresh_reads(spec: ProfileSpec, mut out: [u8]) -> WireResult {
+    plan_refresh_reads(spec, mut out)
+}
+
+@export("muffle_wire_opcode_check")
+pub fn muffle_wire_opcode_check(op: u8) -> WireResult {
+    check_opcode(op)
+}
+
+@export("muffle_wire_validate")
+pub fn muffle_wire_validate(body: [u8], spec: ProfileSpec) -> WireResult {
+    validate_command(body, spec)
+}
+
+@export("muffle_wire_encode_command")
+pub fn muffle_wire_encode_command(body: [u8], seq: u8, data_type: u8, spec: ProfileSpec, mut out: [u8]) -> WireResult {
+    encode_command_into(body, seq, data_type, spec, mut out)
+}
+
+@export("muffle_wire_frame_raw")
+pub fn muffle_wire_frame_raw(data_type: u8, seq: u8, body: [u8], mut out: [u8]) -> WireResult {
+    frame_into(data_type, seq, body, mut out)
+}
+
+@export("muffle_wire_encode_ack")
+pub fn muffle_wire_encode_ack(received_data_type: u8, received_seq: u8, mut out: [u8]) -> WireResult {
+    ack_into(received_data_type, received_seq, mut out)
+}
+
+@export("muffle_wire_stream_advance")
+pub fn muffle_wire_stream_advance(
+    input: [u8],
+    in_frame: u8,
+    pending_escape: u8,
+    current_is_corrupt: u8,
+    buf_len: u32,
+    dropped_frames: u64,
+    starts_seen: u64,
+    mut buf: [u8]
+) -> StreamStepState {
+    stream_advance(
+        input, in_frame, pending_escape, current_is_corrupt,
+        buf_len, dropped_frames, starts_seen, mut buf
+    )
+}
+
+@export("muffle_wire_parse_eq_capability")
+pub fn muffle_wire_parse_eq_capability(body: [u8], layout: u8, mut out_triples: [i32]) -> EqCapabilityHeader {
+    parse_eq_capability(body, layout, mut out_triples)
+}
+
+@export("muffle_wire_handshake_is_v2")
+pub fn muffle_wire_handshake_is_v2(body: [u8]) -> u8 {
+    if handshake_is_v2_reply(body) { 1 } else { 0 }
+}
+
+@export("muffle_wire_parse_battery")
+pub fn muffle_wire_parse_battery(body: [u8]) -> BatteryDecoded {
+    parse_battery(body)
+}
+
+@export("muffle_wire_parse_earbud_battery")
+pub fn muffle_wire_parse_earbud_battery(body: [u8], pair_sub: u8, case_sub: u8) -> EarbudBatteryDecoded {
+    parse_earbud_battery(body, pair_sub, case_sub)
+}
+
+@export("muffle_wire_parse_codec")
+pub fn muffle_wire_parse_codec(body: [u8]) -> i32 {
+    match parse_codec(body) {
+        .Some(v) => v.to_i32()
+        .None => -1
+    }
+}
+
+@export("muffle_wire_parse_speak_to_chat")
+pub fn muffle_wire_parse_speak_to_chat(body: [u8]) -> i32 {
+    match parse_speak_to_chat(body) {
+        .Some(v) => if v { 1 } else { 0 }
+        .None => -1
+    }
+}
+
+@export("muffle_wire_parse_dsee")
+pub fn muffle_wire_parse_dsee(body: [u8]) -> i32 {
+    match parse_dsee(body) {
+        .Some(v) => if v { 1 } else { 0 }
+        .None => -1
+    }
+}
+
+@export("muffle_wire_parse_noise")
+pub fn muffle_wire_parse_noise(body: [u8], sub_type: u8) -> NoiseDecoded {
+    parse_noise(body, sub_type)
+}
+
+@export("muffle_wire_build_noise")
+pub fn muffle_wire_build_noise(mode: u8, focus_on_voice: u8, ambient_level: i32, sub_type: u8, mut out: [u8]) -> WireResult {
+    build_noise_command(mode, focus_on_voice, ambient_level, sub_type, mut out)
+}
+
+@export("muffle_wire_parse_eq_setting")
+pub fn muffle_wire_parse_eq_setting(body: [u8], center: i32, layout: u8) -> EqSettingDecoded {
+    parse_eq_setting(body, center, layout)
+}
+
+@export("muffle_wire_build_eq_manual")
+pub fn muffle_wire_build_eq_manual(bands: [i32], layout: u8, mut out: [u8]) -> WireResult {
+    build_eq_manual_curve(bands, layout, mut out)
+}
+
+@export("muffle_wire_build_eq_ult")
+pub fn muffle_wire_build_eq_ult(preset: u8, has_bands: u8, bands: [i32], ult_mode: u8, mut out: [u8]) -> WireResult {
+    build_eq_ult_command(preset, has_bands, bands, ult_mode, mut out)
+}
+
+@export("muffle_wire_validate_eq_capability")
+pub fn muffle_wire_validate_eq_capability(body: [u8], spec: ProfileSpec) -> u8 {
+    if validate_eq_capability(body, spec) { 1 } else { 0 }
+}
+
+@export("muffle_wire_parse_model_name")
+pub fn muffle_wire_parse_model_name(body: [u8]) -> SliceSpan {
+    parse_model_name_span(body)
+}
+
+@export("muffle_wire_parse_firmware")
+pub fn muffle_wire_parse_firmware(body: [u8]) -> SliceSpan {
+    parse_firmware_span(body)
+}
+
+@export("muffle_wire_parse_eq_frequencies")
+pub fn muffle_wire_parse_eq_frequencies(body: [u8], mut out: [i32]) -> WireResult {
+    parse_eq_frequencies(body, mut out)
+}
+
+@export("muffle_wire_build_eq_preset")
+pub fn muffle_wire_build_eq_preset(code: u8, mut out: [u8]) -> WireResult {
+    build_eq_preset_command(code, mut out)
+}
+
+@export("muffle_wire_build_dsee")
+pub fn muffle_wire_build_dsee(enabled: u8, mut out: [u8]) -> WireResult {
+    build_dsee_command(enabled, mut out)
+}

@@ -1,0 +1,1212 @@
+namespace muffle_uikit
+
+// Complete native Blood UI state model, CLI arg parser, and pure reducer for Variant B (Metal Crema).
+// Uses `muffle_core.ui_state` directly with zero FFI hop.
+
+@derive(Copy, Eq, Show)
+pub enum WinId {
+    Main
+}
+
+@derive(Eq, Show)
+pub enum CliCommand {
+    Live
+    Demo { variant: str }
+    Snapshot { path: str, variant: str }
+    Invalid
+}
+
+priv fn is_valid_demo_variant(v: str) -> bool {
+    v == "default" || v == "ambient" || v == "disconnected" || v == "xm5"
+        || v == "wfxm5" || v == "ult" || v == "unsupported" || v == "warning" || v == "critical"
+}
+
+priv fn is_valid_snapshot_variant(v: str) -> bool {
+    is_valid_demo_variant(v) || v == "crema" || v == "history"
+}
+
+/// Strictly parses CLI arguments before touching `MuffleHost.create`.
+/// Any malformed flag or extra argument returns `CliCommand.Invalid` and never falls through to live mode.
+pub fn parse_cli_args(args: [str]) -> CliCommand {
+    let n = args.len()
+    if n == 0u64 {
+        return CliCommand.Live
+    }
+    let first = args[0u64]
+    if first == "--demo" {
+        if n == 1u64 {
+            return CliCommand.Demo { variant: "default" }
+        }
+        if n == 2u64 {
+            let v = args[1u64]
+            if is_valid_demo_variant(v) {
+                return CliCommand.Demo { variant: v.clone() }
+            }
+        }
+        return CliCommand.Invalid
+    }
+    if first == "--snapshot" {
+        if n < 2u64 || n > 3u64 {
+            return CliCommand.Invalid
+        }
+        let path = args[1u64]
+        if path.is_empty() || path.starts_with("-") {
+            return CliCommand.Invalid
+        }
+        if n == 2u64 {
+            return CliCommand.Snapshot { path: path.clone(), variant: "default" }
+        }
+        let v = args[2u64]
+        if !is_valid_snapshot_variant(v) {
+            return CliCommand.Invalid
+        }
+        let norm_v = if v == "crema" { "default" } else { v.clone() }
+        return CliCommand.Snapshot { path: path.clone(), variant: norm_v }
+    }
+    CliCommand.Invalid
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Noop
+    HostSync
+    Render3DFrame
+    DripTick
+    ToggleTheme { option_down: bool }
+    OpenSettings
+    ClosePanel
+    QuitApp
+    Connect
+    SetNoiseMode { mode: u8 }
+    SetAmbientLevel { level: i32 }
+    AmbientDragStart { x: f32, width: f32 }
+    AmbientDragMove { x: f32, width: f32 }
+    AmbientDragEnd { x: f32, width: f32 }
+    CancelAmbientDrag
+    ToggleVoice
+    ToggleDSEE
+    ApplyScene { index: u8 }
+    ApplySceneById { id: str }
+    ToggleAllScenes
+    AllScenesPage { delta: i32 }
+    TogglePresetMenu
+    SelectPreset { code: u8 }
+    CyclePreset
+    EqDragStart { band: u8, y: f32 }
+    EqDragMove { band: u8, y: f32 }
+    EqDragEnd { band: u8, y: f32 }
+    EqDragCancel
+    EqStepBand { band: u8, delta: i32 }
+    Drag3D { phase: u8, dx: f32, dy: f32 }
+    Tap3D
+    Reset3D
+    QuickListenHoldStart
+    QuickListenHoldEnd
+    QuickListenPointerDown
+    QuickListenPointerUp
+    QuickListenKeyDown { key: u8 }
+    QuickListenKeyUp { key: u8 }
+    QuickListenHoldBlur
+    QuickListenTimedStart
+    QuickListenTimedStop
+    DismissIssue { generation: u32 }
+    ToggleBatteryDetails
+    OpenHistory
+    CloseHistory
+    SetHistoryPeriod { period: u8 }
+    SelectHistoryBar { index: i32 }
+    StepHistoryBar { delta: i32 }
+    CycleHistoryDevice
+    CheckUpdates
+    WindowClosed
+}
+
+pub const ACT_NONE: u8 = 0u8
+pub const ACT_CONNECT: u8 = 1u8
+pub const ACT_SET_NOISE: u8 = 2u8
+pub const ACT_SELECT_PRESET: u8 = 3u8
+pub const ACT_SET_DSEE: u8 = 4u8
+pub const ACT_APPLY_SCENE_ID: u8 = 5u8
+pub const ACT_QUICK_LISTEN: u8 = 6u8
+pub const ACT_DISMISS_ISSUE: u8 = 7u8
+pub const ACT_TOGGLE_THEME: u8 = 8u8
+pub const ACT_SET_HISTORY_PERIOD: u8 = 9u8
+pub const ACT_SELECT_HISTORY_DEVICE: u8 = 10u8
+pub const ACT_OPEN_SETTINGS: u8 = 11u8
+pub const ACT_CHECK_UPDATES: u8 = 12u8
+pub const ACT_DRAG_3D: u8 = 13u8
+pub const ACT_SET_VISIBLE: u8 = 14u8
+pub const ACT_SET_EQ_CURVE: u8 = 15u8
+pub const ACT_SELECT_HISTORY_BAR: u8 = 16u8
+
+pub struct HostAction {
+    pub kind: u8 = 0u8
+    pub arg0: i32 = 0
+    pub arg1: i32 = 0
+    pub arg2: i32 = 0
+    pub arg3: i32 = 0
+    pub epoch: u32 = 0u32
+    pub drag_dx: f32 = 0.0
+    pub drag_dy: f32 = 0.0
+    pub text_arg: str = ""
+    pub eq_bands: Vec<i32> = []
+}
+
+pub struct AppState {
+    pub host_handle: u64 = 0u64
+    pub wake_fd: i32 = -1
+    pub demo_mode: bool = false
+    pub panel_visible: bool = true
+    pub quit_requested: bool = false
+
+    // Latest polled host snapshot
+    pub header: HostHeaderC = HostHeaderC {}
+    pub eq_bands: Vec<i32> = []
+    pub eq_freqs: Vec<i32> = []
+    pub eq_presets: Vec<u8> = []
+    pub history_bars: Vec<f64> = []
+
+    // Cached dynamic display strings refreshed when state_revision changes
+    pub synced_revision: u32 = 0u32
+    pub model_title: str = "Muffle"
+    pub codec_firmware: str = ""
+    pub preset_name: str = "Off"
+    pub scene_names: Vec<str> = []
+    pub pinned_scene_ids: Vec<str> = []
+    pub all_scene_names: Vec<str> = []
+    pub all_scene_ids: Vec<str> = []
+    pub issue_text: str = ""
+    pub model_message: str = ""
+    pub today_label: str = ""
+    pub battery_detail: str = ""
+    pub battery_explanation: str = ""
+    pub history_range: str = ""
+    pub history_primary: str = "0m"
+    pub history_status: str = ""
+    pub history_batt_val: str = ""
+    pub history_batt_sub: str = ""
+    pub history_device_title: str = ""
+    pub history_a11y: str = ""
+    pub metrics_storage_error: str = ""
+    pub history_ticks: Vec<str> = []
+    pub history_details: Vec<str> = []
+    pub preset_names: Vec<str> = []
+
+    // Local UI-only interaction state
+    pub show_history: bool = false
+    pub show_battery_details: bool = false
+    pub show_preset_picker: bool = false
+    pub show_all_scenes_menu: bool = false
+    pub all_scenes_page: i32 = 0
+    pub eq_dragging_band: i32 = -1
+    pub eq_gesture_epoch: u32 = 0u32
+    pub eq_preview_gain: f64 = 0.0
+    pub ambient_drag_level: i32 = -1
+    pub ambient_gesture_epoch: u32 = 0u32
+    pub selected_history_bar: i32 = -1
+    pub blood_moon_elapsed: f64 = 0.0
+    pub head_image: ui.ImageId = ui.ImageId.none()
+    pub head_rgba: Vec<u8> = []
+    pub head_dirty: bool = true
+    pub head_dragging: bool = false
+    pub drag_3d_moved: bool = false
+    pub drag_3d_last_dx: f32 = 0.0
+    pub drag_3d_last_dy: f32 = 0.0
+    pub ql_pointer_holding: bool = false
+    pub ql_key_latched: u8 = 0u8
+    pub ql_key_started_hold: u8 = 0u8
+    pub host_sync_needed: bool = true
+
+    // FIFO queue of pending host actions flushed in exact order outside `draw`
+    pub pending_actions: Vec<HostAction> = []
+}
+
+priv fn push_action(mut s: AppState, move act: HostAction) {
+    s.pending_actions.push(move act)
+}
+
+/// Invalidates in-progress EQ and ambient gestures whenever host `control_epoch` changes
+/// (e.g., disconnect/reconnect, external notification, preset change, panel hide/resign-key).
+pub fn invalidate_stale_gestures(mut s: AppState, next_epoch: u32) {
+    if s.eq_dragging_band >= 0 && s.eq_gesture_epoch != next_epoch {
+        s.eq_dragging_band = -1
+        s.eq_gesture_epoch = 0u32
+    }
+    if s.ambient_drag_level > 0 && s.ambient_gesture_epoch != next_epoch {
+        s.ambient_drag_level = -1
+        s.ambient_gesture_epoch = 0u32
+    }
+}
+
+/// Cancels any active 3D hero drag cleanly when the connected 3D hero disappears (disconnect,
+/// lock, hide, or History view) because unmounted drag nodes do not receive DragKind.Cancel (A-S5-28).
+pub fn cancel_3d_drag_if_active(mut s: AppState) {
+    if s.head_dragging {
+        s.head_dragging = false
+        s.drag_3d_moved = false
+        s.drag_3d_last_dx = 0.0
+        s.drag_3d_last_dy = 0.0
+        push_action(mut s, HostAction { kind: ACT_DRAG_3D, arg0: 2 })
+    }
+}
+
+/// Canonical ui.Id for the Ambient level slider drag/focus target (`amb-slider/action`, A-S5-47).
+pub fn ambient_slider_id() -> ui.Id {
+    ui.Id.root()
+        .child("root")
+        .child("shell")
+        .child("body-scroll")
+        .child("body")
+        .child("ambient-row")
+        .child("amb-slider")
+        .child("action")
+}
+
+/// Canonical ui.Id for an EQ band drag/focus target (`eq-bands[band]/action`, A-S5-47).
+pub fn eq_band_drag_id(band: u64) -> ui.Id {
+    ui.Id.root()
+        .child("root")
+        .child("shell")
+        .child("body-scroll")
+        .child("body")
+        .child("main-rail")
+        .child("eq-card")
+        .child("eq-body")
+        .child("eq-bands")
+        .index(band)
+        .child("action")
+}
+
+/// Canonical ui.Id for the 3D headphone hero drag target (`dome/head-wrap/head-3d`, A-S5-48).
+pub fn hero_3d_id() -> ui.Id {
+    ui.Id.root()
+        .child("root")
+        .child("shell")
+        .child("dome")
+        .child("head-wrap")
+        .child("head-3d")
+}
+
+/// Canonical ui.Id for the enabled Quick Listen hold pill (`ql-hold`).
+pub fn ql_hold_id() -> ui.Id {
+    ui.Id.root()
+        .child("root")
+        .child("shell")
+        .child("body-scroll")
+        .child("body")
+        .child("ql-row")
+        .child("ql-hold")
+}
+
+/// Clears active panel-hold ownership when the host reports Quick Listen ended externally
+/// (timeout, disconnect, lock, or focus loss) without clearing a still-held keyboard latch
+/// so continued key repeats cannot rearm an expired hold (A-S5-41).
+pub fn clear_panel_hold_ownership(mut s: AppState) {
+    s.ql_pointer_holding = false
+    s.ql_key_started_hold = 0u8
+}
+
+/// Reconciles active pointer drag capture and keyboard focus for `ql-hold` against `scene`.
+/// When the UI toolkit silently clears drag capture (for example, when another control receives
+/// keyboard or accessibility activation via `Input.Activate`) or focus leaves `ql-hold`,
+/// immediately releases a panel-owned Quick Listen hold so it never strands until the 30s timeout (A-S5-40, A-S5-41).
+pub fn reconcile_panel_hold_capture(mut s: AppState, scene: ui.Scene<Msg>) -> bool {
+    let hold_id = ql_hold_id()
+    let lost_owner = false
+    if s.ql_pointer_holding {
+        let drag_live = scene.is_dragging() && scene.drag_id() == hold_id
+        if !drag_live {
+            s.ql_pointer_holding = false
+            lost_owner = true
+        }
+    }
+    if s.ql_key_latched != 0u8 || s.ql_key_started_hold != 0u8 {
+        if scene.focused() != hold_id {
+            if s.ql_key_started_hold != 0u8 {
+                lost_owner = true
+            }
+            s.ql_key_latched = 0u8
+            s.ql_key_started_hold = 0u8
+        }
+    }
+    if lost_owner && !s.ql_pointer_holding && s.ql_key_started_hold == 0u8 && s.header.quick_source == 1u8 {
+        s.header.quick_source = 0u8
+        push_action(mut s, HostAction { kind: ACT_QUICK_LISTEN, arg0: 2 })
+        return true
+    }
+    false
+}
+
+/// Reconciles ALL interactive drag and focus captures (Quick Listen, Ambient slider, EQ bands,
+/// and 3D headphone hero) against `scene` so silent capture clearance in `pkg/ui` (for example
+/// keyboard Space/Enter or accessibility `Input.Activate` on any control) never leaves abandoned
+/// previews, stuck 3D drag timers, or stranded Quick Listen holds (A-S5-40, A-S5-41, A-S5-47, A-S5-48).
+pub fn reconcile_active_captures(mut s: AppState, scene: ui.Scene<Msg>) -> bool {
+    let reconciled = reconcile_panel_hold_capture(mut s, scene)
+    if s.ambient_drag_level > 0 {
+        let amb_live = scene.is_dragging() && scene.drag_id() == ambient_slider_id()
+        if !amb_live {
+            s.ambient_drag_level = -1
+            s.ambient_gesture_epoch = 0u32
+            reconciled = true
+        }
+    }
+    if s.eq_dragging_band >= 0 {
+        let eq_live = scene.is_dragging() && scene.drag_id() == eq_band_drag_id(s.eq_dragging_band.to_u64())
+        if !eq_live {
+            s.eq_dragging_band = -1
+            s.eq_gesture_epoch = 0u32
+            s.eq_preview_gain = 0.0
+            reconciled = true
+        }
+    }
+    if s.head_dragging {
+        let hero_live = scene.is_dragging() && scene.drag_id() == hero_3d_id()
+        if !hero_live {
+            cancel_3d_drag_if_active(mut s)
+            reconciled = true
+        }
+    }
+    reconciled
+}
+
+pub fn new_app_state(host_handle: u64 = 0u64, wake_fd: i32 = -1, demo_mode: bool = false) -> AppState {
+    // Live host sessions start hidden until initial host state or finishLaunching resolves
+    // manual vs quiet login launch; offline/sample/demo sessions start visible (A-S5-44).
+    let start_visible = demo_mode || host_handle == 0u64
+    AppState {
+        host_handle: host_handle,
+        wake_fd: wake_fd,
+        demo_mode: demo_mode,
+        panel_visible: start_visible,
+        eq_bands: Vec.filled<i32>(10u64, 0),
+        eq_freqs: Vec.filled<i32>(10u64, 0),
+        eq_presets: Vec.filled<u8>(32u64, 0u8),
+        history_bars: Vec.filled<f64>(32u64, 0.0),
+        scene_names: ["Coding", "Music", "Walking"],
+        pinned_scene_ids: [
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002",
+            "00000000-0000-4000-8000-000000000003",
+        ],
+        all_scene_names: ["Coding", "Music", "Walking"],
+        all_scene_ids: [
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002",
+            "00000000-0000-4000-8000-000000000003",
+        ],
+        head_rgba: Vec.filled<u8>(264u64 * 184u64 * 4u64, 0u8),
+        pending_actions: [],
+    }
+}
+
+pub fn make_sample_state(variant: str, theme_code: u8) -> AppState {
+    let s = new_app_state(0u64, -1, true)
+    s.header.state_revision = 1u32
+    s.header.control_epoch = 1u32
+    s.header.panel_key_focused = 1u8
+    s.header.theme_code = theme_code
+    s.header.history_supported = 1u8
+    s.header.history_enabled = 1u8
+    s.header.history_period = 1u8
+    s.header.history_bar_count = 7u8
+    s.header.history_total_seconds = 16800u32
+    s.history_bars[0] = 1800.0
+    s.history_bars[1] = 2700.0
+    s.history_bars[2] = 900.0
+    s.history_bars[3] = 3600.0
+    s.history_bars[4] = 2100.0
+    s.history_bars[5] = 4200.0
+    s.history_bars[6] = 1500.0
+    s.history_ticks = ["M", "T", "W", "T", "F", "S", "S"]
+    s.history_details = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    s.history_range = "Last 7 Days"
+    s.history_primary = "4h 40m"
+    s.today_label = "2h"
+    s.history_batt_val = "62%"
+    s.history_batt_sub = "Calibrated · ~18h left"
+
+    if variant == "disconnected" {
+        s.header.connection_state = 3u8
+        s.model_title = "Muffle"
+        s.model_message = "Turn on your Sony headphones or connect them in Bluetooth settings."
+        return s
+    }
+
+    s.header.connection_state = 2u8
+    s.header.has_noise = 1u8
+    s.header.noise_mode = if variant == "ambient" { 2u8 } else { 1u8 }
+    s.header.ambient_level = if variant == "ambient" { 13u8 } else { 20u8 }
+    s.header.focus_on_voice = if variant == "ambient" { 1u8 } else { 0u8 }
+
+    if variant == "ult" {
+        s.header.hardware_code = 3u8
+        s.header.supported = 0u8
+        s.header.has_battery = 1u8
+        s.header.battery_percent = 77u8
+        s.header.has_dsee = 0u8
+        s.header.eq_has_graph = 1u8
+        s.header.eq_editable = 1u8
+        s.header.eq_band_count = 6u8
+        s.header.eq_limit = 10u8
+        s.header.eq_preset_code = 0xA0u8
+        s.header.eq_has_clear_bass = 1u8
+        s.eq_bands[0] = 7
+        s.eq_bands[1] = 2
+        s.eq_bands[2] = -2
+        s.eq_bands[3] = 1
+        s.eq_bands[4] = 3
+        s.eq_bands[5] = 5
+        s.model_title = "ULT WEAR"
+        s.codec_firmware = "AAC · 2.1.0"
+        s.preset_name = "Manual"
+        return s
+    }
+
+    if variant == "wfxm5" {
+        s.header.hardware_code = 2u8
+        s.header.supported = 0u8
+        s.header.untested = 1u8
+        s.header.has_earbuds = 1u8
+        s.header.earbud_left_pct = 80i8
+        s.header.earbud_right_pct = 76i8
+        s.header.earbud_case_pct = 40i8
+        s.header.earbud_case_charging = 1u8
+        s.header.has_dsee = 1u8
+        s.header.dsee_enabled = 1u8
+        s.header.eq_has_graph = 1u8
+        s.header.eq_editable = 1u8
+        s.header.eq_band_count = 6u8
+        s.header.eq_limit = 10u8
+        s.header.eq_preset_code = 0x16u8
+        s.header.eq_has_clear_bass = 1u8
+        s.eq_bands[0] = 5
+        s.eq_bands[1] = 3
+        s.eq_bands[2] = 0
+        s.eq_bands[3] = 0
+        s.eq_bands[4] = 1
+        s.eq_bands[5] = 2
+        s.model_title = "WF-1000XM5"
+        s.codec_firmware = "LDAC · 2.5.1"
+        s.preset_name = "Bass Boost"
+        return s
+    }
+
+    // Default WH-1000XM6 (advertises all 9 validated XM6 presets)
+    s.header.hardware_code = 0u8
+    s.header.supported = 1u8
+    s.header.has_battery = 1u8
+    s.header.battery_percent = if variant == "warning" { 30u8 } else if variant == "critical" { 15u8 } else { 62u8 }
+    s.header.cal_phase_kind = 3u8
+    s.header.cal_completed_checks = 5
+    s.header.has_dsee = 1u8
+    s.header.dsee_enabled = 0u8
+    s.header.eq_has_graph = 1u8
+    s.header.eq_editable = 1u8
+    s.header.eq_band_count = 10u8
+    s.header.eq_limit = 6u8
+    s.header.eq_preset_code = 0xA1u8
+    s.header.eq_preset_count = 9u8
+    s.eq_presets[0] = 0x00u8
+    s.eq_presets[1] = 0x30u8
+    s.eq_presets[2] = 0x31u8
+    s.eq_presets[3] = 0x32u8
+    s.eq_presets[4] = 0x33u8
+    s.eq_presets[5] = 0x20u8
+    s.eq_presets[6] = 0xA0u8
+    s.eq_presets[7] = 0xA1u8
+    s.eq_presets[8] = 0xA2u8
+    s.preset_names = ["Off", "Heavy", "Clear", "Hard", "Soft", "Voice", "Manual", "Custom 1", "Custom 2"]
+    s.eq_bands[0] = 6
+    s.eq_bands[1] = 6
+    s.eq_bands[2] = 6
+    s.eq_bands[3] = 4
+    s.eq_bands[4] = 0
+    s.eq_bands[5] = -4
+    s.eq_bands[6] = -3
+    s.eq_bands[7] = -2
+    s.eq_bands[8] = -1
+    s.eq_bands[9] = -2
+    s.eq_freqs[0] = 31
+    s.eq_freqs[1] = 63
+    s.eq_freqs[2] = 125
+    s.eq_freqs[3] = 250
+    s.eq_freqs[4] = 500
+    s.eq_freqs[5] = 1000
+    s.eq_freqs[6] = 2000
+    s.eq_freqs[7] = 4000
+    s.eq_freqs[8] = 8000
+    s.eq_freqs[9] = 16000
+    s.header.pinned_scene_count = 3u8
+    s.header.all_scene_total = 3u32
+    s.header.active_scene_index = -1i8
+    s.header.pinned_scene_glyph_0 = 0u8
+    s.header.pinned_scene_glyph_1 = 1u8
+    s.header.pinned_scene_glyph_2 = 2u8
+    s.model_title = "WH-1000XM6"
+    s.codec_firmware = "AAC · 3.1.5"
+    s.preset_name = "Custom 1"
+    s.battery_detail = "62% · Calibrated"
+    s.battery_explanation = "At least 4 of the last 5 checks matched the forecast."
+    s
+}
+
+pub fn has_pending_hardware_edit(s: AppState) -> bool {
+    for i in 0u64..s.pending_actions.len() {
+        let act = s.pending_actions[i]
+        let k = act.kind
+        if k == ACT_SET_NOISE
+            || k == ACT_SET_EQ_CURVE
+            || k == ACT_SELECT_PRESET
+            || k == ACT_SET_DSEE
+            || k == ACT_APPLY_SCENE_ID
+            || (k == ACT_QUICK_LISTEN && (act.arg0 == 0 || act.arg0 == 1))
+        {
+            return true
+        }
+    }
+    false
+}
+
+pub fn host_can_edit(s: AppState) -> bool {
+    s.panel_visible && !s.show_history && s.header.locked == 0u8
+        && s.header.busy == 0u8 && s.header.connection_state == 2u8
+}
+
+pub fn can_edit(s: AppState) -> bool {
+    host_can_edit(s) && !has_pending_hardware_edit(s)
+}
+
+pub fn blood_moon_animates(s: AppState) -> bool {
+    s.panel_visible
+        && s.header.locked == 0u8
+        && s.header.panel_key_focused != 0u8
+        && s.header.theme_code == muffle_core.ui_state.THEME_BLOOD_MOON
+        && s.header.supported != 0u8
+        && s.header.has_noise != 0u8
+        && !s.show_history
+        && s.header.reduced_motion == 0u8
+        && s.blood_moon_elapsed < 60.0
+}
+
+pub fn should_spin_3d(s: AppState) -> bool {
+    s.panel_visible
+        && s.header.locked == 0u8
+        && !s.show_history
+        && s.header.connection_state == 2u8
+        && ((s.header.panel_key_focused != 0u8 && s.header.reduced_motion == 0u8) || s.head_dragging)
+}
+
+pub fn panel_height(s: AppState) -> f32 {
+    let h: f32 = 94.0 + 18.0 + 28.0 // dome + padding + footer
+    if s.show_history {
+        h += 332.0
+        if !s.metrics_storage_error.is_empty() { h += 36.0 }
+    } else if s.header.connection_state == 2u8 {
+        h += 128.0 + 6.0 // main rail
+        if s.header.has_earbuds != 0u8 { h += 32.0 + 6.0 }
+        if s.header.untested != 0u8 { h += 20.0 + 6.0 }
+        if s.header.has_noise != 0u8 && s.header.noise_mode == 2u8 { h += 36.0 + 6.0 }
+        if s.header.has_dsee != 0u8 { h += 30.0 + 6.0 }
+        if s.header.supported != 0u8 { h += 34.0 + 6.0 }
+        if s.show_preset_picker && s.header.eq_preset_count > 0u8 {
+            let rows = ((s.header.eq_preset_count.to_u64() + 2u64) / 3u64).to_f32()
+            h += rows * 26.0 + 14.0 + 6.0
+        }
+        if s.show_all_scenes_menu && s.all_scene_names.len() > 0u64 {
+            let total = s.all_scene_names.len()
+            let page_items = if total > 9u64 { 9u64 } else { total }
+            let rows = ((page_items + 2u64) / 3u64).to_f32()
+            let pager_h: f32 = if total > 9u64 { 26.0 } else { 0.0 }
+            h += rows * 26.0 + pager_h + 14.0 + 6.0
+        }
+        if s.show_battery_details { h += 94.0 + 6.0 }
+    } else {
+        h += 88.0
+    }
+    if s.header.has_issue != 0u8 { h += 28.0 }
+    if s.header.has_model_message != 0u8 { h += 24.0 }
+    h
+}
+
+/// Clamps requested window height to the current display's usable frame so tall combined expansions
+/// never overflow below the display and instead engage `body-scroll` cleanly (A-S5-30).
+pub fn clamped_panel_height(s: AppState) -> f32 {
+    let raw = panel_height(s)
+    if s.header.panel_max_height == 0u32 {
+        return raw
+    }
+    let cap_raw = s.header.panel_max_height.to_f32()
+    let cap: f32 = if cap_raw < 240.0 { 240.0 } else { cap_raw }
+    if raw > cap { cap } else { raw }
+}
+
+pub fn eq_band_label(s: AppState, index: u64) -> str {
+    if s.header.eq_has_clear_bass != 0u8 {
+        match index {
+            0u64 => "Bass"
+            1u64 => "400"
+            2u64 => "1k"
+            3u64 => "2.5k"
+            4u64 => "6.3k"
+            5u64 => "16k"
+            _ => ""
+        }
+    } else if index < s.eq_freqs.len() {
+        let hz = s.eq_freqs[index]
+        if hz >= 1000 && hz % 1000 == 0 {
+            "${hz / 1000}k"
+        } else {
+            "$hz"
+        }
+    } else {
+        ""
+    }
+}
+
+pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        Msg.Noop => {}
+        Msg.HostSync => {
+            s.host_sync_needed = true
+        }
+        Msg.Render3DFrame => {
+            s.head_dirty = true
+        }
+        Msg.DripTick => {
+            if blood_moon_animates(s) {
+                s.blood_moon_elapsed += 1.0 / 30.0
+                if s.blood_moon_elapsed > 60.0 { s.blood_moon_elapsed = 60.0 }
+            }
+        }
+        Msg.ToggleTheme { option_down } => {
+            if s.host_handle == 0u64 {
+                let next = muffle_core.scenes.plan_theme_switch(s.header.theme_code, if option_down { 1u8 } else { 0u8 })
+                s.header.theme_code = next
+                if next == muffle_core.ui_state.THEME_BLOOD_MOON {
+                    s.blood_moon_elapsed = 0.0
+                }
+                s.head_dirty = true
+            }
+            push_action(mut s, HostAction {
+                kind: ACT_TOGGLE_THEME,
+                arg0: if option_down { 1 } else { 0 },
+            })
+        }
+        Msg.OpenSettings => {
+            push_action(mut s, HostAction { kind: ACT_OPEN_SETTINGS })
+        }
+        Msg.ClosePanel => {
+            s.eq_dragging_band = -1
+            s.ambient_drag_level = -1
+            s.ql_pointer_holding = false
+            s.ql_key_latched = 0u8
+            s.ql_key_started_hold = 0u8
+            cancel_3d_drag_if_active(mut s)
+            s.show_battery_details = false
+            s.show_preset_picker = false
+            s.show_all_scenes_menu = false
+            if s.demo_mode {
+                s.quit_requested = true
+                cmds.quit()
+            } else {
+                s.panel_visible = false
+                push_action(mut s, HostAction { kind: ACT_SET_VISIBLE, arg0: 0 })
+            }
+        }
+        Msg.WindowClosed => {
+            s.eq_dragging_band = -1
+            s.ambient_drag_level = -1
+            s.ql_pointer_holding = false
+            s.ql_key_latched = 0u8
+            s.ql_key_started_hold = 0u8
+            cancel_3d_drag_if_active(mut s)
+            if s.demo_mode {
+                s.quit_requested = true
+                cmds.quit()
+            } else {
+                s.panel_visible = false
+                push_action(mut s, HostAction { kind: ACT_SET_VISIBLE, arg0: 0 })
+            }
+        }
+        Msg.QuitApp => {
+            s.quit_requested = true
+            cmds.quit()
+        }
+        Msg.Connect => {
+            push_action(mut s, HostAction { kind: ACT_CONNECT })
+        }
+        Msg.SetNoiseMode { mode } => {
+            if !can_edit(s) || s.header.has_noise == 0u8 || s.header.noise_mode == mode { return }
+            s.header.noise_mode = mode
+            s.head_dirty = true
+            push_action(mut s, HostAction {
+                kind: ACT_SET_NOISE,
+                arg0: mode.to_i32(),
+                arg1: s.header.ambient_level.to_i32(),
+                arg2: s.header.focus_on_voice.to_i32(),
+                arg3: 1,
+                epoch: s.header.control_epoch,
+            })
+        }
+        Msg.SetAmbientLevel { level } => {
+            if !can_edit(s) || s.header.has_noise == 0u8 || s.header.noise_mode != 2u8 { return }
+            let clamped = muffle_core.ui_state.clamp_i32(level, 1, 20)
+            // Suppress unchanged boundary steps (e.g. Left at 1 or Right at 20, A-S5-21).
+            if clamped == s.header.ambient_level.to_i32() { return }
+            s.header.ambient_level = clamped.to_u8()
+            s.ambient_drag_level = -1
+            s.ambient_gesture_epoch = 0u32
+            push_action(mut s, HostAction {
+                kind: ACT_SET_NOISE,
+                arg0: 2,
+                arg1: clamped,
+                arg2: s.header.focus_on_voice.to_i32(),
+                arg3: 0,
+                epoch: s.header.control_epoch,
+            })
+        }
+        Msg.AmbientDragStart { x, width } => {
+            if !can_edit(s) || width <= 4.0 { return }
+            let frac = muffle_core.ui_state.clamp_f64(x.to_f64() / width.to_f64(), 0.0, 1.0)
+            let lvl = muffle_core.ui_state.clamp_i32((1.0 + frac * 19.0).round().to_i32_sat(), 1, 20)
+            s.ambient_drag_level = lvl
+            s.ambient_gesture_epoch = s.header.control_epoch
+        }
+        Msg.AmbientDragMove { x, width } => {
+            // Never rearm an invalidated drag on Move; require an active gesture started at current epoch (A-S5-03).
+            if s.ambient_drag_level <= 0 { return }
+            if !can_edit(s) || width <= 4.0 || s.ambient_gesture_epoch != s.header.control_epoch {
+                s.ambient_drag_level = -1
+                s.ambient_gesture_epoch = 0u32
+                return
+            }
+            let frac = muffle_core.ui_state.clamp_f64(x.to_f64() / width.to_f64(), 0.0, 1.0)
+            s.ambient_drag_level = muffle_core.ui_state.clamp_i32((1.0 + frac * 19.0).round().to_i32_sat(), 1, 20)
+        }
+        Msg.AmbientDragEnd { x, width } => {
+            // Require an active drag started under the current control_epoch; invalidated drags never commit (A-S5-03).
+            let active_drag = s.ambient_drag_level > 0
+            let expected_epoch = s.ambient_gesture_epoch
+            s.ambient_drag_level = -1
+            s.ambient_gesture_epoch = 0u32
+            if !active_drag || expected_epoch != s.header.control_epoch || !can_edit(s) || width <= 4.0 { return }
+            let frac = muffle_core.ui_state.clamp_f64(x.to_f64() / width.to_f64(), 0.0, 1.0)
+            let lvl = muffle_core.ui_state.clamp_i32((1.0 + frac * 19.0).round().to_i32_sat(), 1, 20)
+            s.header.ambient_level = lvl.to_u8()
+            push_action(mut s, HostAction {
+                kind: ACT_SET_NOISE,
+                arg0: 2,
+                arg1: lvl,
+                arg2: s.header.focus_on_voice.to_i32(),
+                arg3: 0,
+                epoch: expected_epoch,
+            })
+        }
+        Msg.CancelAmbientDrag => {
+            // Strictly local cancellation: never queues a hardware setter (A-S5-03).
+            s.ambient_drag_level = -1
+            s.ambient_gesture_epoch = 0u32
+        }
+        Msg.ToggleVoice => {
+            if !can_edit(s) || s.header.has_noise == 0u8 || s.header.noise_mode != 2u8 { return }
+            let next: u8 = if s.header.focus_on_voice != 0u8 { 0u8 } else { 1u8 }
+            s.header.focus_on_voice = next
+            // arg3 = 2 encodes Voice-only edit so the host requires Stage 2 inherited-level verification (A-S5-20).
+            push_action(mut s, HostAction {
+                kind: ACT_SET_NOISE,
+                arg0: 2,
+                arg1: s.header.ambient_level.to_i32(),
+                arg2: next.to_i32(),
+                arg3: 2,
+                epoch: s.header.control_epoch,
+            })
+        }
+        Msg.ToggleDSEE => {
+            if !can_edit(s) || s.header.has_dsee == 0u8 { return }
+            let next: u8 = if s.header.dsee_enabled != 0u8 { 0u8 } else { 1u8 }
+            s.header.dsee_enabled = next
+            push_action(mut s, HostAction {
+                kind: ACT_SET_DSEE,
+                arg0: next.to_i32(),
+                epoch: s.header.control_epoch,
+            })
+        }
+        Msg.ApplyScene { index } => {
+            if !can_edit(s) || index >= s.header.pinned_scene_count { return }
+            let ix = index.to_u64()
+            if ix >= s.pinned_scene_ids.len() { return }
+            let sid = s.pinned_scene_ids[ix].clone()
+            if sid.is_empty() { return }
+            s.header.active_scene_index = index.to_i8()
+            s.show_all_scenes_menu = false
+            push_action(mut s, HostAction {
+                kind: ACT_APPLY_SCENE_ID,
+                epoch: s.header.control_epoch,
+                text_arg: move sid,
+            })
+        }
+        Msg.ApplySceneById { id } => {
+            if !can_edit(s) || id.is_empty() { return }
+            s.show_all_scenes_menu = false
+            push_action(mut s, HostAction {
+                kind: ACT_APPLY_SCENE_ID,
+                epoch: s.header.control_epoch,
+                text_arg: move id,
+            })
+        }
+        Msg.ToggleAllScenes => {
+            if !can_edit(s) || s.all_scene_names.is_empty() { return }
+            s.show_all_scenes_menu = !s.show_all_scenes_menu
+            s.all_scenes_page = 0
+            if s.show_all_scenes_menu { s.show_preset_picker = false }
+        }
+        Msg.AllScenesPage { delta } => {
+            let total = s.all_scene_names.len()
+            if total <= 9u64 {
+                s.all_scenes_page = 0
+                return
+            }
+            let pages = ((total + 8u64) / 9u64).to_i32()
+            s.all_scenes_page = muffle_core.ui_state.clamp_i32(s.all_scenes_page + delta, 0, pages - 1)
+        }
+        Msg.TogglePresetMenu => {
+            if !can_edit(s) || s.header.eq_preset_count == 0u8 { return }
+            s.show_preset_picker = !s.show_preset_picker
+            if s.show_preset_picker { s.show_all_scenes_menu = false }
+        }
+        Msg.SelectPreset { code } => {
+            if !can_edit(s) { return }
+            s.show_preset_picker = false
+            s.header.eq_preset_code = code
+            push_action(mut s, HostAction {
+                kind: ACT_SELECT_PRESET,
+                arg0: code.to_i32(),
+                epoch: s.header.control_epoch,
+            })
+        }
+        Msg.CyclePreset => {
+            if !can_edit(s) || s.header.eq_preset_count == 0u8 { return }
+            let n = s.header.eq_preset_count.to_u64()
+            let cur_ix: u64 = 0u64
+            for i in 0u64..n {
+                if s.eq_presets[i] == s.header.eq_preset_code {
+                    cur_ix = i
+                }
+            }
+            let next_ix = (cur_ix + 1u64) % n
+            let next_code = s.eq_presets[next_ix]
+            s.header.eq_preset_code = next_code
+            if next_ix < s.preset_names.len() {
+                s.preset_name = s.preset_names[next_ix].clone()
+            }
+            push_action(mut s, HostAction {
+                kind: ACT_SELECT_PRESET,
+                arg0: next_code.to_i32(),
+                epoch: s.header.control_epoch,
+            })
+        }
+        Msg.EqDragStart { band, y } => {
+            if !can_edit(s) || s.header.eq_editable == 0u8 || band >= s.header.eq_band_count { return }
+            let proj = muffle_core.ui_state.eq_drag_gain(
+                y.to_f64(),
+                muffle_core.ui_state.EQ_TERRAIN_HEIGHT,
+                s.header.eq_limit.to_i32(),
+            )
+            if proj.valid != 0u8 {
+                s.eq_dragging_band = band.to_i32()
+                s.eq_gesture_epoch = s.header.control_epoch
+                s.eq_preview_gain = proj.continuous_gain
+            }
+        }
+        Msg.EqDragMove { band, y } => {
+            if s.eq_dragging_band != band.to_i32() { return }
+            if s.eq_gesture_epoch != s.header.control_epoch {
+                s.eq_dragging_band = -1
+                s.eq_gesture_epoch = 0u32
+                return
+            }
+            let proj = muffle_core.ui_state.eq_drag_gain(
+                y.to_f64(),
+                muffle_core.ui_state.EQ_TERRAIN_HEIGHT,
+                s.header.eq_limit.to_i32(),
+            )
+            if proj.valid != 0u8 {
+                s.eq_preview_gain = proj.continuous_gain
+            }
+        }
+        Msg.EqDragEnd { band, y } => {
+            if s.eq_dragging_band != band.to_i32() { return }
+            let expected_epoch = s.eq_gesture_epoch
+            s.eq_dragging_band = -1
+            s.eq_gesture_epoch = 0u32
+            if expected_epoch != s.header.control_epoch || !can_edit(s) || s.header.eq_editable == 0u8 { return }
+            let proj = muffle_core.ui_state.eq_drag_gain(
+                y.to_f64(),
+                muffle_core.ui_state.EQ_TERRAIN_HEIGHT,
+                s.header.eq_limit.to_i32(),
+            )
+            if proj.valid == 0u8 { return }
+            let idx = band.to_u64()
+            let count = s.header.eq_band_count.to_u64()
+            if idx >= count { return }
+            let prev = s.eq_bands.slice(0u64, count)
+            let next = prev.clone()
+            next[idx] = proj.snapped_gain
+            if muffle_core.ui_state.eq_changed_mask(prev.view_of(), next.view_of()) != 0u32 {
+                s.eq_bands[idx] = proj.snapped_gain
+                push_action(mut s, HostAction {
+                    kind: ACT_SET_EQ_CURVE,
+                    epoch: expected_epoch,
+                    eq_bands: move next,
+                })
+            }
+        }
+        Msg.EqDragCancel => {
+            s.eq_dragging_band = -1
+            s.eq_gesture_epoch = 0u32
+        }
+        Msg.EqStepBand { band, delta } => {
+            if !can_edit(s) || s.header.eq_editable == 0u8 || band >= s.header.eq_band_count { return }
+            s.eq_dragging_band = -1
+            s.eq_gesture_epoch = 0u32
+            s.eq_preview_gain = 0.0
+            let idx = band.to_u64()
+            let count = s.header.eq_band_count.to_u64()
+            let clamped = muffle_core.ui_state.eq_clamp_band(s.eq_bands[idx] + delta, s.header.eq_limit.to_i32())
+            if clamped != s.eq_bands[idx] {
+                s.eq_bands[idx] = clamped
+                let next = s.eq_bands.slice(0u64, count)
+                push_action(mut s, HostAction {
+                    kind: ACT_SET_EQ_CURVE,
+                    epoch: s.header.control_epoch,
+                    eq_bands: move next,
+                })
+            }
+        }
+        Msg.Drag3D { phase, dx, dy } => {
+            // Convert Blood DragEvent cumulative displacement from drag start into
+            // exact incremental per-event deltas so cumulative pointer displacement is preserved,
+            // suppress subthreshold jitter until the 3pt drag threshold is crossed (A-S5-56),
+            // emit any nonzero residual displacement on DragKind.End (A-S5-55),
+            // recognize stationary pointer releases as Tap3D (double-click reset, A-S5-10),
+            // and reject continuation events once local drag ownership has been cancelled or reset (A-S5-53).
+            let step_dx: f32 = 0.0
+            let step_dy: f32 = 0.0
+            let action_phase: i32 = phase.to_i32()
+            if phase == 0u8 {
+                if s.header.connection_state != 2u8 || s.header.locked != 0u8 || !s.panel_visible || s.show_history {
+                    return
+                }
+                s.head_dragging = true
+                s.drag_3d_moved = false
+                s.drag_3d_last_dx = dx
+                s.drag_3d_last_dy = dy
+            } else {
+                if !s.head_dragging { return }
+                if phase == 1u8 {
+                    if !s.drag_3d_moved {
+                        if (dx - s.drag_3d_last_dx).abs() < 3.0 && (dy - s.drag_3d_last_dy).abs() < 3.0 {
+                            return
+                        }
+                        s.drag_3d_moved = true
+                    }
+                    step_dx = dx - s.drag_3d_last_dx
+                    step_dy = dy - s.drag_3d_last_dy
+                    s.drag_3d_last_dx = dx
+                    s.drag_3d_last_dy = dy
+                } else if phase == 2u8 {
+                    let rem_dx = dx - s.drag_3d_last_dx
+                    let rem_dy = dy - s.drag_3d_last_dy
+                    let moved = s.drag_3d_moved || rem_dx.abs() >= 3.0 || rem_dy.abs() >= 3.0
+                    s.head_dragging = false
+                    s.drag_3d_moved = false
+                    s.drag_3d_last_dx = 0.0
+                    s.drag_3d_last_dy = 0.0
+                    // Emit any nonzero residual release displacement before ending so emitted
+                    // deltas preserve the full cumulative DragKind.End pointer displacement (A-S5-55, A-S5-56).
+                    if moved && (rem_dx != 0.0 || rem_dy != 0.0) {
+                        push_action(mut s, HostAction {
+                            kind: ACT_DRAG_3D,
+                            arg0: 1,
+                            drag_dx: rem_dx,
+                            drag_dy: rem_dy,
+                        })
+                    }
+                    action_phase = if moved { 2 } else { 4 }
+                } else {
+                    // DragKind.Cancel: end drag without firing a stationary tap.
+                    s.head_dragging = false
+                    s.drag_3d_moved = false
+                    s.drag_3d_last_dx = 0.0
+                    s.drag_3d_last_dy = 0.0
+                    action_phase = 2
+                }
+            }
+            s.head_dirty = true
+            push_action(mut s, HostAction {
+                kind: ACT_DRAG_3D,
+                arg0: action_phase,
+                drag_dx: step_dx,
+                drag_dy: step_dy,
+            })
+        }
+        Msg.Tap3D => {
+            s.head_dirty = true
+            push_action(mut s, HostAction { kind: ACT_DRAG_3D, arg0: 4 })
+        }
+        Msg.Reset3D => {
+            s.head_dragging = false
+            s.drag_3d_moved = false
+            s.drag_3d_last_dx = 0.0
+            s.drag_3d_last_dy = 0.0
+            s.head_dirty = true
+            push_action(mut s, HostAction { kind: ACT_DRAG_3D, arg0: 3 })
+        }
+        Msg.QuickListenHoldStart => {
+            if !can_edit(s) || s.header.supported == 0u8 || s.header.panel_key_focused == 0u8 || s.header.quick_source != 0u8 { return }
+            s.header.quick_source = 1u8
+            push_action(mut s, HostAction {
+                kind: ACT_QUICK_LISTEN,
+                arg0: 0,
+                epoch: s.header.control_epoch,
+            })
+        }
+        Msg.QuickListenHoldEnd => {
+            s.ql_pointer_holding = false
+            s.ql_key_started_hold = 0u8
+            if s.header.quick_source != 1u8 { return }
+            s.header.quick_source = 0u8
+            push_action(mut s, HostAction { kind: ACT_QUICK_LISTEN, arg0: 2 })
+        }
+        Msg.QuickListenPointerDown => {
+            if !can_edit(s) || s.header.supported == 0u8 || s.header.panel_key_focused == 0u8 || s.header.quick_source != 0u8 { return }
+            s.ql_pointer_holding = true
+            s.header.quick_source = 1u8
+            push_action(mut s, HostAction {
+                kind: ACT_QUICK_LISTEN,
+                arg0: 0,
+                epoch: s.header.control_epoch,
+            })
+        }
+        Msg.QuickListenPointerUp => {
+            let owned = s.ql_pointer_holding
+            s.ql_pointer_holding = false
+            if !owned || s.ql_key_started_hold != 0u8 || s.header.quick_source != 1u8 { return }
+            s.header.quick_source = 0u8
+            push_action(mut s, HostAction { kind: ACT_QUICK_LISTEN, arg0: 2 })
+        }
+        Msg.QuickListenKeyDown { key } => {
+            if key == 0u8 || s.ql_key_latched != 0u8 { return }
+            s.ql_key_latched = key
+            if !can_edit(s) || s.header.supported == 0u8 || s.header.panel_key_focused == 0u8 || s.header.quick_source != 0u8 { return }
+            s.ql_key_started_hold = key
+            s.header.quick_source = 1u8
+            push_action(mut s, HostAction {
+                kind: ACT_QUICK_LISTEN,
+                arg0: 0,
+                epoch: s.header.control_epoch,
+            })
+        }
+        Msg.QuickListenKeyUp { key } => {
+            if key == 0u8 || s.ql_key_latched != key { return }
+            let owned = s.ql_key_started_hold == key
+            s.ql_key_latched = 0u8
+            s.ql_key_started_hold = 0u8
+            if !owned || s.ql_pointer_holding || s.header.quick_source != 1u8 { return }
+            s.header.quick_source = 0u8
+            push_action(mut s, HostAction { kind: ACT_QUICK_LISTEN, arg0: 2 })
+        }
+        Msg.QuickListenHoldBlur => {
+            let owned = s.ql_key_started_hold != 0u8
+            s.ql_key_latched = 0u8
+            s.ql_key_started_hold = 0u8
+            if !owned || s.ql_pointer_holding || s.header.quick_source != 1u8 { return }
+            s.header.quick_source = 0u8
+            push_action(mut s, HostAction { kind: ACT_QUICK_LISTEN, arg0: 2 })
+        }
+        Msg.QuickListenTimedStart => {
+            if !can_edit(s) || s.header.supported == 0u8 || s.header.panel_key_focused == 0u8 || s.header.quick_source != 0u8 { return }
+            s.header.quick_source = 3u8
+            push_action(mut s, HostAction {
+                kind: ACT_QUICK_LISTEN,
+                arg0: 1,
+                epoch: s.header.control_epoch,
+            })
+        }
+        Msg.QuickListenTimedStop => {
+            if s.header.supported == 0u8 || s.header.locked != 0u8 || s.header.quick_source != 3u8 { return }
+            s.header.quick_source = 0u8
+            push_action(mut s, HostAction { kind: ACT_QUICK_LISTEN, arg0: 3 })
+        }
+        Msg.DismissIssue { generation } => {
+            // Bind dismissal strictly to the pressed button's generation AND current displayed issue generation
+            // so a press on an older error or replayed stale generation can never dismiss a replacement
+            // Quick Listen warning (A-S5-25).
+            if s.header.issue_dismissable == 0u8 || generation == 0u32 || generation != s.header.issue_generation {
+                return
+            }
+            s.header.issue_generation = 0u32
+            s.header.issue_dismissable = 0u8
+            s.header.has_issue = 0u8
+            s.issue_text = ""
+            push_action(mut s, HostAction {
+                kind: ACT_DISMISS_ISSUE,
+                epoch: generation,
+            })
+        }
+        Msg.ToggleBatteryDetails => {
+            s.show_battery_details = !s.show_battery_details
+        }
+        Msg.OpenHistory => {
+            if s.header.quick_source != 0u8 { return }
+            cancel_3d_drag_if_active(mut s)
+            s.show_history = true
+            s.show_battery_details = false
+            s.show_preset_picker = false
+            s.show_all_scenes_menu = false
+            s.selected_history_bar = -1
+            push_action(mut s, HostAction { kind: ACT_SELECT_HISTORY_BAR, arg0: -1 })
+        }
+        Msg.CloseHistory => {
+            s.show_history = false
+            s.selected_history_bar = -1
+            push_action(mut s, HostAction { kind: ACT_SELECT_HISTORY_BAR, arg0: -1 })
+        }
+        Msg.SetHistoryPeriod { period } => {
+            if s.header.history_period == period { return }
+            s.header.history_period = period
+            s.selected_history_bar = -1
+            push_action(mut s, HostAction { kind: ACT_SET_HISTORY_PERIOD, arg0: period.to_i32() })
+        }
+        Msg.SelectHistoryBar { index } => {
+            let next_sel = if s.selected_history_bar == index { -1 } else { index }
+            s.selected_history_bar = next_sel
+            push_action(mut s, HostAction { kind: ACT_SELECT_HISTORY_BAR, arg0: index })
+        }
+        Msg.StepHistoryBar { delta } => {
+            let n = s.header.history_bar_count.to_i32()
+            if n <= 0 { return }
+            let next_sel = if s.selected_history_bar < 0 {
+                if delta < 0 { n - 1 } else { 0 }
+            } else {
+                muffle_core.ui_state.clamp_i32(s.selected_history_bar + delta, 0, n - 1)
+            }
+            // Suppress unchanged edge steps so pressing Left at 0 or Right at n-1 does not toggle selection off (A-S5-08).
+            if next_sel == s.selected_history_bar { return }
+            s.selected_history_bar = next_sel
+            push_action(mut s, HostAction { kind: ACT_SELECT_HISTORY_BAR, arg0: next_sel })
+        }
+        Msg.CycleHistoryDevice => {
+            let n = s.header.history_device_count
+            if n <= 1u32 { return }
+            let next = (s.header.history_device_index + 1u32) % n
+            s.header.history_device_index = next
+            s.selected_history_bar = -1
+            push_action(mut s, HostAction { kind: ACT_SELECT_HISTORY_DEVICE, arg0: next.to_i32() })
+        }
+        Msg.CheckUpdates => {
+            push_action(mut s, HostAction { kind: ACT_CHECK_UPDATES })
+        }
+    }
+}

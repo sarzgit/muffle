@@ -14,8 +14,15 @@ final class ShortcutCenter {
     private(set) var actions: [ShortcutAction] = []
     private(set) var bindings: [String: Shortcut]
     private(set) var unavailable: Set<String> = [] {
-        didSet { dismissedUnavailable.formIntersection(unavailable) }
+        didSet {
+            dismissedUnavailable.formIntersection(unavailable)
+            if needsAttention {
+                attentionGeneration &+= 1
+                if attentionGeneration == 0 { attentionGeneration = 1 }
+            }
+        }
     }
+    private(set) var attentionGeneration: UInt32 = 0
     private var dismissedUnavailable: Set<String> = []
     var needsAttention: Bool { !unavailable.isSubset(of: dismissedUnavailable) }
 

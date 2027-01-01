@@ -7,39 +7,41 @@ import Testing
 @Suite("History panel and metrics settings")
 struct MetricsViewTests {
 
-    @Test("Native History content fits 296 points when populated, paused, empty and unsupported")
-    func historyViewFits296pt() throws {
-        func check(_ history: NativeHistoryPanelView, minimum: CGFloat) -> [String] {
-            let height = history.syncAndLayout(width: 296)
-            #expect(height > minimum)
-            history.setFrameSize(NSSize(width: 296, height: height))
-            history.layoutSubtreeIfNeeded()
-            var labels: [String] = []
-            func inspect(_ parent: NSView) {
-                for child in parent.subviews where !child.isHidden && !child.frame.isEmpty {
-                    let rect = history.convert(child.bounds, from: child)
-                    #expect(history.bounds.insetBy(dx: -0.5, dy: -0.5).contains(rect), "\(child) outside History")
-                    if let field = child as? NSTextField {
-                        labels.append(field.stringValue)
-                    } else if !(child is NSControl) {
-                        inspect(child)
-                    }
-                }
-            }
-            inspect(history)
-            return labels
+    @Test("SwiftUI CremaHistory fits 296pt and 376pt when populated, paused, empty and unsupported")
+    func historyViewFitsWidths() throws {
+        func checkLayout(_ metrics: ListeningMetrics, width: CGFloat, minimumHeight: CGFloat) {
+            let host = NSHostingView(
+                rootView: CremaHistory(metrics: metrics, onBack: {})
+                    .frame(width: width)
+                    .environment(\.panelTheme, .crema)
+            )
+            host.setFrameSize(NSSize(width: width, height: 600))
+            host.layoutSubtreeIfNeeded()
+            let fit = host.fittingSize
+            #expect(fit.width <= width + 0.5)
+            #expect(fit.height > minimumHeight)
         }
 
         let sample = ListeningMetrics(sample: true)
         defer { sample.stop() }
-        let history = NativeHistoryPanelView(metrics: sample, onBack: {})
-        let labels = check(history, minimum: 150)
-        #expect(!labels.contains("Paused"))
-        #expect(labels.contains(sample.historySummary(for: .week).formattedTotal))
+        for width in [CGFloat(296), CGFloat(376)] {
+            checkLayout(sample, width: width, minimumHeight: 150)
+        }
+        let populated = HistoryViewPresentation.make(
+            metrics: sample, period: .week, selectedBarIndex: nil, hoveredBarIndex: nil
+        )
+        #expect(!populated.presentation.paused)
+        #expect(populated.presentation.primaryText == populated.summary.formattedTotal)
+        #expect(!populated.summary.isEmpty)
+
         let id = try #require(sample.activeDevice?.id)
         sample.setHistoryPaused(true, for: id)
         sample.setBatteryPaused(true, for: id)
-        #expect(check(history, minimum: 150).contains("Paused"))
+        checkLayout(sample, width: 296, minimumHeight: 150)
+        let paused = HistoryViewPresentation.make(
+            metrics: sample, period: .week, selectedBarIndex: nil, hoveredBarIndex: nil
+        )
+        #expect(paused.presentation.paused)
 
         for supported in [true, false] {
             let dir = try makeTempMetricsDirectory()
@@ -49,9 +51,13 @@ struct MetricsViewTests {
             if !supported { backend.supportStatus = .unsupported(reason: reason) }
             let empty = ListeningMetrics(store: MetricsStore(baseDirectory: dir), clock: FakeMetricsClock(), audioBackend: backend)
             defer { empty.stop() }
-            let labels = check(NativeHistoryPanelView(metrics: empty, onBack: {}), minimum: 120)
-            #expect(labels.contains(supported ? "Connect a supported headset to start." : reason))
-            #expect(labels.contains(supported ? "No history" : "Unavailable"))
+            checkLayout(empty, width: 296, minimumHeight: 120)
+            let state = HistoryViewPresentation.make(
+                metrics: empty, period: .week, selectedBarIndex: nil, hoveredBarIndex: nil
+            )
+            #expect(state.summary.isEmpty)
+            #expect(state.presentation.statusMessage == (supported ? "Connect a supported headset to start." : reason))
+            #expect(state.presentation.primaryText == (supported ? "No history" : "Unavailable"))
         }
     }
 

@@ -16,27 +16,19 @@ struct ListeningScene: Identifiable, Codable, Equatable {
 
     var shortcutID: String { "scene." + id.uuidString }
     var valid: Bool {
-        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !title.isEmpty && title.count <= 48 && !title.contains(where: \.isNewline)
-            && (mode != nil || preset != nil || dsee != nil)
-            && NoiseControl.levels.contains(level)
-            && (preset.map { DeviceProfile.wh1000xm6.presets.contains($0) } ?? true)
+        BloodScenesBridge.validateScene(self)
     }
 
     func target(current: NoiseControl?) -> NoiseControl? {
-        guard let mode else { return nil }
-        return NoiseControl(mode: mode, focusOnVoice: mode == .ambient && voice,
-                            ambientLevel: mode == .ambient ? level : current?.ambientLevel ?? level)
+        BloodScenesBridge.planTarget(self, current: current)
     }
 
     func matches(_ state: HeadsetState) -> Bool {
-        if let mode {
-            guard let noise = state.noise, noise.mode == mode else { return false }
-            if mode == .ambient && (noise.ambientLevel != level || noise.focusOnVoice != voice) { return false }
-        }
-        if let preset, state.equalizer?.preset != preset { return false }
-        if let dsee, state.dsee != dsee { return false }
-        return valid
+        BloodScenesBridge.matches(self, state: state)
+    }
+
+    func diff(against state: HeadsetState) -> (noise: NoiseControl?, preset: UInt8?, dsee: Bool?) {
+        BloodScenesBridge.planDiff(self, state: state)
     }
 
     static let starters = [
@@ -75,10 +67,46 @@ final class SceneLibrary {
         }
     }
 
+    var pinnedScenes: [ListeningScene] {
+        BloodScenesBridge.pinnedIndices(for: scenes).map { scenes[$0] }
+    }
+
+    func canPin(excluding id: UUID? = nil) -> Bool {
+        BloodScenesBridge.canPin(in: scenes, excludingID: id)
+    }
+
+    func reordered(from index: Int, by delta: Int) -> [ListeningScene]? {
+        guard let target = BloodScenesBridge.planReorder(count: scenes.count, index: index, delta: delta) else {
+            return nil
+        }
+        var result = scenes
+        result.swapAt(index, target)
+        return result
+    }
+
+    /// Plans create vs update through Blood's stateless CRUD planner (`muffle_scenes_plan_upsert`, A-S3-33).
+    func upserting(_ scene: ListeningScene) -> [ListeningScene]? {
+        guard let plan = BloodScenesBridge.planUpsert(in: scenes, targetID: scene.id) else { return nil }
+        var result = scenes
+        switch plan {
+        case .create:
+            result.append(scene)
+        case .update(let index):
+            result[index] = scene
+        }
+        return result
+    }
+
+    /// Plans deletion through Blood's stateless CRUD planner (`muffle_scenes_plan_delete`, A-S3-33).
+    func deleting(id: UUID) -> [ListeningScene]? {
+        guard let index = BloodScenesBridge.planDelete(in: scenes, targetID: id) else { return nil }
+        var result = scenes
+        result.remove(at: index)
+        return result
+    }
+
     static func valid(_ values: [ListeningScene]) -> Bool {
-        values.allSatisfy(\.valid) && Set(values.map(\.id)).count == values.count
-            && values.filter(\.pinned).count <= 3
-            && Set(values.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }).count == values.count
+        BloodScenesBridge.validateLibrary(values)
     }
 
     @discardableResult

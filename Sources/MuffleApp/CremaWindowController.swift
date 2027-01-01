@@ -87,7 +87,10 @@ final class CremaWindowController: NSViewController {
             _ = controls.library.storageError
             _ = controls.model.connection
             _ = controls.model.message
-            _ = controls.model.state
+            _ = controls.model.profile.status
+            _ = controls.model.liveNoise?.mode
+            _ = controls.model.liveEarbuds != nil
+            _ = controls.model.liveDSEE != nil
             _ = login.error
             if controls.showHistory { _ = controls.metrics.dataRevision }
         } onChange: { [weak self] in

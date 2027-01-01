@@ -109,14 +109,15 @@ struct DripFrame: View {
     // Use the same rail edges as the controls. The crossbar is the empty row
     // immediately below the EQ, even when the Ambient drawer expands.
     nonisolated private func drawChannels(in context: GraphicsContext, size: CGSize,
-                                          leftGap: CGFloat, rightGap: CGFloat) -> CGFloat {
+                                          leftGap: CGFloat, rightGap: CGFloat,
+                                          levelOverride: CGFloat? = nil) -> CGFloat {
         guard elapsed > Self.riseTime else { return size.height }
         let progress = min(1, (elapsed - Self.riseTime) / (Self.fullTime - Self.riseTime))
         let top = ConsoleLayout.dome
         let inset = ConsoleLayout.inset
         let gap = ConsoleLayout.railGap
         let railBottom = top + ConsoleLayout.topGap + ConsoleLayout.railHeight
-        let level = size.height - (size.height - top) * progress
+        let level = levelOverride ?? (size.height - (size.height - top) * progress)
         var channels = Path()
         var highlights = Path()
 
@@ -157,23 +158,27 @@ struct DripFrame: View {
         Canvas { context, size in
             let mid = size.width / 2 + 18
             guard elapsed > 0 else { return }
-            let settled = elapsed >= Self.fullTime
+            let bloodFrame = BloodUIStateBridge.bloodMoonFrame(elapsed: elapsed, width: size.width, height: size.height)
+            if let bloodFrame, bloodFrame.visible == 0 { return }
+            let settled = bloodFrame.map { $0.settled != 0 } ?? (elapsed >= Self.fullTime)
             let stagger = BloodRunoff.cycle / 2
             func smooth(_ value: CGFloat) -> CGFloat {
                 let t = min(1, max(0, value))
                 return t * t * (3 - 2 * t)
             }
             // Grow the first hanging drops from an initially dry top edge.
-            context.scaleBy(x: 1, y: smooth(elapsed / 0.56))
+            context.scaleBy(x: 1, y: bloodFrame.map { CGFloat($0.scale_y) } ?? smooth(elapsed / 0.56))
             func phase(_ delay: CGFloat) -> CGFloat {
                 settled ? 0 : max(0, elapsed - delay).truncatingRemainder(dividingBy: 2 * stagger)
             }
-            let left = phase(0), right = phase(stagger)
+            let left = bloodFrame.map { CGFloat($0.left_phase) } ?? phase(0)
+            let right = bloodFrame.map { CGFloat($0.right_phase) } ?? phase(stagger)
             func depth(_ time: CGFloat) -> CGFloat {
                 // A slow swell, then a quicker release as the falling drop pulls away.
                 5 + 3.5 * min(1, time / 1.05) * max(0, min(1, (1.35 - time) / 0.30))
             }
-            let a = depth(left), b = depth(right)
+            let a = bloodFrame.map { CGFloat($0.left_depth) } ?? depth(left)
+            let b = bloodFrame.map { CGFloat($0.right_depth) } ?? depth(right)
             var pool = Path()
             var glints = Path()
             let red = Color(hex: 0xE51835)
@@ -234,11 +239,17 @@ struct DripFrame: View {
             // Drops hit the ledge just before the end of their fall. Let the pool
             // fill from that impact before sending a rivulet down each rail gap.
             let age = min(elapsed, Self.fullTime) - BloodRunoff.impact
-            guard age > 0 else { return }
+            guard bloodFrame.map({ $0.has_ledge != 0 }) ?? (age > 0) else { return }
             let margin = ConsoleLayout.inset + ConsoleLayout.railGap / 2
             let leftGap = margin + ConsoleLayout.noiseWidth
             let rightGap = size.width - margin - ConsoleLayout.sceneWidth
-            let level = drawChannels(in: context, size: size, leftGap: leftGap, rightGap: rightGap)
+            let level = drawChannels(
+                in: context,
+                size: size,
+                leftGap: leftGap,
+                rightGap: rightGap,
+                levelOverride: bloodFrame.map { CGFloat($0.channel_level) }
+            )
             let edge = ConsoleLayout.dome
             let leftTime = phase(BloodRunoff.impact)
             let rightTime = phase(BloodRunoff.impact + stagger)

@@ -11,66 +11,99 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test-and-build:
-    # Split the Intel build, but avoid a second queue for scarce Apple Silicon runners.
-    name: ${{ matrix.task }} (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-latest
-            task: test-and-build
-          - os: macos-15-intel
-            task: test
-          - os: macos-15-intel
-            task: package
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+  test-and-package:
+    name: Apple Silicon macOS 15+ (Blood + Swift)
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      BLOOD_VERSION: "0.0.28"
+      BLOOD_ARCHIVE_SHA256: "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
+      BLOOD_BIN_SHA256: "b08e3888f5d24aa9f7974c3585361fc6866b51a3793bbb1fc89dbab342969eef"
     steps:
       - uses: actions/checkout@v7
 
-      - name: Toolchain
+      - name: Toolchain versions
         run: |
           xcodebuild -version
           swift --version
 
-      - name: Unit tests
-        if: matrix.task != 'package'
-        timeout-minutes: 10
+      - name: Install pinned Blood 0.0.28 toolchain (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          archive="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" -o "$tmp/$archive"
+          actual_archive=$(shasum -a 256 "$tmp/$archive" | awk '{print $1}')
+          test "$actual_archive" = "$BLOOD_ARCHIVE_SHA256"
+          dest="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          mkdir -p "$dest"
+          tar -xzf "$tmp/$archive" -C "$dest"
+          actual_bin=$(shasum -a 256 "$dest/blood" | awk '{print $1}')
+          test "$actual_bin" = "$BLOOD_BIN_SHA256"
+          printf '%s\n' "$actual_archive" > "$dest/.archive-sha256"
+          "$dest/blood" --version
+
+      - name: Build Blood core and verify C-ABI harness
+        run: |
+          scripts/build-blood.sh
+          Tests/ControlABI/check.sh
+
+      - name: Run Swift and release script tests
+        timeout-minutes: 12
         # Panel layout and timer tests share the main actor on macOS.
         run: |
           swift test --no-parallel
           python3 Tests/ReleaseScriptsTests.py
 
-      - name: Build the release disk image (universal Muffle.app)
-        if: matrix.task != 'test'
-        run: scripts/package-release.sh
+      - name: Build and test the Blood UI executable
+        run: |
+          scripts/build-blood-ui.sh --release
+          build/blood-ui/MuffleBloodUI --snapshot "$RUNNER_TEMP/blood-panel.png" default
+          sips -g format "$RUNNER_TEMP/blood-panel.png" | grep -q 'format: png'
+
+      - name: Check the alternative SwiftUI package
+        run: scripts/package-release.sh --variant swiftui
         env:
           MUFFLE_ADHOC: "1"
           MUFFLE_SIGN_IDENTITY: "-"
 
-      - name: Check the bundle
-        if: matrix.task != 'test'
+      - name: Verify bundle metadata, exact arm64 minos 15.0, and Blood licenses
         run: |
           plist=build/Muffle.app/Contents/Info.plist
           test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$plist")" = "true"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" = "14.0"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$plist")" = "15.0"
           usage=$(/usr/libexec/PlistBuddy -c 'Print :NSBluetoothAlwaysUsageDescription' "$plist")
           test -n "${usage//[[:space:]]/}"
           test -x build/Muffle.app/Contents/MacOS/MuffleApp
           test -x build/Muffle.app/Contents/MacOS/muffle
-          codesign --verify --strict --verbose=2 build/Muffle.app
+          test -f build/Muffle.app/Contents/Resources/LICENSE
+          for lic in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+            test -f "build/Muffle.app/Contents/Resources/BloodLicenses/$lic"
+          done
+          codesign --verify --strict --deep --verbose=2 build/Muffle.app
           for binary in build/Muffle.app/Contents/MacOS/{MuffleApp,muffle}; do
-            for arch in arm64 x86_64; do
-              info=$(vtool -arch "$arch" -show-build "$binary")
-              grep -Eq '^[[:space:]]*minos 14\.0(\.0)?[[:space:]]*$' <<< "$info"
-            done
+            test "$(lipo -archs "$binary")" = "arm64"
+            info=$(vtool -show-build "$binary")
+            grep -Eq '^[[:space:]]*platform MACOS$' <<< "$info"
+            grep -Eq '^[[:space:]]*minos 15\.0(\.0)?[[:space:]]*$' <<< "$info"
           done
 
-      - name: Render the panel offline
-        if: matrix.task != 'test'
+      - name: Render the SwiftUI panel offline
         run: |
-          build/Muffle.app/Contents/MacOS/MuffleApp --snapshot panel.png
-          sips -s format png panel.png --out "$RUNNER_TEMP/decoded.png" >/dev/null
+          build/Muffle.app/Contents/MacOS/MuffleApp --snapshot "$RUNNER_TEMP/panel.png"
+          sips -s format png "$RUNNER_TEMP/panel.png" --out "$RUNNER_TEMP/decoded.png" >/dev/null
           test -s "$RUNNER_TEMP/decoded.png"
-          sips -g format panel.png | grep -q 'format: png'
+          sips -g format "$RUNNER_TEMP/panel.png" | grep -q 'format: png'
+
+      - name: Package and verify the default Blood UI release
+        env:
+          MUFFLE_ADHOC: "1"
+        run: |
+          scripts/package-release.sh
+          contents=build/Muffle.app/Contents
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$contents/Info.plist")" = MuffleBloodUI
+          test -f "$contents/Frameworks/libMuffleHost.dylib"
+          codesign --verify --strict --deep build/Muffle.app
+          "$contents/MacOS/MuffleBloodUI" --snapshot "$RUNNER_TEMP/packaged.png" default
+          sips -g format "$RUNNER_TEMP/packaged.png" | grep -q 'format: png'

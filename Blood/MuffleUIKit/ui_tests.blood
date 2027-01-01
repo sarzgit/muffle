@@ -1,0 +1,1695 @@
+namespace muffle_uikit
+
+// Headless Blood UI tests verifying Variant B rendering, CLI parsing, stale-edit safety,
+// FIFO action queueing, 9-preset / unpinned-scene access, incremental 3D drag, demo exit,
+// accessibility tree completeness, and zero-dropped-primitives canvases.
+
+test "crema themes and device variants render cleanly in headless scene" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+
+    let s_crema = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    let w1 = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s_crema))
+    let _ = w1.step_outline_with(s_crema, mut sh, text, draw_panel)
+    assert w1.a11y_count() > 12u64
+
+    let s_dark = make_sample_state("default", muffle_core.ui_state.THEME_CREMA_DARK)
+    let w2 = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s_dark))
+    let _ = w2.step_outline_with(s_dark, mut sh, text, draw_panel)
+    assert w2.a11y_count() > 12u64
+
+    let s_blood = make_sample_state("default", muffle_core.ui_state.THEME_BLOOD_MOON)
+    s_blood.blood_moon_elapsed = 4.0
+    let w3 = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s_blood))
+    let _ = w3.step_outline_with(s_blood, mut sh, text, draw_panel)
+    assert w3.a11y_count() > 12u64
+
+    let s_amb = make_sample_state("ambient", muffle_core.ui_state.THEME_CREMA)
+    let w4 = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s_amb))
+    let _ = w4.step_outline_with(s_amb, mut sh, text, draw_panel)
+    assert w4.a11y_count() > 14u64
+
+    let s_ult = make_sample_state("ult", muffle_core.ui_state.THEME_CREMA)
+    let w5 = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s_ult))
+    let _ = w5.step_outline_with(s_ult, mut sh, text, draw_panel)
+    assert w5.a11y_count() > 8u64
+
+    let s_wf = make_sample_state("wfxm5", muffle_core.ui_state.THEME_CREMA)
+    let w6 = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s_wf))
+    let _ = w6.step_outline_with(s_wf, mut sh, text, draw_panel)
+    assert w6.a11y_count() > 8u64
+
+    let s_off = make_sample_state("disconnected", muffle_core.ui_state.THEME_CREMA)
+    let w7 = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s_off))
+    let _ = w7.step_outline_with(s_off, mut sh, text, draw_panel)
+    assert w7.a11y_count() >= 4u64
+}
+
+test "cli parser rejects malformed flags and extra arguments without falling through to live mode (A-S5-01)" {
+    let empty: Vec<str> = []
+    assert parse_cli_args(empty.view_of()) == CliCommand.Live
+
+    let d1: Vec<str> = ["--demo"]
+    assert parse_cli_args(d1.view_of()) == CliCommand.Demo { variant: "default" }
+
+    let d2: Vec<str> = ["--demo", "ambient"]
+    assert parse_cli_args(d2.view_of()) == CliCommand.Demo { variant: "ambient" }
+
+    let d_bad: Vec<str> = ["--demo", "bogus"]
+    assert parse_cli_args(d_bad.view_of()) == CliCommand.Invalid
+
+    let d_extra: Vec<str> = ["--demo", "default", "extra"]
+    assert parse_cli_args(d_extra.view_of()) == CliCommand.Invalid
+
+    let s1: Vec<str> = ["--snapshot", "/tmp/out.png"]
+    assert parse_cli_args(s1.view_of()) == CliCommand.Snapshot { path: "/tmp/out.png", variant: "default" }
+
+    let s2: Vec<str> = ["--snapshot", "/tmp/out.png", "crema"]
+    assert parse_cli_args(s2.view_of()) == CliCommand.Snapshot { path: "/tmp/out.png", variant: "default" }
+
+    let s3: Vec<str> = ["--snapshot", "/tmp/out.png", "history"]
+    assert parse_cli_args(s3.view_of()) == CliCommand.Snapshot { path: "/tmp/out.png", variant: "history" }
+
+    let s_missing: Vec<str> = ["--snapshot"]
+    assert parse_cli_args(s_missing.view_of()) == CliCommand.Invalid
+
+    let s_flag_path: Vec<str> = ["--snapshot", "-bad.png"]
+    assert parse_cli_args(s_flag_path.view_of()) == CliCommand.Invalid
+
+    let s_bad_var: Vec<str> = ["--snapshot", "/tmp/out.png", "nope"]
+    assert parse_cli_args(s_bad_var.view_of()) == CliCommand.Invalid
+
+    let unknown: Vec<str> = ["--unknown"]
+    assert parse_cli_args(unknown.view_of()) == CliCommand.Invalid
+}
+
+test "history view renders populated chart and syncs bar selection and period resets (A-S5-08)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    let cmds = ui.Cmds.new<Msg>()
+
+    update_state(mut s, Msg.OpenHistory, mut cmds)
+    assert s.show_history
+    assert !blood_moon_animates(s)
+    assert !should_spin_3d(s)
+
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    assert w.a11y_count() >= 6u64
+
+    s.pending_actions.clear()
+    update_state(mut s, Msg.SelectHistoryBar { index: 3 }, mut cmds)
+    assert s.selected_history_bar == 3
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_SELECT_HISTORY_BAR
+    assert s.pending_actions[0u64].arg0 == 3
+
+    update_state(mut s, Msg.StepHistoryBar { delta: 1 }, mut cmds)
+    assert s.selected_history_bar == 4
+    assert s.pending_actions.len() == 2u64
+    assert s.pending_actions[1u64].arg0 == 4
+
+    // Keyboard clamping at left (0) and right (n-1) edges must suppress unchanged steps so selection does not toggle off (A-S5-08).
+    s.pending_actions.clear()
+    s.selected_history_bar = 0
+    update_state(mut s, Msg.StepHistoryBar { delta: -1 }, mut cmds)
+    assert s.selected_history_bar == 0
+    assert s.pending_actions.is_empty()
+
+    s.selected_history_bar = 6
+    update_state(mut s, Msg.StepHistoryBar { delta: 1 }, mut cmds)
+    assert s.selected_history_bar == 6
+    assert s.pending_actions.is_empty()
+
+    // Clicking the selected bar again deselects cleanly.
+    s.selected_history_bar = 4
+    update_state(mut s, Msg.SelectHistoryBar { index: 4 }, mut cmds)
+    assert s.selected_history_bar == -1
+
+    update_state(mut s, Msg.SetHistoryPeriod { period: 2u8 }, mut cmds)
+    assert s.header.history_period == 2u8
+    assert s.selected_history_bar == -1
+    update_state(mut s, Msg.CloseHistory, mut cmds)
+    assert !s.show_history
+}
+
+test "eq drag binds control_epoch, rejects stale release, and ambient cancel queues zero setters (A-S5-03)" {
+    let s = make_sample_state("ambient", muffle_core.ui_state.THEME_CREMA)
+    s.header.control_epoch = 7u32
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Start EQ drag under epoch 7, then simulate external control change to epoch 8.
+    update_state(mut s, Msg.EqDragStart { band: 4u8, y: 23.0 }, mut cmds)
+    assert s.eq_dragging_band == 4
+    assert s.eq_gesture_epoch == 7u32
+    s.header.control_epoch = 8u32
+    invalidate_stale_gestures(mut s, 8u32)
+    assert s.eq_dragging_band == -1
+    update_state(mut s, Msg.EqDragEnd { band: 4u8, y: 23.0 }, mut cmds)
+    assert s.pending_actions.is_empty()
+
+    // Valid EQ drag under current epoch commits with epoch 8 attached.
+    update_state(mut s, Msg.EqDragStart { band: 4u8, y: 23.0 }, mut cmds)
+    update_state(mut s, Msg.EqDragEnd { band: 4u8, y: 23.0 }, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_SET_EQ_CURVE
+    assert s.pending_actions[0u64].epoch == 8u32
+    assert s.eq_bands[4u64] == 6
+
+    // Stepping beyond +6 clamps to +6 with no redundant commit.
+    s.pending_actions.clear()
+    update_state(mut s, Msg.EqStepBand { band: 4u8, delta: 1 }, mut cmds)
+    assert s.pending_actions.is_empty()
+
+    // Ambient drag cancel is strictly local and emits zero setters.
+    update_state(mut s, Msg.AmbientDragStart { x: 120.0, width: 196.0 }, mut cmds)
+    assert s.ambient_drag_level > 0
+    update_state(mut s, Msg.CancelAmbientDrag, mut cmds)
+    assert s.ambient_drag_level == -1
+    assert s.pending_actions.is_empty()
+
+    // Ambient drag invalidated mid-gesture by control_epoch advance MUST NOT rearm on Move and MUST reject End with zero setters (A-S5-03).
+    update_state(mut s, Msg.AmbientDragStart { x: 140.0, width: 196.0 }, mut cmds)
+    assert s.ambient_drag_level > 0
+    assert s.ambient_gesture_epoch == 8u32
+    s.header.control_epoch = 9u32
+    invalidate_stale_gestures(mut s, 9u32)
+    assert s.ambient_drag_level == -1
+    update_state(mut s, Msg.AmbientDragMove { x: 145.0, width: 196.0 }, mut cmds)
+    assert s.ambient_drag_level == -1
+    assert s.ambient_gesture_epoch == 0u32
+    update_state(mut s, Msg.AmbientDragEnd { x: 150.0, width: 196.0 }, mut cmds)
+    assert s.ambient_drag_level == -1
+    assert s.pending_actions.is_empty()
+
+    // Valid Start -> Move -> End under current epoch commits with epoch 9 attached.
+    update_state(mut s, Msg.AmbientDragStart { x: 100.0, width: 196.0 }, mut cmds)
+    update_state(mut s, Msg.AmbientDragMove { x: 130.0, width: 196.0 }, mut cmds)
+    update_state(mut s, Msg.AmbientDragEnd { x: 160.0, width: 196.0 }, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_SET_NOISE
+    assert s.pending_actions[0u64].epoch == 9u32
+}
+
+test "fifo action queue preserves non-conflicting actions and exposes 9 presets + paginated 70+ scenes (A-S5-04, A-S5-07)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    s.all_scene_names.clear()
+    s.all_scene_ids.clear()
+    for i in 0..70 {
+        s.all_scene_names.push("Scene $i")
+        let suffix = if i < 10 { "0$i" } else { "$i" }
+        s.all_scene_ids.push("00000000-0000-4000-8000-0000000000$suffix")
+    }
+    s.header.all_scene_total = 70u32
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Open 9-preset picker and verify preset 8 (index beyond 6th) renders and selects cleanly.
+    update_state(mut s, Msg.TogglePresetMenu, mut cmds)
+    assert s.show_preset_picker
+    let w_pr = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w_pr.step_outline_with(s, mut sh, text, draw_panel)
+    assert w_pr.a11y_count() > 16u64
+
+    // Open paginated All-Scenes picker with 70 scenes: height stays strictly bounded (< 480pt),
+    // paging reaches page 8 (index 7, containing Scene 69) and selects Scene 69 by stable UUID.
+    update_state(mut s, Msg.ToggleAllScenes, mut cmds)
+    assert s.show_all_scenes_menu
+    assert panel_height(s) < 480.0
+    for _ in 0..7 {
+        update_state(mut s, Msg.AllScenesPage { delta: 1 }, mut cmds)
+    }
+    assert s.all_scenes_page == 7
+    let w_sc = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w_sc.step_outline_with(s, mut sh, text, draw_panel)
+    assert w_sc.a11y_count() >= 14u64
+
+    // Batch non-conflicting UI + one hardware action in FIFO order; a second hardware edit in the same
+    // pre-sync turn is explicitly rejected without mutating optimistic state (A-S5-04).
+    s.pending_actions.clear()
+    s.header.dsee_enabled = 0u8
+    update_state(mut s, Msg.ToggleTheme { option_down: false }, mut cmds)
+    update_state(mut s, Msg.SelectHistoryBar { index: 2 }, mut cmds)
+    update_state(mut s, Msg.ApplySceneById { id: "00000000-0000-4000-8000-000000000069" }, mut cmds)
+    update_state(mut s, Msg.ToggleDSEE, mut cmds) // rejected while hardware edit is pending in same epoch
+    assert !s.show_all_scenes_menu
+    assert s.header.dsee_enabled == 0u8
+    assert s.pending_actions.len() == 3u64
+    assert s.pending_actions[0u64].kind == ACT_TOGGLE_THEME
+    assert s.pending_actions[1u64].kind == ACT_SELECT_HISTORY_BAR
+    assert s.pending_actions[2u64].kind == ACT_APPLY_SCENE_ID
+    assert s.pending_actions[2u64].text_arg == "00000000-0000-4000-8000-000000000069"
+}
+
+test "3d drag emits exact incremental deltas independent of event rate and demo close quits (A-S5-10, A-S5-11)" {
+    let cmds = ui.Cmds.new<Msg>()
+
+    // 10 small moves summing to total displacement (100, -50), ending at cumulative (100, -50).
+    let s_fine = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    update_state(mut s_fine, Msg.Drag3D { phase: 0u8, dx: 0.0, dy: 0.0 }, mut cmds)
+    for step in 1..11 {
+        let f = step.to_f32()
+        update_state(mut s_fine, Msg.Drag3D { phase: 1u8, dx: f * 10.0, dy: -f * 5.0 }, mut cmds)
+    }
+    update_state(mut s_fine, Msg.Drag3D { phase: 2u8, dx: 100.0, dy: -50.0 }, mut cmds)
+    let sum_fine_x: f32 = 0.0
+    let sum_fine_y: f32 = 0.0
+    for i in 0u64..s_fine.pending_actions.len() {
+        let a = s_fine.pending_actions[i]
+        if a.kind == ACT_DRAG_3D && a.arg0 == 1 {
+            sum_fine_x += a.drag_dx
+            sum_fine_y += a.drag_dy
+        }
+    }
+
+    // 2 coarse moves covering the exact same total displacement (100, -50), with final delta on End (A-S5-55).
+    let s_coarse = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    update_state(mut s_coarse, Msg.Drag3D { phase: 0u8, dx: 0.0, dy: 0.0 }, mut cmds)
+    update_state(mut s_coarse, Msg.Drag3D { phase: 1u8, dx: 40.0, dy: -20.0 }, mut cmds)
+    update_state(mut s_coarse, Msg.Drag3D { phase: 2u8, dx: 100.0, dy: -50.0 }, mut cmds)
+    let sum_coarse_x: f32 = 0.0
+    let sum_coarse_y: f32 = 0.0
+    for i in 0u64..s_coarse.pending_actions.len() {
+        let a = s_coarse.pending_actions[i]
+        if a.kind == ACT_DRAG_3D && a.arg0 == 1 {
+            sum_coarse_x += a.drag_dx
+            sum_coarse_y += a.drag_dy
+        }
+    }
+
+    assert (sum_fine_x - 100.0).abs() < 0.001
+    assert (sum_fine_y + 50.0).abs() < 0.001
+    assert (sum_fine_x - sum_coarse_x).abs() < 0.001
+    assert (sum_fine_y - sum_coarse_y).abs() < 0.001
+
+    // Stationary pointer Start -> End routes as tap (arg0 == 4) for double-click reset,
+    // while moved drag End and Cancel emit arg0 == 2 (endDrag, A-S5-10).
+    let s_tap = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    update_state(mut s_tap, Msg.Drag3D { phase: 0u8, dx: 0.0, dy: 0.0 }, mut cmds)
+    update_state(mut s_tap, Msg.Drag3D { phase: 2u8, dx: 1.0, dy: -1.0 }, mut cmds)
+    assert s_tap.pending_actions.len() == 2u64
+    assert s_tap.pending_actions[0u64].arg0 == 0
+    assert s_tap.pending_actions[1u64].arg0 == 4
+
+    s_tap.pending_actions.clear()
+    update_state(mut s_tap, Msg.Drag3D { phase: 0u8, dx: 0.0, dy: 0.0 }, mut cmds)
+    update_state(mut s_tap, Msg.Drag3D { phase: 3u8, dx: 0.0, dy: 0.0 }, mut cmds)
+    assert s_tap.pending_actions[1u64].arg0 == 2
+
+    // Demo mode ClosePanel requests quit (A-S5-11); live mode hides without quitting.
+    let s_demo = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    assert s_demo.demo_mode
+    update_state(mut s_demo, Msg.ClosePanel, mut cmds)
+    assert s_demo.quit_requested
+
+    let s_live = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    s_live.demo_mode = false
+    update_state(mut s_live, Msg.ClosePanel, mut cmds)
+    assert !s_live.quit_requested
+    assert !s_live.panel_visible
+    assert !should_spin_3d(s_live)
+    assert !blood_moon_animates(s_live)
+}
+
+test "quick listen hold, theme switch, and reduced motion zero-wakeup idle" {
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Option-click reveals Blood Moon; regular click toggles Crema Dark.
+    update_state(mut s, Msg.ToggleTheme { option_down: false }, mut cmds)
+    assert s.header.theme_code == muffle_core.ui_state.THEME_CREMA_DARK
+    update_state(mut s, Msg.ToggleTheme { option_down: true }, mut cmds)
+    assert s.header.theme_code == muffle_core.ui_state.THEME_BLOOD_MOON
+    assert blood_moon_animates(s)
+
+    // Reduced motion, unfocused window, or locked session stop both Blood Moon drips and 3D auto-spin immediately.
+    s.header.panel_key_focused = 0u8
+    assert !blood_moon_animates(s)
+    assert !should_spin_3d(s)
+    s.header.panel_key_focused = 1u8
+    s.header.locked = 1u8
+    assert !blood_moon_animates(s)
+    assert !should_spin_3d(s)
+    s.header.locked = 0u8
+    s.header.reduced_motion = 1u8
+    assert !blood_moon_animates(s)
+    assert !should_spin_3d(s)
+
+    // Quick Listen hold starts and ends cleanly.
+    update_state(mut s, Msg.QuickListenHoldStart, mut cmds)
+    assert s.header.quick_source == 1u8
+    update_state(mut s, Msg.QuickListenHoldEnd, mut cmds)
+    assert s.header.quick_source == 0u8
+}
+
+test "host header struct size matches Swift 104-byte C ABI" {
+    assert std.mem.size_of<HostHeaderC>() == HOST_HEADER_BYTES
+    assert HOST_HEADER_BYTES == 104u64
+}
+
+test "steady-state idle frame does zero extra layout work" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    let kind = w.step_outline_with(s, mut sh, text, draw_panel)
+    assert kind is ui.engine.FrameKind.Idle
+}
+
+test "all Metal canvases emit zero dropped strokes or triangles" {
+    let pal = muffle_core.ui_state.panel_palette(muffle_core.ui_state.THEME_BLOOD_MOON)
+    let gains: Vec<f64> = [6.0, 6.0, 6.0, 4.0, 0.0, -4.0, -3.0, -2.0, -1.0, -2.0]
+
+    let c_dome = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 398.0, 94.0), 0u64)
+    paint_dome_glow(mut c_dome, 398.0, 94.0, pal)
+    assert c_dome.dropped() == 0u64
+
+    let c_mesh = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 208.0, 76.0), 0u64)
+    paint_eq_terrain_mesh(mut c_mesh, 208.0, 76.0, gains.view_of(), 6.0, pal)
+    assert c_mesh.dropped() == 0u64
+
+    let c_nodes = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 208.0, 76.0), 0u64)
+    paint_eq_terrain_nodes(mut c_nodes, 208.0, 76.0, gains.view_of(), 6.0, 2, pal)
+    assert c_nodes.dropped() == 0u64
+
+    let c_drips = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 398.0, 320.0), 0u64)
+    paint_blood_moon_drips(mut c_drips, 398.0, 320.0, 12.0)
+    assert c_drips.dropped() == 0u64
+}
+
+test "real ui.Scene pointer routing delivers 3D stationary tap and rejects invalidated Ambient drag (A-S5-03, A-S5-10)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = make_sample_state("ambient", muffle_core.ui_state.THEME_CREMA)
+    s.head_image = ui.ImageId { raw: 1u32 }
+    s.header.control_epoch = 12u32
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+
+    // 1. Real pointer hit on laid-out 3D hero ("head-3d"): stationary Down -> Up routes as tap (arg0 == 4).
+    let head_id = ui.Id.root().child("root").child("shell").child("dome").child("head-wrap").child("head-3d")
+    let .Some(hr) = w.rect_of(head_id) else {
+        assert false
+        return
+    }
+    let hx = hr.x + hr.w * 0.5
+    let hy = hr.y + hr.h * 0.5
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, draw_panel, { mut st, move m, move c =>
+        update_state(mut st, move m, mut c)
+        c
+    })
+    w.input_with(mut s, ui.Input.Up { x: hx, y: hy }, draw_panel, { mut st, move m, move c =>
+        update_state(mut st, move m, mut c)
+        c
+    })
+    assert s.pending_actions.len() == 2u64
+    assert s.pending_actions[0u64].kind == ACT_DRAG_3D && s.pending_actions[0u64].arg0 == 0
+    assert s.pending_actions[1u64].kind == ACT_DRAG_3D && s.pending_actions[1u64].arg0 == 4
+
+    // Real pointer drag on "head-3d": Down -> Move -> Up routes incremental delta + endDrag (arg0 == 2, never 4).
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, draw_panel, { mut st, move m, move c =>
+        update_state(mut st, move m, mut c)
+        c
+    })
+    w.input_with(mut s, ui.Input.Move { x: hx + 20.0, y: hy - 6.0 }, draw_panel, { mut st, move m, move c =>
+        update_state(mut st, move m, mut c)
+        c
+    })
+    w.input_with(mut s, ui.Input.Up { x: hx + 20.0, y: hy - 6.0 }, draw_panel, { mut st, move m, move c =>
+        update_state(mut st, move m, mut c)
+        c
+    })
+    assert s.pending_actions.len() == 3u64
+    assert s.pending_actions[1u64].kind == ACT_DRAG_3D && s.pending_actions[1u64].arg0 == 1
+    assert (s.pending_actions[1u64].drag_dx - 20.0).abs() < 0.01
+    assert s.pending_actions[2u64].kind == ACT_DRAG_3D && s.pending_actions[2u64].arg0 == 2
+
+    // 2. Real pointer drag on Ambient slider ("amb-slider"): mid-drag epoch invalidation drops Move + Up with zero setters.
+    let amb_id = ui.Id.root().child("root").child("shell").child("body-scroll").child("body").child("ambient-row").child("amb-slider").child("action")
+    let .Some(ar) = w.rect_of(amb_id) else {
+        assert false
+        return
+    }
+    let ax = ar.x + ar.w * 0.5
+    let ay = ar.y + ar.h * 0.5
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Down { x: ax, y: ay }, draw_panel, { mut st, move m, move c =>
+        update_state(mut st, move m, mut c)
+        c
+    })
+    assert s.ambient_drag_level > 0
+    s.header.control_epoch = 13u32
+    invalidate_stale_gestures(mut s, 13u32)
+    w.input_with(mut s, ui.Input.Move { x: ax + 30.0, y: ay }, draw_panel, { mut st, move m, move c =>
+        update_state(mut st, move m, mut c)
+        c
+    })
+    w.input_with(mut s, ui.Input.Up { x: ax + 35.0, y: ay }, draw_panel, { mut st, move m, move c =>
+        update_state(mut st, move m, mut c)
+        c
+    })
+    assert s.ambient_drag_level == -1
+    assert s.pending_actions.is_empty()
+}
+
+test "voice toggle encodes inherited-level mode 2 and quick listen binds epoch, batching, and split releases (A-S5-20, A-S5-04, A-S5-08)" {
+    let cmds = ui.Cmds.new<Msg>()
+    let s = make_sample_state("ambient", muffle_core.ui_state.THEME_CREMA)
+    s.header.control_epoch = 19u32
+
+    // Voice toggle MUST send arg3 == 2 (Voice-only inherited-level verification), NOT arg3 == 0 (A-S5-20).
+    update_state(mut s, Msg.ToggleVoice, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_SET_NOISE
+    assert s.pending_actions[0u64].arg0 == 2
+    assert s.pending_actions[0u64].arg2 == 0
+    assert s.pending_actions[0u64].arg3 == 2
+    assert s.pending_actions[0u64].epoch == 19u32
+
+    // Mode switch sends arg3 == 1; explicit Ambient level step sends arg3 == 0.
+    s.pending_actions.clear()
+    update_state(mut s, Msg.SetAmbientLevel { level: 15 }, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].arg1 == 15
+    assert s.pending_actions[0u64].arg3 == 0
+
+    s.pending_actions.clear()
+    update_state(mut s, Msg.SetNoiseMode { mode: 1u8 }, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].arg0 == 1
+    assert s.pending_actions[0u64].arg3 == 1
+
+    // Quick Listen start participates in hardware batching and binds control_epoch (A-S5-04).
+    s.pending_actions.clear()
+    s.header.control_epoch = 21u32
+    update_state(mut s, Msg.QuickListenHoldStart, mut cmds)
+    assert s.header.quick_source == 1u8
+    assert has_pending_hardware_edit(s)
+    // Second hardware edit in same pre-sync batch is rejected cleanly.
+    s.header.dsee_enabled = 0u8
+    update_state(mut s, Msg.ToggleDSEE, mut cmds)
+    assert s.header.dsee_enabled == 0u8
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_QUICK_LISTEN
+    assert s.pending_actions[0u64].arg0 == 0
+    assert s.pending_actions[0u64].epoch == 21u32
+
+    // Panel hold release emits arg0 == 2.
+    s.pending_actions.clear()
+    update_state(mut s, Msg.QuickListenHoldEnd, mut cmds)
+    assert s.header.quick_source == 0u8
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_QUICK_LISTEN
+    assert s.pending_actions[0u64].arg0 == 2
+
+    // Pending DSEE edit blocks Quick Listen start in the same batch.
+    s.pending_actions.clear()
+    update_state(mut s, Msg.ToggleDSEE, mut cmds)
+    update_state(mut s, Msg.QuickListenTimedStart, mut cmds)
+    assert s.header.quick_source == 0u8
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_SET_DSEE
+
+    // Unfocused or hidden panel rejects Quick Listen starts.
+    s.pending_actions.clear()
+    s.header.panel_key_focused = 0u8
+    update_state(mut s, Msg.QuickListenTimedStart, mut cmds)
+    assert s.header.quick_source == 0u8
+    assert s.pending_actions.is_empty()
+    s.header.panel_key_focused = 1u8
+
+    // Timed start binds epoch (arg0 == 1) and explicit timed stop emits distinct arg0 == 3 (A-S5-04, A-S5-26).
+    s.header.control_epoch = 25u32
+    update_state(mut s, Msg.QuickListenTimedStart, mut cmds)
+    assert s.header.quick_source == 3u8
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].arg0 == 1
+    assert s.pending_actions[0u64].epoch == 25u32
+    s.pending_actions.clear()
+    update_state(mut s, Msg.QuickListenTimedStop, mut cmds)
+    assert s.header.quick_source == 0u8
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].arg0 == 3
+    // Repeating QuickListenTimedStop after expiry/stop is a pure no-op and never starts a hold (A-S5-26).
+    s.pending_actions.clear()
+    update_state(mut s, Msg.QuickListenTimedStop, mut cmds)
+    assert s.header.quick_source == 0u8
+    assert s.pending_actions.is_empty()
+
+    // History device switcher supports 9+ devices cleanly without 8-device cap (A-S5-08).
+    s.pending_actions.clear()
+    s.header.history_device_count = 9u32
+    s.header.history_device_index = 7u32
+    update_state(mut s, Msg.CycleHistoryDevice, mut cmds)
+    assert s.header.history_device_index == 8u32
+    assert s.pending_actions[0u64].arg0 == 8
+    update_state(mut s, Msg.CycleHistoryDevice, mut cmds)
+    assert s.header.history_device_index == 0u32
+    assert s.pending_actions[1u64].arg0 == 0
+}
+
+priv fn route_test_msg(mut st: AppState, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update_state(mut st, move m, mut c)
+    c
+}
+
+test "real ui.Scene focus-owned arrow keys target only focused EQ band or Ambient slider and suppress boundary no-ops (A-S5-21)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = make_sample_state("ambient", muffle_core.ui_state.THEME_CREMA)
+    s.header.control_epoch = 31u32
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+
+    // 1. With no focus, Up/Down/Left/Right MUST emit zero hardware edits.
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Up }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Down }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Left }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Right }, draw_panel, route_test_msg)
+    assert s.pending_actions.is_empty()
+    assert s.eq_bands[0u64] == 6
+    assert s.header.ambient_level == 13u8
+
+    // 2. With an unrelated control focused (Quick Listen 10s start button), arrow keys MUST emit zero hardware edits.
+    let ql10_id = ui.Id.root().child("root").child("shell").child("body-scroll").child("body").child("ql-row").child("ql-10s-start-e31")
+    w.input_with(mut s, ui.Input.Focus { id: ql10_id }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Down }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Right }, draw_panel, route_test_msg)
+    assert s.pending_actions.is_empty()
+    assert s.eq_bands[0u64] == 6
+    assert s.header.ambient_level == 13u8
+
+    // 3. Focus EQ band 3 (initial gain +4): Down MUST edit ONLY band 3 (not band 0), Left/Right emit zero noise setters.
+    let eq_bands_id = ui.Id.root().child("root").child("shell").child("body-scroll").child("body").child("main-rail").child("eq-card").child("eq-body").child("eq-bands")
+    let band3_id = eq_bands_id.index(3u64).child("action")
+    w.input_with(mut s, ui.Input.Focus { id: band3_id }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Down }, draw_panel, route_test_msg)
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_SET_EQ_CURVE
+    assert s.pending_actions[0u64].eq_bands.len() == 10u64
+    assert s.pending_actions[0u64].eq_bands[0u64] == 6
+    assert s.pending_actions[0u64].eq_bands[3u64] == 3
+    assert s.eq_bands[3u64] == 3
+
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Left }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Right }, draw_panel, route_test_msg)
+    assert s.pending_actions.is_empty()
+
+    // Up on focused band 3 steps ONLY band 3 back to +4.
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Up }, draw_panel, route_test_msg)
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].eq_bands[3u64] == 4
+    assert s.pending_actions[0u64].eq_bands[0u64] == 6
+
+    // 4. Focus Ambient slider: Left at 1 and Right at 20 emit zero setters; Right at 13 emits level 14; Up/Down emit zero EQ setters.
+    let amb_action_id = ui.Id.root().child("root").child("shell").child("body-scroll").child("body").child("ambient-row").child("amb-slider").child("action")
+    s.pending_actions.clear()
+    s.header.ambient_level = 1u8
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Focus { id: amb_action_id }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Left }, draw_panel, route_test_msg)
+    assert s.pending_actions.is_empty()
+    assert s.header.ambient_level == 1u8
+
+    s.header.ambient_level = 20u8
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Right }, draw_panel, route_test_msg)
+    assert s.pending_actions.is_empty()
+    assert s.header.ambient_level == 20u8
+
+    s.header.ambient_level = 13u8
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Up }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Down }, draw_panel, route_test_msg)
+    assert s.pending_actions.is_empty()
+
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Right }, draw_panel, route_test_msg)
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_SET_NOISE
+    assert s.pending_actions[0u64].arg0 == 2
+    assert s.pending_actions[0u64].arg1 == 14
+    assert s.pending_actions[0u64].arg3 == 0
+    assert s.header.ambient_level == 14u8
+}
+
+test "expanded pickers, battery details, and history storage warning resize and scroll without clipping (A-S5-22, A-S5-24)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let cmds = ui.Cmds.new<Msg>()
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    for i in 3..12 {
+        s.all_scene_names.push("Extra $i")
+        s.all_scene_ids.push("00000000-0000-4000-8000-0000000000$i")
+    }
+    s.header.all_scene_total = 12u32
+    let base_h = panel_height(s)
+
+    let footer_id = ui.Id.root().child("root").child("shell").child("body-scroll").child("body").child("footer")
+
+    // 1. Expanded preset picker fits completely inside updated panel_height(s).
+    update_state(mut s, Msg.TogglePresetMenu, mut cmds)
+    let h_preset = panel_height(s)
+    assert h_preset > base_h
+    let w_preset = ui.Scene.open<Msg>(512u64, 398.0, h_preset)
+    let _ = w_preset.step_outline_with(s, mut sh, text, draw_panel)
+    let .Some(fr_preset) = w_preset.rect_of(footer_id) else { assert false; return }
+    assert fr_preset.y + fr_preset.h <= h_preset + 0.5
+
+    // 2. Expanded All-Scenes picker fits completely inside updated panel_height(s).
+    update_state(mut s, Msg.ToggleAllScenes, mut cmds)
+    let h_scenes = panel_height(s)
+    assert h_scenes > base_h
+    let w_scenes = ui.Scene.open<Msg>(512u64, 398.0, h_scenes)
+    let _ = w_scenes.step_outline_with(s, mut sh, text, draw_panel)
+    let .Some(fr_scenes) = w_scenes.rect_of(footer_id) else { assert false; return }
+    assert fr_scenes.y + fr_scenes.h <= h_scenes + 0.5
+
+    // 3. Expanded Battery details fits completely inside updated panel_height(s).
+    update_state(mut s, Msg.ToggleAllScenes, mut cmds)
+    update_state(mut s, Msg.ToggleBatteryDetails, mut cmds)
+    let h_batt = panel_height(s)
+    assert h_batt > base_h
+    let w_batt = ui.Scene.open<Msg>(512u64, 398.0, h_batt)
+    let _ = w_batt.step_outline_with(s, mut sh, text, draw_panel)
+    let .Some(fr_batt) = w_batt.rect_of(footer_id) else { assert false; return }
+    assert fr_batt.y + fr_batt.h <= h_batt + 0.5
+
+    // 4. History with metrics storage error renders warning, fits panel_height(s), AND scrolls cleanly inside unresized base_h viewport.
+    s.metrics_storage_error = "Couldn't read listening history."
+    update_state(mut s, Msg.OpenHistory, mut cmds)
+    let h_hist = panel_height(s)
+    assert h_hist > base_h
+    let w_hist = ui.Scene.open<Msg>(512u64, 398.0, h_hist)
+    let _ = w_hist.step_outline_with(s, mut sh, text, draw_panel)
+    let err_id = ui.Id.root().child("root").child("shell").child("body-scroll").child("body").child("hist-err-row").child("hist-err")
+    let .Some(er) = w_hist.rect_of(err_id) else { assert false; return }
+    assert er.w > 0.0 && er.h > 0.0
+    let .Some(fr_hist) = w_hist.rect_of(footer_id) else { assert false; return }
+    assert fr_hist.y + fr_hist.h <= h_hist + 0.5
+
+    // Even in a fixed unresized base_h viewport, body-scroll moves History footer upward into view on Wheel input.
+    let w_fixed = ui.Scene.open<Msg>(512u64, 398.0, base_h)
+    let _ = w_fixed.step_outline_with(s, mut sh, text, draw_panel)
+    let .Some(fr_before) = w_fixed.rect_of(footer_id) else { assert false; return }
+    w_fixed.input_with(mut s, ui.Input.Wheel { x: 200.0, y: 200.0, dy: 240.0 }, draw_panel, { mut st, move m, move c =>
+        update_state(mut st, move m, mut c)
+        c
+    })
+    let _ = w_fixed.step_outline_with(s, mut sh, text, draw_panel)
+    let .Some(fr_after) = w_fixed.rect_of(footer_id) else { assert false; return }
+    assert fr_after.y < fr_before.y
+}
+
+test "layered issue dismissal binds generation in key and payload, blocks replacement press, and hides dismiss on library error (A-S5-25)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let cmds = ui.Cmds.new<Msg>()
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+
+    // 1. Real ui.Scene pointer Down on issue generation 4 -> replacement Quick Listen warning (gen 5) -> Up
+    // at identical coordinates MUST NOT dismiss generation 5!
+    s.header.has_issue = 1u8
+    s.header.issue_dismissable = 1u8
+    s.header.issue_generation = 4u32
+    s.issue_text = "Unrelated scene error"
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    let issue_row_id = ui.Id.root().child("root").child("shell").child("body-scroll").child("body").child("issue-row")
+    let dismiss4_id = issue_row_id.child("issue-dismiss-4")
+    let .Some(d4_rect) = w.rect_of(dismiss4_id) else {
+        assert false
+        return
+    }
+    let dx = d4_rect.x + d4_rect.w * 0.5
+    let dy = d4_rect.y + d4_rect.h * 0.5
+
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Down { x: dx, y: dy }, draw_panel, route_test_msg)
+
+    // Quick Listen interruption replaces the error before mouse-up -> new generation 5 mounts "issue-dismiss-5".
+    s.header.issue_generation = 5u32
+    s.issue_text = "Quick Listen was interrupted"
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    let dismiss5_id = issue_row_id.child("issue-dismiss-5")
+    assert w.rect_of(dismiss5_id) is .Some
+    assert !(w.rect_of(dismiss4_id) is .Some)
+
+    // Release over surviving button coordinates MUST drop the press and leave generation 5 intact.
+    w.input_with(mut s, ui.Input.Up { x: dx, y: dy }, draw_panel, route_test_msg)
+    assert s.pending_actions.is_empty()
+    assert s.header.issue_generation == 5u32
+    assert s.header.has_issue == 1u8
+
+    // Replaying stale generation 4 directly against update_state while generation 5 is active MUST be rejected.
+    update_state(mut s, Msg.DismissIssue { generation: 4u32 }, mut cmds)
+    assert s.pending_actions.is_empty()
+    assert s.header.issue_generation == 5u32
+
+    // Genuine click (Down -> Up) on generation 5 emits exactly one ACT_DISMISS_ISSUE with epoch 5; duplicate is dropped.
+    let .Some(d5_rect) = w.rect_of(dismiss5_id) else { assert false; return }
+    let d5x = d5_rect.x + d5_rect.w * 0.5
+    let d5y = d5_rect.y + d5_rect.h * 0.5
+    w.input_with(mut s, ui.Input.Down { x: d5x, y: d5y }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Up { x: d5x, y: d5y }, draw_panel, route_test_msg)
+    update_state(mut s, Msg.DismissIssue { generation: 5u32 }, mut cmds) // duplicate pre-sync dismissal MUST be dropped
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_DISMISS_ISSUE
+    assert s.pending_actions[0u64].epoch == 5u32
+
+    // 2. Non-dismissable library storage error renders text WITHOUT Dismiss button and rejects Msg.DismissIssue.
+    s.pending_actions.clear()
+    s.header.has_issue = 1u8
+    s.header.issue_dismissable = 0u8
+    s.header.issue_generation = 0u32
+    s.issue_text = "Couldn't read saved scenes."
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    let issue_txt_id = issue_row_id.child("issue-txt")
+    assert w.rect_of(issue_txt_id) is .Some
+    assert !(w.rect_of(dismiss5_id) is .Some)
+    assert !(w.rect_of(issue_row_id.child("issue-dismiss-0")) is .Some)
+    update_state(mut s, Msg.DismissIssue { generation: 0u32 }, mut cmds)
+    assert s.pending_actions.is_empty()
+}
+
+test "disabled hardware controls strip routes, report ui.DISABLED, block disabled-to-enabled and epoch-change presses, and preserve active hold release (A-S5-33)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = make_sample_state("ambient", muffle_core.ui_state.THEME_CREMA)
+    s.header.control_epoch = 50u32
+    // Simulate active shortcut Quick Listen hold (busy == 1, quick_source == 2): hardware controls disabled!
+    s.header.busy = 1u8
+    s.header.quick_source = 2u8
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+
+    let body_id = ui.Id.root().child("root").child("shell").child("body-scroll").child("body")
+    let ql10_dis = body_id.child("ql-row").child("ql-10s-start-disabled")
+    let qlhold_dis = body_id.child("ql-row").child("ql-hold-disabled")
+    let voice_dis = body_id.child("ambient-row").child("voice-sw-disabled")
+    let dsee_dis = body_id.child("dsee-row-disabled")
+    let anc_dis = body_id.child("main-rail").child("noise-rail").child("nm-anc-disabled")
+    let sc0_dis = body_id.child("main-rail").child("scenes").child("sc-0-disabled")
+
+    // Verify ZERO interactive control routes and exact ui.DISABLED accessibility flags while busy!
+    assert w.control(ql10_dis) is .None
+    assert w.control(qlhold_dis) is .None
+    assert w.control(voice_dis) is .None
+    assert w.control(dsee_dis) is .None
+    assert w.control(anc_dis) is .None
+    assert w.control(sc0_dis) is .None
+
+    let .Some(sem_ql10) = w.a11y.node(ql10_dis) else { assert false; return }
+    assert (sem_ql10.flags & ui.DISABLED) != 0u8
+    let .Some(sem_qlhold) = w.a11y.node(qlhold_dis) else { assert false; return }
+    assert (sem_qlhold.flags & ui.DISABLED) != 0u8
+    let .Some(sem_voice) = w.a11y.node(voice_dis) else { assert false; return }
+    assert (sem_voice.flags & ui.DISABLED) != 0u8
+    let .Some(sem_dsee) = w.a11y.node(dsee_dis) else { assert false; return }
+    assert (sem_dsee.flags & ui.DISABLED) != 0u8
+    let .Some(sem_anc) = w.a11y.node(anc_dis) else { assert false; return }
+    assert (sem_anc.flags & ui.DISABLED) != 0u8
+    let .Some(sem_sc0) = w.a11y.node(sc0_dis) else { assert false; return }
+    assert (sem_sc0.flags & ui.DISABLED) != 0u8
+
+    // 1. Disabled Down -> busy-to-idle transition -> Up on ql-10s-start, voice-sw, dsee-row, and ql-hold MUST queue ZERO setters!
+    let targets: Vec<ui.Id> = [ql10_dis, voice_dis, dsee_dis, qlhold_dis]
+    for i in 0u64..targets.len() {
+        s.header.busy = 1u8
+        s.header.quick_source = 2u8
+        s.header.control_epoch = 50u32 + i.to_u32() * 2u32
+        s.pending_actions.clear()
+        w.invalidate()
+        let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+        let .Some(tr) = w.rect_of(targets[i]) else { assert false; return }
+        let tx = tr.x + tr.w * 0.5
+        let ty = tr.y + tr.h * 0.5
+        w.input_with(mut s, ui.Input.Down { x: tx, y: ty }, draw_panel, route_test_msg)
+
+        // Transition busy -> idle while pointer is still held down.
+        s.header.busy = 0u8
+        s.header.quick_source = 0u8
+        s.header.control_epoch = 51u32 + i.to_u32() * 2u32
+        w.invalidate()
+        let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+
+        w.input_with(mut s, ui.Input.Up { x: tx, y: ty }, draw_panel, route_test_msg)
+        assert s.pending_actions.is_empty()
+        assert s.header.quick_source == 0u8
+    }
+
+    // 2. Enabled Down at epoch 70 -> epoch advances to 71 -> Up MUST cancel press on ql-10s-start, voice-sw, and dsee-row!
+    s.header.busy = 0u8
+    s.header.quick_source = 0u8
+    s.header.control_epoch = 70u32
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    let en_targets: Vec<ui.Id> = [
+        body_id.child("ql-row").child("ql-10s-start-e70"),
+        body_id.child("ambient-row").child("voice-sw-e70"),
+        body_id.child("dsee-row-e70"),
+    ]
+    for i in 0u64..en_targets.len() {
+        s.header.control_epoch = 70u32
+        s.pending_actions.clear()
+        w.invalidate()
+        let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+        let .Some(er) = w.rect_of(en_targets[i]) else { assert false; return }
+        let ex = er.x + er.w * 0.5
+        let ey = er.y + er.h * 0.5
+        w.input_with(mut s, ui.Input.Down { x: ex, y: ey }, draw_panel, route_test_msg)
+
+        // External state change bumps control_epoch before mouse-up.
+        s.header.control_epoch = 71u32
+        w.invalidate()
+        let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+        w.input_with(mut s, ui.Input.Up { x: ex, y: ey }, draw_panel, route_test_msg)
+        assert s.pending_actions.is_empty()
+    }
+
+    // 3. Active hold release routes MUST stay intact across busy/epoch transitions!
+    s.header.control_epoch = 80u32
+    s.header.busy = 0u8
+    s.header.quick_source = 0u8
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    let hold_id = body_id.child("ql-row").child("ql-hold")
+    let .Some(hr) = w.rect_of(hold_id) else { assert false; return }
+    let hx = hr.x + hr.w * 0.5
+    let hy = hr.y + hr.h * 0.5
+    w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, draw_panel, route_test_msg)
+    assert s.header.quick_source == 1u8
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_QUICK_LISTEN && s.pending_actions[0u64].arg0 == 0
+
+    // Host marks busy == 1 and bumps epoch while user holds pointer down; release MUST still emit HoldEnd (arg0 == 2)!
+    s.pending_actions.clear()
+    s.header.busy = 1u8
+    s.header.control_epoch = 81u32
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Up { x: hx, y: hy }, draw_panel, route_test_msg)
+    assert s.header.quick_source == 0u8
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_QUICK_LISTEN && s.pending_actions[0u64].arg0 == 2
+
+    // Active timed hold Stop MUST remain clickable even after control_epoch advances while holding press!
+    s.header.busy = 1u8
+    s.header.quick_source = 3u8
+    s.header.control_epoch = 82u32
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    let stop_id = body_id.child("ql-row").child("ql-10s-stop")
+    let .Some(sr) = w.rect_of(stop_id) else { assert false; return }
+    let sx = sr.x + sr.w * 0.5
+    let sy = sr.y + sr.h * 0.5
+    w.input_with(mut s, ui.Input.Down { x: sx, y: sy }, draw_panel, route_test_msg)
+    s.header.control_epoch = 83u32
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Up { x: sx, y: sy }, draw_panel, route_test_msg)
+    assert s.header.quick_source == 0u8
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_QUICK_LISTEN && s.pending_actions[0u64].arg0 == 3
+}
+
+test "timed quick listen stop press crossing timer expiry never starts a new hold (A-S5-26)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    s.header.quick_source = 3u8
+    s.header.control_epoch = 40u32
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+
+    let stop_id = ui.Id.root().child("root").child("shell").child("body-scroll").child("body").child("ql-row").child("ql-10s-stop")
+    let .Some(sr) = w.rect_of(stop_id) else {
+        assert false
+        return
+    }
+    let sx = sr.x + sr.w * 0.5
+    let sy = sr.y + sr.h * 0.5
+
+    // Pointer-down on Stop while timed hold is active.
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Down { x: sx, y: sy }, draw_panel, route_test_msg)
+
+    // Timer expires before pointer-up -> button switches identity from ql-10s-stop to ql-10s-start.
+    s.header.quick_source = 0u8
+    s.header.control_epoch = 41u32
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+
+    // Pointer-up at same coordinates MUST NOT trigger QuickListenTimedStart!
+    w.input_with(mut s, ui.Input.Up { x: sx, y: sy }, draw_panel, route_test_msg)
+    assert s.pending_actions.is_empty()
+    assert s.header.quick_source == 0u8
+}
+
+test "3d drag cancels cleanly on hero unmount and clamped_panel_height caps expansions to usable screen height (A-S5-28, A-S5-30)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let cmds = ui.Cmds.new<Msg>()
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+
+    // 1. Disconnect / OpenHistory / ClosePanel cancel active 3D drag so 33ms spin timer stops cleanly.
+    update_state(mut s, Msg.Drag3D { phase: 0u8, dx: 0.0, dy: 0.0 }, mut cmds)
+    assert s.head_dragging
+    s.pending_actions.clear()
+    s.header.connection_state = 3u8
+    cancel_3d_drag_if_active(mut s)
+    assert !s.head_dragging
+    assert !should_spin_3d(s)
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_DRAG_3D && s.pending_actions[0u64].arg0 == 2
+
+    // Same-model reconnect with Reduce Motion stays stopped (dragging not stuck true).
+    s.header.connection_state = 2u8
+    s.header.reduced_motion = 1u8
+    assert !should_spin_3d(s)
+
+    // OpenHistory also cancels active 3D drag cleanly.
+    s.header.reduced_motion = 0u8
+    update_state(mut s, Msg.Drag3D { phase: 0u8, dx: 0.0, dy: 0.0 }, mut cmds)
+    assert s.head_dragging
+    s.pending_actions.clear()
+    update_state(mut s, Msg.OpenHistory, mut cmds)
+    assert !s.head_dragging
+    assert s.pending_actions[0u64].kind == ACT_DRAG_3D && s.pending_actions[0u64].arg0 == 2
+
+    // 2. Clamped panel height caps combined expansions to display usable height and keeps body-scroll working (A-S5-30).
+    let s2 = make_sample_state("ambient", muffle_core.ui_state.THEME_CREMA)
+    s2.header.panel_max_height = 360u32
+    update_state(mut s2, Msg.TogglePresetMenu, mut cmds)
+    update_state(mut s2, Msg.ToggleBatteryDetails, mut cmds)
+    assert panel_height(s2) > 450.0
+    let clamped = clamped_panel_height(s2)
+    assert (clamped - 360.0).abs() < 0.01
+
+    let w = ui.Scene.open<Msg>(512u64, 398.0, clamped)
+    let _ = w.step_outline_with(s2, mut sh, text, draw_panel)
+    let footer_id = ui.Id.root().child("root").child("shell").child("body-scroll").child("body").child("footer")
+    let .Some(fr_before) = w.rect_of(footer_id) else { assert false; return }
+    w.input_with(mut s2, ui.Input.Wheel { x: 200.0, y: 200.0, dy: 240.0 }, draw_panel, route_test_msg)
+    let _ = w.step_outline_with(s2, mut sh, text, draw_panel)
+    let .Some(fr_after) = w.rect_of(footer_id) else { assert false; return }
+    assert fr_after.y < fr_before.y
+}
+
+test "real ui.Scene Down on ql-hold followed by Activate on Theme reconciles lost drag capture before Up (A-S5-40, A-S5-54)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    s.header.control_epoch = 90u32
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+
+    let hold_id = ql_hold_id()
+    let theme_id = ui.Id.root()
+        .child("root")
+        .child("shell")
+        .child("dome")
+        .child("dome-fg")
+        .child("dome-ctrls")
+        .child("btn-theme")
+
+    let .Some(hr) = w.rect_of(hold_id) else { assert false; return }
+    let hx = hr.x + hr.w * 0.5
+    let hy = hr.y + hr.h * 0.5
+
+    // 1. Pointer Down on ql-hold starts a panel-owned Quick Listen hold with active drag capture.
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, draw_panel, route_test_msg)
+    assert s.header.quick_source == 1u8
+    assert s.ql_pointer_holding
+    assert w.is_dragging()
+    assert w.drag_id() == hold_id
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_QUICK_LISTEN && s.pending_actions[0u64].arg0 == 0
+    assert !reconcile_panel_hold_capture(mut s, w)
+
+    // 2. Accessibility Activate on genuinely enabled Theme button silently clears drag capture inside pkg/ui.
+    s.pending_actions.clear()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Activate { id: theme_id }, draw_panel, route_test_msg)
+    assert !w.is_dragging()
+    assert s.pending_actions.len() == 1u64 && s.pending_actions[0u64].kind == ACT_TOGGLE_THEME
+
+    // 3. Reconciling lost capture immediately releases the panel-owned hold before Up arrives.
+    s.pending_actions.clear()
+    assert reconcile_panel_hold_capture(mut s, w)
+    assert s.header.quick_source == 0u8
+    assert !s.ql_pointer_holding
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_QUICK_LISTEN && s.pending_actions[0u64].arg0 == 2
+
+    // 4. Subsequent pointer Up at ql-hold coordinates is a clean no-op (no duplicate release, no timed start).
+    s.pending_actions.clear()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Up { x: hx, y: hy }, draw_panel, route_test_msg)
+    assert s.pending_actions.is_empty()
+    assert s.header.quick_source == 0u8
+
+    // 5. Repeat with keyboard Space activation on focused Theme button while pointer holds ql-hold.
+    s.pending_actions.clear()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, draw_panel, route_test_msg)
+    assert s.header.quick_source == 1u8 && s.ql_pointer_holding && w.is_dragging()
+    s.pending_actions.clear()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Focus { id: theme_id }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Space }, draw_panel, route_test_msg)
+    assert !w.is_dragging()
+    s.pending_actions.clear()
+    assert reconcile_panel_hold_capture(mut s, w)
+    assert s.header.quick_source == 0u8
+    assert !s.ql_pointer_holding
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_QUICK_LISTEN && s.pending_actions[0u64].arg0 == 2
+    s.pending_actions.clear()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Up { x: hx, y: hy }, draw_panel, route_test_msg)
+    assert s.pending_actions.is_empty()
+}
+
+test "real ui.Scene focused Space/Enter holds with overlapping keys, blur release, and accessibility Activate on ql-hold (A-S5-41)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let cmds = ui.Cmds.new<Msg>()
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    s.header.control_epoch = 95u32
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+
+    let hold_id = ql_hold_id()
+    let theme_id = ui.Id.root()
+        .child("root")
+        .child("shell")
+        .child("dome")
+        .child("dome-fg")
+        .child("dome-ctrls")
+        .child("btn-theme")
+
+    // 1. Focus ql-hold and hold Space -> starts panel hold (arg0 == 0), NOT timed click.
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Focus { id: hold_id }, draw_panel, route_test_msg)
+    assert w.focused() == hold_id
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Space }, draw_panel, route_test_msg)
+    assert s.header.quick_source == 1u8
+    assert s.ql_key_latched == 1u8
+    assert s.ql_key_started_hold == 1u8
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_QUICK_LISTEN && s.pending_actions[0u64].arg0 == 0
+    assert !reconcile_panel_hold_capture(mut s, w)
+
+    // 2. Overlapping Enter press and Enter key-up MUST NOT steal or prematurely release the Space-owned hold.
+    s.pending_actions.clear()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Enter }, draw_panel, route_test_msg)
+    let enter_up_reply = map_ql_hold_input(ui.InputEvent {
+        kind: ui.InputKind.KeyUp { key: ui.KeyIn.Enter },
+        x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 1000u64,
+    })
+    match move enter_up_reply {
+        ui.Reply.Send(m) => update_state(mut s, move m, mut cmds)
+        _ => assert false
+    }
+    assert s.header.quick_source == 1u8
+    assert s.ql_key_latched == 1u8
+    assert s.ql_key_started_hold == 1u8
+    assert s.pending_actions.is_empty()
+
+    // Repeat Space key event is absorbed as ui.Reply.Take (never re-dispatches or triggers on_click);
+    // modified Space passes through as ui.Reply.Pass.
+    let rep_reply = map_ql_hold_input(ui.InputEvent {
+        kind: ui.InputKind.Key { key: ui.KeyIn.Space, repeat: true },
+        x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 1500u64,
+    })
+    assert rep_reply is ui.Reply.Take
+    let mod_reply = map_ql_hold_input(ui.InputEvent {
+        kind: ui.InputKind.Key { key: ui.KeyIn.Space, repeat: false },
+        x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods: ui.Mods { cmd: true }, time_ns: 1600u64,
+    })
+    assert mod_reply is ui.Reply.Pass
+
+    // 3. Releasing Space ends the Space-owned hold cleanly (arg0 == 2).
+    let space_up_reply = map_ql_hold_input(ui.InputEvent {
+        kind: ui.InputKind.KeyUp { key: ui.KeyIn.Space },
+        x: 0.0, y: 0.0, rect: ui.Rect.zero(), mods: ui.Mods {}, time_ns: 2000u64,
+    })
+    match move space_up_reply {
+        ui.Reply.Send(m) => update_state(mut s, move m, mut cmds)
+        _ => assert false
+    }
+    assert s.header.quick_source == 0u8
+    assert s.ql_key_latched == 0u8
+    assert s.ql_key_started_hold == 0u8
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_QUICK_LISTEN && s.pending_actions[0u64].arg0 == 2
+
+    // 4. Enter hold followed by focus move delivers synchronous InputKind.Blur and releases panel hold immediately;
+    // reconcile_panel_hold_capture also backs up focus loss if Blur was not delivered yet.
+    s.pending_actions.clear()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Enter }, draw_panel, route_test_msg)
+    assert s.header.quick_source == 1u8
+    assert s.ql_key_latched == 2u8
+    assert s.ql_key_started_hold == 2u8
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Focus { id: theme_id }, draw_panel, route_test_msg)
+    assert s.header.quick_source == 0u8
+    assert s.ql_key_latched == 0u8
+    assert s.ql_key_started_hold == 0u8
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_QUICK_LISTEN && s.pending_actions[0u64].arg0 == 2
+
+    // Defensive backstop: if key hold state were still active while focus is elsewhere, reconcile releases it.
+    s.pending_actions.clear()
+    s.header.quick_source = 1u8
+    s.ql_key_latched = 2u8
+    s.ql_key_started_hold = 2u8
+    assert reconcile_panel_hold_capture(mut s, w)
+    assert s.header.quick_source == 0u8
+    assert s.ql_key_latched == 0u8
+    assert s.ql_key_started_hold == 0u8
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_QUICK_LISTEN && s.pending_actions[0u64].arg0 == 2
+
+    // 5. External expiry clears hold ownership while keeping key latch until physical KeyUp.
+    s.pending_actions.clear()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Focus { id: hold_id }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Space }, draw_panel, route_test_msg)
+    assert s.header.quick_source == 1u8
+    s.pending_actions.clear()
+    s.header.quick_source = 0u8
+    clear_panel_hold_ownership(mut s)
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Space }, draw_panel, route_test_msg)
+    assert s.header.quick_source == 0u8
+    assert s.pending_actions.is_empty()
+    update_state(mut s, Msg.QuickListenKeyUp { key: 1u8 }, mut cmds)
+    assert s.ql_key_latched == 0u8
+    assert s.pending_actions.is_empty()
+
+    // 6. Accessibility Activate on idle ql-hold starts 10s timed hold (arg0 == 1, matching SwiftUI baseline).
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Activate { id: hold_id }, draw_panel, route_test_msg)
+    assert s.header.quick_source == 3u8
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_QUICK_LISTEN && s.pending_actions[0u64].arg0 == 1
+
+    // 7. Accessibility Activate while panel-held ends panel hold cleanly (arg0 == 2).
+    s.pending_actions.clear()
+    s.header.quick_source = 1u8
+    s.ql_pointer_holding = true
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Activate { id: hold_id }, draw_panel, route_test_msg)
+    assert s.header.quick_source == 0u8
+    assert !s.ql_pointer_holding
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_QUICK_LISTEN && s.pending_actions[0u64].arg0 == 2
+
+    // 8. Accessibility Activate parity for shortcut-held and timed-held states (A-S5-49):
+    // both strip routes on ql-hold-disabled and preserve existing hold ownership untouched.
+    let dis_hold_id = ui.Id.root()
+        .child("root")
+        .child("shell")
+        .child("body-scroll")
+        .child("body")
+        .child("ql-row")
+        .child("ql-hold-disabled")
+    s.pending_actions.clear()
+    s.header.busy = 1u8
+    s.header.quick_source = 2u8
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    assert w.control(hold_id) is .None
+    assert w.control(dis_hold_id) is .None
+    w.input_with(mut s, ui.Input.Activate { id: hold_id }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Activate { id: dis_hold_id }, draw_panel, route_test_msg)
+    assert s.header.quick_source == 2u8
+    assert s.pending_actions.is_empty()
+
+    s.header.quick_source = 3u8
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    assert w.control(hold_id) is .None
+    assert w.control(dis_hold_id) is .None
+    w.input_with(mut s, ui.Input.Activate { id: hold_id }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Activate { id: dis_hold_id }, draw_panel, route_test_msg)
+    assert s.header.quick_source == 3u8
+    assert s.pending_actions.is_empty()
+}
+
+test "real ui.Scene Ambient and EQ silent drag capture loss clears previews without committing and derives arrow steps from committed state (A-S5-47)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = make_sample_state("ambient", muffle_core.ui_state.THEME_CREMA)
+    s.header.control_epoch = 110u32
+    s.header.ambient_level = 13u8
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+
+    // 1. Ambient drag from committed 13 -> preview 19 -> Space on focused slider clears drag silently.
+    let amb_id = ambient_slider_id()
+    let .Some(ar) = w.rect_of(amb_id) else { assert false; return }
+    let ay = ar.y + ar.h * 0.5
+    let ax_start = ar.x + ar.w * 0.63
+    let ax_hi = ar.x + ar.w * 0.95
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Down { x: ax_start, y: ay }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Move { x: ax_hi, y: ay }, draw_panel, route_test_msg)
+    assert s.ambient_drag_level >= 18
+    assert w.is_dragging() && w.drag_id() == amb_id
+    assert s.pending_actions.is_empty()
+
+    // Space activates the focused Ambient slider's Msg.Noop and silently clears drag capture.
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Space }, draw_panel, route_test_msg)
+    assert !w.is_dragging()
+    assert reconcile_active_captures(mut s, w)
+    assert s.ambient_drag_level == -1
+    assert s.ambient_gesture_epoch == 0u32
+    assert s.header.ambient_level == 13u8
+    assert s.pending_actions.is_empty()
+
+    // Subsequent Up commits nothing; Right arrow steps strictly from committed 13 to 14 (never 20).
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Up { x: ax_hi, y: ay }, draw_panel, route_test_msg)
+    assert s.pending_actions.is_empty()
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Right }, draw_panel, route_test_msg)
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_SET_NOISE
+    assert s.pending_actions[0u64].arg1 == 14
+    assert s.header.ambient_level == 14u8
+
+    // 2. EQ band 3 (committed +4) drag to preview -6 -> Space clears drag silently -> reconcile clears preview
+    // without committing, re-enables preset selector, Up is a no-op, and Up arrow steps +4 -> +5.
+    s.pending_actions.clear()
+    let band3_id = eq_band_drag_id(3u64)
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    let .Some(br) = w.rect_of(band3_id) else { assert false; return }
+    let bx = br.x + br.w * 0.5
+    let by_mid = br.y + br.h * 0.5
+    let by_bot = br.y + br.h * 0.95
+    w.input_with(mut s, ui.Input.Down { x: bx, y: by_mid }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Move { x: bx, y: by_bot }, draw_panel, route_test_msg)
+    assert s.eq_dragging_band == 3
+    assert s.eq_preview_gain < 0.0
+    assert w.is_dragging() && w.drag_id() == band3_id
+    assert s.pending_actions.is_empty()
+
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Space }, draw_panel, route_test_msg)
+    assert !w.is_dragging()
+    assert reconcile_active_captures(mut s, w)
+    assert s.eq_dragging_band == -1
+    assert s.eq_gesture_epoch == 0u32
+    assert s.eq_bands[3u64] == 4
+    assert s.pending_actions.is_empty()
+
+    // Redraw restores enabled preset button; Up emits nothing; Up arrow steps committed +4 -> +5.
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    let preset_btn_id = ui.Id.root()
+        .child("root")
+        .child("shell")
+        .child("body-scroll")
+        .child("body")
+        .child("main-rail")
+        .child("eq-card")
+        .child("eq-hdr")
+        .child("eq-preset-e110")
+    assert w.control(preset_btn_id) is .Some
+    w.input_with(mut s, ui.Input.Up { x: bx, y: by_bot }, draw_panel, route_test_msg)
+    assert s.pending_actions.is_empty()
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Up }, draw_panel, route_test_msg)
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_SET_EQ_CURVE
+    assert s.pending_actions[0u64].eq_bands[3u64] == 5
+    assert s.eq_bands[3u64] == 5
+}
+
+test "real ui.Scene 3D hero silent drag capture loss via theme Activate cancels drag without tap and restores animation eligibility (A-S5-48)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    s.head_image = ui.ImageId { raw: 1u32 }
+    s.header.reduced_motion = 1u8
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+
+    let head_id = hero_3d_id()
+    let theme_id = ui.Id.root()
+        .child("root")
+        .child("shell")
+        .child("dome")
+        .child("dome-fg")
+        .child("dome-ctrls")
+        .child("btn-theme")
+    let .Some(hr) = w.rect_of(head_id) else { assert false; return }
+    let hx = hr.x + hr.w * 0.5
+    let hy = hr.y + hr.h * 0.5
+
+    // Under Reduce Motion, idle panel does not spin; starting 3D drag enables spin timer.
+    assert !should_spin_3d(s)
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Move { x: hx + 12.0, y: hy + 4.0 }, draw_panel, route_test_msg)
+    assert s.head_dragging
+    assert should_spin_3d(s)
+    assert w.is_dragging() && w.drag_id() == head_id
+
+    // Accessibility Activate on theme button silently clears 3D hero drag capture.
+    s.pending_actions.clear()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Activate { id: theme_id }, draw_panel, route_test_msg)
+    assert !w.is_dragging()
+
+    // Reconcile emits exactly one endDrag (arg0 == 2), zero stationary tap (arg0 == 4),
+    // and immediately stops 33ms spinning under Reduce Motion (while allowing spin if Reduce Motion is off).
+    s.pending_actions.clear()
+    assert reconcile_active_captures(mut s, w)
+    assert !s.head_dragging
+    assert !should_spin_3d(s)
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_DRAG_3D && s.pending_actions[0u64].arg0 == 2
+    s.header.reduced_motion = 0u8
+    assert should_spin_3d(s)
+
+    // Subsequent Up at hero coordinates is a clean no-op (no duplicate endDrag or tap).
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Up { x: hx + 12.0, y: hy + 4.0 }, draw_panel, route_test_msg)
+    assert s.pending_actions.is_empty()
+}
+
+test "real ui.Scene 3D drag rejects stale Move/Up after r-key Reset3D and disables 3D drag in History (A-S5-53)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    s.head_image = ui.ImageId { raw: 1u32 }
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+
+    let head_id = hero_3d_id()
+    let .Some(hr) = w.rect_of(head_id) else { assert false; return }
+    let hx = hr.x + hr.w * 0.5
+    let hy = hr.y + hr.h * 0.5
+
+    // 1. Down -> Move -> 'r' Reset3D -> stale Move -> stale Up MUST NOT rotate or fire a tap.
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Move { x: hx + 16.0, y: hy + 6.0 }, draw_panel, route_test_msg)
+    assert s.head_dragging
+    assert w.is_dragging() && w.drag_id() == head_id
+    assert s.pending_actions.len() == 2u64
+    assert s.pending_actions[0u64].kind == ACT_DRAG_3D && s.pending_actions[0u64].arg0 == 0
+    assert s.pending_actions[1u64].kind == ACT_DRAG_3D && s.pending_actions[1u64].arg0 == 1
+
+    // Press 'r' while pointer is still captured.
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'r' } }, draw_panel, route_test_msg)
+    assert !s.head_dragging
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_DRAG_3D && s.pending_actions[0u64].arg0 == 3
+
+    // Subsequent Move and Up from the surviving pointer capture MUST be ignored cleanly.
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Move { x: hx + 28.0, y: hy + 10.0 }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Up { x: hx + 28.0, y: hy + 10.0 }, draw_panel, route_test_msg)
+    assert !s.head_dragging
+    assert s.pending_actions.is_empty()
+
+    // 2. Stationary Down -> 'r' Reset3D -> Up MUST NOT register an unintended stationary tap (arg0 == 4).
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, draw_panel, route_test_msg)
+    assert s.head_dragging
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'r' } }, draw_panel, route_test_msg)
+    assert !s.head_dragging
+    assert s.pending_actions.len() == 1u64 && s.pending_actions[0u64].arg0 == 3
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Up { x: hx, y: hy }, draw_panel, route_test_msg)
+    assert s.pending_actions.is_empty()
+
+    // 3. In History view, head-3d unmounts drag/reset routes so Down/Move/Up at hero coordinates emit zero actions.
+    s.show_history = true
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    assert w.control(head_id) is .None
+    w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Move { x: hx + 14.0, y: hy + 5.0 }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Up { x: hx + 14.0, y: hy + 5.0 }, draw_panel, route_test_msg)
+    assert !s.head_dragging
+    assert !w.is_dragging()
+    assert s.pending_actions.is_empty()
+}
+
+test "History button strips routes and sets ui.DISABLED across all three active Quick Listen holds (A-S5-54)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let cmds = ui.Cmds.new<Msg>()
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+
+    let footer_id = ui.Id.root()
+        .child("root")
+        .child("shell")
+        .child("body-scroll")
+        .child("body")
+        .child("footer")
+    let hist_en = footer_id.child("btn-history")
+    let hist_dis = footer_id.child("btn-history-disabled")
+
+    // Idle: History is enabled and routable.
+    assert w.control(hist_en) is .Some
+    assert w.control(hist_dis) is .None
+
+    // All three active Quick Listen ownership states (1=panel, 2=shortcut, 3=timed) strip routes and set ui.DISABLED.
+    let sources: Vec<u8> = [1u8, 2u8, 3u8]
+    for i in 0u64..sources.len() {
+        s.header.quick_source = sources[i]
+        s.header.busy = 1u8
+        s.show_history = false
+        s.pending_actions.clear()
+        w.invalidate()
+        let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+        assert w.control(hist_en) is .None
+        assert w.control(hist_dis) is .None
+        let .Some(sem) = w.a11y.node(hist_dis) else { assert false; return }
+        assert (sem.flags & ui.DISABLED) != 0u8
+        w.input_with(mut s, ui.Input.Activate { id: hist_en }, draw_panel, route_test_msg)
+        w.input_with(mut s, ui.Input.Activate { id: hist_dis }, draw_panel, route_test_msg)
+        update_state(mut s, Msg.OpenHistory, mut cmds)
+        assert !s.show_history
+        assert s.pending_actions.is_empty()
+    }
+
+    // Returning to idle restores the enabled History route.
+    s.header.quick_source = 0u8
+    s.header.busy = 0u8
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    assert w.control(hist_en) is .Some
+    assert w.control(hist_dis) is .None
+}
+
+test "real ui.Scene 3D drag emits residual displacement on DragKind.End including direct Down to displaced Up (A-S5-55)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    s.head_image = ui.ImageId { raw: 1u32 }
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+
+    let head_id = hero_3d_id()
+    let .Some(hr) = w.rect_of(head_id) else { assert false; return }
+    let hx = hr.x + hr.w * 0.5
+    let hy = hr.y + hr.h * 0.5
+
+    // 1. Down(0, 0) -> Move(+10, 0) -> Up(+30, -6) applies full +30 dx and -6 dy before endDrag (arg0 == 2).
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Move { x: hx + 10.0, y: hy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Up { x: hx + 30.0, y: hy - 6.0 }, draw_panel, route_test_msg)
+    assert !s.head_dragging
+    assert s.pending_actions.len() == 4u64
+    assert s.pending_actions[0u64].kind == ACT_DRAG_3D && s.pending_actions[0u64].arg0 == 0
+    assert s.pending_actions[1u64].kind == ACT_DRAG_3D && s.pending_actions[1u64].arg0 == 1
+    assert (s.pending_actions[1u64].drag_dx - 10.0).abs() < 0.01 && s.pending_actions[1u64].drag_dy.abs() < 0.01
+    assert s.pending_actions[2u64].kind == ACT_DRAG_3D && s.pending_actions[2u64].arg0 == 1
+    assert (s.pending_actions[2u64].drag_dx - 20.0).abs() < 0.01 && (s.pending_actions[2u64].drag_dy + 6.0).abs() < 0.01
+    assert s.pending_actions[3u64].kind == ACT_DRAG_3D && s.pending_actions[3u64].arg0 == 2
+
+    // 2. Direct Down(0, 0) -> displaced Up(+24, +8) with no intermediate Move emits residual delta before endDrag (no tap).
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Up { x: hx + 24.0, y: hy + 8.0 }, draw_panel, route_test_msg)
+    assert !s.head_dragging
+    assert s.pending_actions.len() == 3u64
+    assert s.pending_actions[0u64].kind == ACT_DRAG_3D && s.pending_actions[0u64].arg0 == 0
+    assert s.pending_actions[1u64].kind == ACT_DRAG_3D && s.pending_actions[1u64].arg0 == 1
+    assert (s.pending_actions[1u64].drag_dx - 24.0).abs() < 0.01 && (s.pending_actions[1u64].drag_dy - 8.0).abs() < 0.01
+    assert s.pending_actions[2u64].kind == ACT_DRAG_3D && s.pending_actions[2u64].arg0 == 2
+
+    // 3. Stationary Down -> Up (< 3pt) still emits stationary tap (arg0 == 4) with zero rotation.
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Up { x: hx + 1.0, y: hy }, draw_panel, route_test_msg)
+    assert s.pending_actions.len() == 2u64
+    assert s.pending_actions[0u64].arg0 == 0
+    assert s.pending_actions[1u64].arg0 == 4
+
+    // 4. Drag cancellation emits endDrag (arg0 == 2) without residual move or stationary tap.
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Move { x: hx + 12.0, y: hy - 4.0 }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Cancel, draw_panel, route_test_msg)
+    assert !s.head_dragging
+    assert s.pending_actions.len() == 3u64
+    assert s.pending_actions[0u64].kind == ACT_DRAG_3D && s.pending_actions[0u64].arg0 == 0
+    assert s.pending_actions[1u64].kind == ACT_DRAG_3D && s.pending_actions[1u64].arg0 == 1
+    assert (s.pending_actions[1u64].drag_dx - 12.0).abs() < 0.01 && (s.pending_actions[1u64].drag_dy + 4.0).abs() < 0.01
+    assert s.pending_actions[2u64].kind == ACT_DRAG_3D && s.pending_actions[2u64].arg0 == 2
+
+    // 5. Exact zero residual on Up emits no redundant move action before endDrag.
+    let ix = hr.x.floor() + 8.0
+    let iy = hr.y.floor() + 8.0
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Down { x: ix, y: iy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Move { x: ix + 10.0, y: iy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Up { x: ix + 10.0, y: iy }, draw_panel, route_test_msg)
+    assert s.pending_actions.len() == 3u64
+    assert s.pending_actions[0u64].arg0 == 0
+    assert s.pending_actions[1u64].arg0 == 1 && s.pending_actions[1u64].drag_dx == 10.0 && s.pending_actions[1u64].drag_dy == 0.0
+    assert s.pending_actions[2u64].arg0 == 2
+
+    // 6. Small representable nonzero residual (0.00006103515625 = 2^-14 < 0.0001) is emitted before endDrag (A-S5-55).
+    let tiny_res: f32 = 0.00006103515625
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Down { x: ix, y: iy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Move { x: ix + 10.0, y: iy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Up { x: ix + 10.0 + tiny_res, y: iy }, draw_panel, route_test_msg)
+    assert !s.head_dragging
+    assert s.pending_actions.len() == 4u64
+    assert s.pending_actions[0u64].arg0 == 0
+    assert s.pending_actions[1u64].arg0 == 1 && s.pending_actions[1u64].drag_dx == 10.0 && s.pending_actions[1u64].drag_dy == 0.0
+    assert s.pending_actions[2u64].arg0 == 1 && s.pending_actions[2u64].drag_dx == tiny_res && s.pending_actions[2u64].drag_dy == 0.0
+    assert s.pending_actions[3u64].arg0 == 2
+}
+
+test "real ui.Scene 3D drag suppresses subthreshold Move jitter and emits full accumulated displacement on crossing (A-S5-56)" {
+    let sh = ui.FakeShell {}
+    let text = ui.OutlineText {}
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    s.head_image = ui.ImageId { raw: 1u32 }
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+
+    let head_id = hero_3d_id()
+    let .Some(hr) = w.rect_of(head_id) else { assert false; return }
+    let ix = hr.x.floor() + 8.0
+    let iy = hr.y.floor() + 8.0
+
+    // 1. Subthreshold jitter returning to origin: Down(0,0) -> Move(+2,0) -> Up(0,0) emits only [0, 4] (zero rotation/momentum).
+    s.pending_actions.clear()
+    w.input_with(mut s, ui.Input.Down { x: ix, y: iy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Move { x: ix + 2.0, y: iy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Up { x: ix, y: iy }, draw_panel, route_test_msg)
+    assert !s.head_dragging
+    assert s.pending_actions.len() == 2u64
+    assert s.pending_actions[0u64].kind == ACT_DRAG_3D && s.pending_actions[0u64].arg0 == 0
+    assert s.pending_actions[1u64].kind == ACT_DRAG_3D && s.pending_actions[1u64].arg0 == 4
+
+    // 2. Subthreshold jitter released within threshold: Down(0,0) -> Move(+2,-1) -> Up(+2,-1) emits only [0, 4].
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Down { x: ix, y: iy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Move { x: ix + 2.0, y: iy - 1.0 }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Up { x: ix + 2.0, y: iy - 1.0 }, draw_panel, route_test_msg)
+    assert !s.head_dragging
+    assert s.pending_actions.len() == 2u64
+    assert s.pending_actions[0u64].arg0 == 0
+    assert s.pending_actions[1u64].arg0 == 4
+
+    // 3. Subthreshold Move followed by threshold crossing on Move emits full accumulated displacement once crossed.
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Down { x: ix, y: iy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Move { x: ix + 2.0, y: iy }, draw_panel, route_test_msg)
+    assert s.pending_actions.len() == 1u64
+    w.input_with(mut s, ui.Input.Move { x: ix + 5.0, y: iy - 2.0 }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Up { x: ix + 5.0, y: iy - 2.0 }, draw_panel, route_test_msg)
+    assert !s.head_dragging
+    assert s.pending_actions.len() == 3u64
+    assert s.pending_actions[0u64].arg0 == 0
+    assert s.pending_actions[1u64].arg0 == 1 && s.pending_actions[1u64].drag_dx == 5.0 && s.pending_actions[1u64].drag_dy == -2.0
+    assert s.pending_actions[2u64].arg0 == 2
+
+    // 4. Subthreshold Move followed by threshold crossing on release emits full accumulated displacement before endDrag.
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Down { x: ix, y: iy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Move { x: ix + 2.0, y: iy }, draw_panel, route_test_msg)
+    assert s.pending_actions.len() == 1u64
+    w.input_with(mut s, ui.Input.Up { x: ix + 4.0, y: iy - 1.0 }, draw_panel, route_test_msg)
+    assert !s.head_dragging
+    assert s.pending_actions.len() == 3u64
+    assert s.pending_actions[0u64].arg0 == 0
+    assert s.pending_actions[1u64].arg0 == 1 && s.pending_actions[1u64].drag_dx == 4.0 && s.pending_actions[1u64].drag_dy == -1.0
+    assert s.pending_actions[2u64].arg0 == 2
+
+    // 5. Subthreshold Move followed by Cancel emits [0, 2] with zero rotation and zero tap.
+    s.pending_actions.clear()
+    w.invalidate()
+    let _ = w.step_outline_with(s, mut sh, text, draw_panel)
+    w.input_with(mut s, ui.Input.Down { x: ix, y: iy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Move { x: ix + 2.0, y: iy }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Cancel, draw_panel, route_test_msg)
+    assert !s.head_dragging
+    assert s.pending_actions.len() == 2u64
+    assert s.pending_actions[0u64].arg0 == 0
+    assert s.pending_actions[1u64].arg0 == 2
+}

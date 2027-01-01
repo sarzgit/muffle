@@ -12,7 +12,7 @@ extension SceneController {
 
     var calibrationNoticeDevice: String? {
         guard !metrics.isSampleMode, canShowPanelDetail, panel.focused, panel.headerVisible,
-              model.state.battery != nil,
+              model.liveBattery != nil,
               connectedBattery?.phase == .complete else { return nil }
         return metrics.connectedDeviceID
     }
@@ -21,8 +21,21 @@ extension SceneController {
 extension PanelPalette {
     @MainActor
     func domeBatteryColor(_ battery: Battery) -> Color {
+        if let pres = BloodUIStateBridge.batteryPresentation(
+            percent: battery.percent,
+            charging: battery.charging,
+            isDarkDome: isDarkDome
+        ) {
+            switch pres.dome_color_code {
+            case 1: return Color(nsColor: Theme.nsWarning)
+            case 2: return Color(nsColor: Theme.nsCritical)
+            case 3: return Color(hex: 0x804000)
+            case 4: return Color(hex: 0xA31911)
+            default: return domeInk
+            }
+        }
         guard !battery.charging, battery.percent <= 30 else { return domeInk }
-        if isDarkDome { return Color(nsColor: NativeUI.batteryColor(battery)) }
+        if isDarkDome { return Color(nsColor: BatteryPresentation.color(battery)) }
         return battery.percent <= 15 ? Color(hex: 0xA31911) : Color(hex: 0x804000)
     }
 }
@@ -33,14 +46,11 @@ struct CremaHeader: View {
     let snapshot: Bool
     let close: () -> Void
     let toggle: () -> Void
-    @State private var showingDetail = false
-    @State private var noticeFor: String?
     @Environment(\.panelTheme) private var theme
 
     private var p: PanelPalette { theme.palette }
 
     var body: some View {
-        let noticeDevice = controls.calibrationNoticeDevice
         ZStack {
             RadialGradient(colors: [p.domeInner, p.domeMid, p.domeOuter],
                            center: UnitPoint(x: 0.58, y: 0.46), startRadius: 8, endRadius: 210)
@@ -50,7 +60,7 @@ struct CremaHeader: View {
                     Circle().fill(p.domeFill.opacity(0.65)).frame(width: 86).offset(x: 18)
                 }
                 let hardware = SonyHardwareModel(modelName: model.profile.id)
-                let mode = model.state.noise.map { XM6Mode($0.mode) }
+                let mode = model.liveNoise.map { XM6Mode($0.mode) }
                 Group {
                     if snapshot {
                         StaticHeadphones(hardware: hardware, mode: mode, red: theme == .bloodMoon)
@@ -66,41 +76,14 @@ struct CremaHeader: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 4) {
                     if model.isConnected {
-                        Text([model.state.codec?.name, model.state.firmware].compactMap { $0 }.joined(separator: " · "))
+                        Text([model.liveCodec?.name, model.liveFirmware].compactMap { $0 }.joined(separator: " · "))
                             .consoleFont(9, weight: .semibold, design: .monospaced)
                             .lineLimit(1).foregroundStyle(p.domeMuted)
                         Text(model.profile.id).consoleFont(13.5, weight: .bold).minimumScaleFactor(0.7).lineLimit(1)
                         if model.profile.status == .untested {
                             Text("Untested").consoleFont(10, weight: .semibold)
                         }
-                        if let battery = model.state.battery {
-                            let evaluation = controls.connectedBattery
-                            let detail = evaluation?.detail ?? evaluation?.progressTitle
-                            Button { showingDetail.toggle() } label: {
-                                HStack(spacing: 5) {
-                                    Image(systemName: NativeUI.batterySymbol(battery))
-                                        .foregroundStyle(p.domeBatteryColor(battery))
-                                    Text("\(battery.percent)%").monospacedDigit()
-                                    if let indicator = evaluation?.indicator {
-                                        BatteryMark(indicator: indicator)
-                                    }
-                                }.consoleFont(11, weight: .semibold)
-                                .contentShape(Rectangle())
-                            }
-                            .accessibilityLabel("Battery \(battery.percent) percent\(battery.charging ? ", charging" : "")")
-                            .accessibilityValue(Text(detail ?? ""))
-                            .help(detail ?? "Battery status")
-                            .popover(isPresented: $showingDetail) {
-                                BatteryDetails(percent: battery.percent, charging: battery.charging,
-                                               evaluation: evaluation) {
-                                    showingDetail = false
-                                    if controls.showsConnectedBattery { controls.manage(.data) }
-                                }
-                                .environment(\.panelTheme, theme)
-                            }
-                            .onChange(of: model.deviceAddress) { _, _ in showingDetail = false }
-                            .onChange(of: controls.canShowPanelDetail) { _, visible in if !visible { showingDetail = false } }
-                        }
+                        CremaBatteryControl(model: model, controls: controls)
                     } else {
                         Text("Muffle").consoleFont(17, weight: .bold)
                         Text(model.connection == .connecting ? "Connecting…" : "Disconnected")
@@ -116,10 +99,74 @@ struct CremaHeader: View {
                 }
             }
             .padding(.horizontal, 12).foregroundStyle(p.domeInk)
+            CremaCalibrationNoticeOverlay(controls: controls)
+        }.frame(height: ConsoleLayout.dome).clipped()
+    }
+
+    private func icon(_ image: String, _ label: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: image).font(.system(size: 11, weight: .medium))
+                .frame(width: 23, height: 23)
+                .background(p.domeControlFill, in: Circle())
+                .overlay(Circle().strokeBorder(p.domeControlBorder, lineWidth: 1))
+        }.help(label).accessibilityLabel(label)
+    }
+}
+
+/// Isolated battery pill subview (#32) so periodic battery updates only re-evaluate this control
+/// without re-evaluating the dome header, 3D headphone view, EQ, or scenes.
+private struct CremaBatteryControl: View {
+    let model: HeadsetModel
+    let controls: SceneController
+    @State private var showingDetail = false
+    @Environment(\.panelTheme) private var theme
+
+    var body: some View {
+        let p = theme.palette
+        if let battery = model.liveBattery {
+            let evaluation = controls.connectedBattery
+            let detail = evaluation?.detail ?? evaluation?.progressTitle
+            Button { showingDetail.toggle() } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: BatteryPresentation.symbol(battery))
+                        .foregroundStyle(p.domeBatteryColor(battery))
+                    Text("\(battery.percent)%").monospacedDigit()
+                    if let indicator = evaluation?.indicator {
+                        BatteryMark(indicator: indicator)
+                    }
+                }.consoleFont(11, weight: .semibold)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Battery \(battery.percent) percent\(battery.charging ? ", charging" : "")")
+            .accessibilityValue(Text(detail ?? ""))
+            .help(detail ?? "Battery status")
+            .popover(isPresented: $showingDetail) {
+                BatteryDetails(percent: battery.percent, charging: battery.charging,
+                               evaluation: evaluation) {
+                    showingDetail = false
+                    if controls.showsConnectedBattery { controls.manage(.data) }
+                }
+                .environment(\.panelTheme, theme)
+            }
+            .onChange(of: model.deviceAddress) { _, _ in showingDetail = false }
+            .onChange(of: controls.canShowPanelDetail) { _, visible in if !visible { showingDetail = false } }
+        }
+    }
+}
+
+/// Isolated calibration completion banner watcher (#32) so `calibrationNoticeDevice` checks
+/// stay decoupled from the main dome header.
+private struct CremaCalibrationNoticeOverlay: View {
+    let controls: SceneController
+    @State private var noticeFor: String?
+
+    var body: some View {
+        let noticeDevice = controls.calibrationNoticeDevice
+        Group {
             if let noticeFor, noticeFor == noticeDevice {
                 CalibrationNotice().offset(x: 18).allowsHitTesting(false)
             }
-        }.frame(height: ConsoleLayout.dome).clipped()
+        }
         .task(id: noticeDevice) {
             guard let noticeDevice,
                   controls.metrics.devices.first(where: { $0.id == noticeDevice })?.calibrationNoticeShown != true
@@ -133,15 +180,6 @@ struct CremaHeader: View {
             defer { noticeFor = nil }
             try? await Task.sleep(for: .seconds(6))
         }
-    }
-
-    private func icon(_ image: String, _ label: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: image).font(.system(size: 11, weight: .medium))
-                .frame(width: 23, height: 23)
-                .background(p.domeControlFill, in: Circle())
-                .overlay(Circle().strokeBorder(p.domeControlBorder, lineWidth: 1))
-        }.help(label).accessibilityLabel(label)
     }
 }
 

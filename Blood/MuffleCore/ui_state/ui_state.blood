@@ -1,0 +1,886 @@
+namespace muffle_core.ui_state
+
+// Pure stateless UI state projection, 3D EQ terrain kinematics, theme palettes,
+// battery/history presentation, and Blood Moon drip kinematics shared by both
+// Variant A (SwiftUI Crema) and Variant B (native Blood pkg/ui Metal Crema).
+// Zero global mutable state and zero heap allocations on all hot paths.
+
+pub const UI_OK: u32 = 0
+pub const UI_ERR_INVALID: u32 = 1
+pub const UI_ERR_BUF_TOO_SMALL: u32 = 8
+
+pub const THEME_CREMA: u8 = 0
+pub const THEME_CREMA_DARK: u8 = 1
+pub const THEME_BLOOD_MOON: u8 = 2
+
+pub const BATT_SYM_BOLT: u8 = 0
+pub const BATT_SYM_0: u8 = 1
+pub const BATT_SYM_25: u8 = 2
+pub const BATT_SYM_50: u8 = 3
+pub const BATT_SYM_75: u8 = 4
+pub const BATT_SYM_100: u8 = 5
+
+pub const BATT_COLOR_NORMAL: u8 = 0
+pub const BATT_COLOR_WARNING: u8 = 1
+pub const BATT_COLOR_CRITICAL: u8 = 2
+
+pub const DOME_COLOR_INK: u8 = 0
+pub const DOME_COLOR_DARK_WARNING: u8 = 1
+pub const DOME_COLOR_DARK_CRITICAL: u8 = 2
+pub const DOME_COLOR_LIGHT_WARNING: u8 = 3
+pub const DOME_COLOR_LIGHT_CRITICAL: u8 = 4
+
+pub const IND_NONE: u8 = 0
+pub const IND_LEARNING: u8 = 1
+pub const IND_CALIBRATING: u8 = 2
+pub const IND_CALIBRATED: u8 = 3
+pub const IND_PAUSED: u8 = 4
+pub const IND_RECHECKING: u8 = 5
+
+pub const CONSOLE_DOME_HEIGHT: f64 = 94.0
+pub const CONSOLE_INSET: f64 = 9.0
+pub const CONSOLE_TOP_GAP: f64 = 8.0
+pub const CONSOLE_RAIL_GAP: f64 = 6.0
+pub const CONSOLE_RAIL_HEIGHT: f64 = 128.0
+pub const CONSOLE_NOISE_WIDTH: f64 = 66.0
+pub const CONSOLE_SCENE_WIDTH: f64 = 78.0
+
+pub const EQ_TERRAIN_HEIGHT: f64 = 76.0
+pub const EQ_TOP_FRONT: f64 = 23.0
+pub const EQ_RIGHT_MARGIN: f64 = 13.0
+
+@derive(Copy)
+@repr(C)
+pub struct CEqDragResult {
+    pub valid: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub snapped_gain: i32,
+    pub continuous_gain: f64,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CEqBandFocus {
+    pub peak_index: i32,
+    pub hot_index: i32,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CTerrainResult {
+    pub status: u32,
+    pub grid_points: u32,
+    pub node_points: u32,
+    pub required_f64: u32,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CBatteryPresentation {
+    pub symbol_code: u8,
+    pub panel_color_code: u8,
+    pub dome_color_code: u8,
+    pub pad0: u8,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CBatteryIndicator {
+    pub indicator_kind: u8,
+    pub has_progress: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub completed_or_done: i32,
+    pub total_steps: i32,
+}
+
+@derive(Eq)
+@repr(C)
+pub struct CPanelPalette {
+    pub ground: u32,
+    pub shell_border: u32,
+    pub dome_inner: u32,
+    pub dome_mid: u32,
+    pub dome_outer: u32,
+    pub dome_border: u32,
+    pub dome_ink: u32,
+    pub dome_muted: u32,
+    pub dome_track: u32,
+    pub dome_fill: u32,
+    pub dome_control_fill: u32,
+    pub dome_control_border: u32,
+    pub bay: u32,
+    pub bay_well: u32,
+    pub bay_border: u32,
+    pub bay_raised: u32,
+    pub text: u32,
+    pub quiet: u32,
+    pub slab: u32,
+    pub slab_ink: u32,
+    pub accent: u32,
+    pub mesh_line: u32,
+    pub mesh_front: u32,
+    pub mesh_node_fill: u32,
+    pub mesh_stem: u32,
+    pub hot_accent: u32,
+    pub dome_control_opacity_pct: u8,
+    pub has_hot_accent: u8,
+    pub is_dark_dome: u8,
+    pub pad0: u8,
+}
+
+@repr(C)
+pub struct CBloodMoonFrame {
+    pub visible: u8,
+    pub settled: u8,
+    pub has_ledge: u8,
+    pub has_channels: u8,
+    pub pad0: u32,
+    pub scale_y: f64,
+    pub left_phase: f64,
+    pub right_phase: f64,
+    pub left_depth: f64,
+    pub right_depth: f64,
+    pub channel_level: f64,
+    pub left_bead_active: u8,
+    pub right_bead_active: u8,
+    pub pad1: u16,
+    pub pad2: u32,
+    pub left_bead_x: f64,
+    pub left_bead_y: f64,
+    pub right_bead_x: f64,
+    pub right_bead_y: f64,
+    pub left_pool_fill: f64,
+    pub left_pool_depth: f64,
+    pub right_pool_fill: f64,
+    pub right_pool_depth: f64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct CHistoryChartLayout {
+    pub status: u32,
+    pub effective_active: i32,
+    pub bar_count: u32,
+    pub is_empty: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub max_seconds: f64,
+}
+
+// MARK: - Equalizer Drag, Clamp, Changed-Band Mask (#33), Focus, and 3D Terrain Projection
+
+pub fn clamp_i32(value: i32, lo: i32, hi: i32) -> i32 {
+    if value < lo { return lo }
+    if value > hi { return hi }
+    value
+}
+
+pub fn clamp_f64(value: f64, lo: f64, hi: f64) -> f64 {
+    if value < lo { return lo }
+    if value > hi { return hi }
+    value
+}
+
+fn smooth01(x: f64) -> f64 {
+    let t = clamp_f64(x, 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn eq_clamp_band(gain: i32, limit: i32) -> i32 {
+    if limit <= 0 { return 0 }
+    clamp_i32(gain, -limit, limit)
+}
+
+@export("muffle_ui_eq_clamp_band")
+pub fn muffle_ui_eq_clamp_band(gain: i32, limit: i32) -> i32 {
+    eq_clamp_band(gain, limit)
+}
+
+pub fn eq_drag_gain(y: f64, height: f64, limit: i32) -> CEqDragResult {
+    let bottom = height - 8.0
+    if !y.is_finite() || !height.is_finite() || limit <= 0 || bottom <= EQ_TOP_FRONT {
+        return CEqDragResult {
+            valid: 0, pad0: 0, pad1: 0, pad2: 0,
+            snapped_gain: 0, continuous_gain: 0.0,
+        }
+    }
+    let unit = clamp_f64(1.0 - 2.0 * (y - EQ_TOP_FRONT) / (bottom - EQ_TOP_FRONT), -1.0, 1.0)
+    let lim_f = limit.to_f64()
+    let cont = unit * lim_f
+    let snapped = clamp_i32(cont.round().to_i32_sat(), -limit, limit)
+    CEqDragResult {
+        valid: 1, pad0: 0, pad1: 0, pad2: 0,
+        snapped_gain: snapped, continuous_gain: cont,
+    }
+}
+
+@export("muffle_ui_eq_drag_gain")
+pub fn muffle_ui_eq_drag_gain(y: f64, height: f64, limit: i32) -> CEqDragResult {
+    eq_drag_gain(y, height, limit)
+}
+
+pub fn eq_changed_mask(prev: [i32], next: [i32]) -> u32 {
+    let n: u64 = if next.len() > prev.len() { next.len() } else { prev.len() }
+    let capped: u64 = if n > 16 { 16 } else { n }
+    let mask: u32 = 0
+    for i in 0..capped {
+        let diff = if i >= prev.len() || i >= next.len() {
+            true
+        } else {
+            prev[i] != next[i]
+        }
+        if diff {
+            mask = mask | (1u32 << i.to_u32())
+        }
+    }
+    mask
+}
+
+@export("muffle_ui_eq_changed_mask")
+pub fn muffle_ui_eq_changed_mask(prev: [i32], next: [i32]) -> u32 {
+    eq_changed_mask(prev, next)
+}
+
+pub fn eq_band_focus(gains: [f64], active_band: i32, has_hot_accent: u8) -> CEqBandFocus {
+    let n = gains.len()
+    if n == 0 {
+        return CEqBandFocus { peak_index: -1, hot_index: -1 }
+    }
+    let peak: f64 = gains[0]
+    let first_peak: i32 = 0
+    for i in 1..n {
+        let v = gains[i]
+        if v > peak {
+            peak = v
+            first_peak = i.to_i32()
+        }
+    }
+    // Preserve exact Crema tie-break: band index 2 wins ties when equal to peak.
+    let peak_idx = if n > 2 && gains[2] == peak { 2 } else { first_peak }
+    let valid_active = active_band >= 0 && active_band.to_u64() < n
+    let hot_idx = if has_hot_accent == 0 {
+        -1
+    } else if valid_active {
+        active_band
+    } else {
+        peak_idx
+    }
+    CEqBandFocus { peak_index: peak_idx, hot_index: hot_idx }
+}
+
+@export("muffle_ui_eq_band_focus")
+pub fn muffle_ui_eq_band_focus(gains: [f64], active_band: i32, has_hot_accent: u8) -> CEqBandFocus {
+    eq_band_focus(gains, active_band, has_hot_accent)
+}
+
+fn terrain_gain_to_y(g: f64, limit: f64, mid_y: f64, half_span: f64) -> f64 {
+    let clamped = clamp_f64(g, -limit, limit)
+    mid_y - (clamped / limit) * half_span
+}
+
+fn terrain_eval_y(gains: [f64], u: f64, limit: f64, mid_y: f64, half_span: f64) -> f64 {
+    let n = gains.len()
+    let max_idx = (n - 1).to_f64()
+    if u <= 0.0 {
+        return terrain_gain_to_y(gains[0], limit, mid_y, half_span)
+    }
+    if u >= max_idx {
+        return terrain_gain_to_y(gains[n - 1], limit, mid_y, half_span)
+    }
+    let i_f = u.floor()
+    let i = i_f.to_u64()
+    if i + 1 >= n {
+        return terrain_gain_to_y(gains[n - 1], limit, mid_y, half_span)
+    }
+    let t = u - i_f
+    let s = t * t * (3.0 - 2.0 * t)
+    let g = gains[i] * (1.0 - s) + gains[i + 1] * s
+    terrain_gain_to_y(g, limit, mid_y, half_span)
+}
+
+pub fn eq_terrain_project(
+    gains: [f64],
+    width: f64,
+    height: f64,
+    limit: f64,
+    samples: u32,
+    depth_slices: u32,
+    mut out_xy: [f64],
+) -> CTerrainResult {
+    let n = gains.len()
+    if n < 2 || n > 16 || !width.is_finite() || !height.is_finite() || !limit.is_finite()
+        || width <= 40.0 || height <= 30.0 || limit <= 0.0
+        || samples == 0 || samples > 128 || depth_slices < 2 || depth_slices > 32 {
+        return CTerrainResult { status: UI_ERR_INVALID, grid_points: 0, node_points: 0, required_f64: 0 }
+    }
+    for i in 0..n {
+        if !gains[i].is_finite() {
+            return CTerrainResult { status: UI_ERR_INVALID, grid_points: 0, node_points: 0, required_f64: 0 }
+        }
+    }
+    let cols = samples + 1
+    let grid_pts = depth_slices * cols
+    let node_pts = n.to_u32()
+    let req = (grid_pts + node_pts) * 2
+    if out_xy.len() < req.to_u64() {
+        return CTerrainResult {
+            status: UI_ERR_BUF_TOO_SMALL,
+            grid_points: grid_pts,
+            node_points: node_pts,
+            required_f64: req,
+        }
+    }
+
+    let usable_w = width - EQ_RIGHT_MARGIN
+    let col_w = usable_w / n.to_f64()
+    let start_x = col_w * 0.5
+    let end_x = col_w * ((n - 1).to_f64() + 0.5)
+    let raw_span = end_x - start_x
+    let span_x = if raw_span > 1.0 { raw_span } else { 1.0 }
+
+    let top_front = EQ_TOP_FRONT
+    let bottom_front = height - 8.0
+    let mid_y = (top_front + bottom_front) * 0.5
+    let half_span = (bottom_front - top_front) * 0.5
+    let max_dx: f64 = 14.5
+    let max_dy: f64 = 18.0
+    let max_u = (n - 1).to_f64()
+    let samples_f = samples.to_f64()
+    let depth_den = (depth_slices - 1).to_f64()
+
+    let pos: u64 = 0
+    for d in 0..depth_slices.to_u64() {
+        let frac = d.to_f64() / depth_den
+        let arc_lift = (frac * std.f64.PI).sin() * 1.4
+        for k in 0..cols.to_u64() {
+            let norm_u = k.to_f64() / samples_f
+            let u = max_u * norm_u
+            let bx = start_x + norm_u * span_x
+            let by = terrain_eval_y(gains, u, limit, mid_y, half_span)
+            let px = bx + frac * (max_dx - norm_u * 2.5)
+            let py = by - frac * max_dy - arc_lift
+            out_xy[pos] = px
+            out_xy[pos + 1] = py
+            pos += 2
+        }
+    }
+    for i in 0..n {
+        let bx = col_w * (i.to_f64() + 0.5)
+        let by = terrain_gain_to_y(gains[i], limit, mid_y, half_span)
+        out_xy[pos] = bx
+        out_xy[pos + 1] = by
+        pos += 2
+    }
+    CTerrainResult {
+        status: UI_OK,
+        grid_points: grid_pts,
+        node_points: node_pts,
+        required_f64: req,
+    }
+}
+
+@export("muffle_ui_eq_terrain_project")
+pub fn muffle_ui_eq_terrain_project(
+    gains: [f64],
+    width: f64,
+    height: f64,
+    limit: f64,
+    samples: u32,
+    depth_slices: u32,
+    mut out_xy: [f64],
+) -> CTerrainResult {
+    eq_terrain_project(gains, width, height, limit, samples, depth_slices, mut out_xy)
+}
+
+// MARK: - Battery Presentation & Indicator Projection
+
+pub fn battery_presentation(percent: i32, charging: u8, is_dark_dome: u8) -> CBatteryPresentation {
+    let sym = if charging != 0 {
+        BATT_SYM_BOLT
+    } else if percent < 13 {
+        BATT_SYM_0
+    } else if percent < 38 {
+        BATT_SYM_25
+    } else if percent < 63 {
+        BATT_SYM_50
+    } else if percent < 88 {
+        BATT_SYM_75
+    } else {
+        BATT_SYM_100
+    }
+
+    let panel_color = if charging != 0 {
+        BATT_COLOR_NORMAL
+    } else if percent <= 15 {
+        BATT_COLOR_CRITICAL
+    } else if percent <= 30 {
+        BATT_COLOR_WARNING
+    } else {
+        BATT_COLOR_NORMAL
+    }
+
+    let dome_color = if charging != 0 || percent > 30 {
+        DOME_COLOR_INK
+    } else if is_dark_dome != 0 {
+        if percent <= 15 { DOME_COLOR_DARK_CRITICAL } else { DOME_COLOR_DARK_WARNING }
+    } else {
+        if percent <= 15 { DOME_COLOR_LIGHT_CRITICAL } else { DOME_COLOR_LIGHT_WARNING }
+    }
+
+    CBatteryPresentation {
+        symbol_code: sym,
+        panel_color_code: panel_color,
+        dome_color_code: dome_color,
+        pad0: 0,
+    }
+}
+
+@export("muffle_ui_battery_presentation")
+pub fn muffle_ui_battery_presentation(percent: i32, charging: u8, is_dark_dome: u8) -> CBatteryPresentation {
+    battery_presentation(percent, charging, is_dark_dome)
+}
+
+pub fn battery_indicator(
+    phase_kind: u8,
+    completed_checks: i32,
+    checking: u8,
+    has_range: u8,
+    suppression_kind: u8,
+    learning_done: i32,
+    learning_total: i32,
+) -> CBatteryIndicator {
+    // Matches metrics.SUPPRESS_* and metrics.PHASE_* codes.
+    let suppress_paused: u8 = 2
+    let suppress_charging: u8 = 6
+    let suppress_low_battery: u8 = 7
+    let suppress_learning: u8 = 8
+
+    let phase_calibrating: u8 = 1
+    let phase_rechecking: u8 = 2
+    let phase_complete: u8 = 3
+    let required_runs: i32 = 5
+
+    let indicator = if suppression_kind == suppress_paused {
+        IND_PAUSED
+    } else if phase_kind == phase_complete {
+        IND_CALIBRATED
+    } else if phase_kind == phase_rechecking {
+        IND_RECHECKING
+    } else if phase_kind == phase_calibrating {
+        if completed_checks > 0 || checking != 0 || has_range != 0 {
+            IND_CALIBRATING
+        } else if suppression_kind == suppress_charging || suppression_kind == suppress_low_battery {
+            IND_NONE
+        } else {
+            IND_LEARNING
+        }
+    } else {
+        IND_NONE
+    }
+
+    if indicator == IND_CALIBRATING {
+        return CBatteryIndicator {
+            indicator_kind: indicator,
+            has_progress: 1,
+            pad0: 0,
+            pad1: 0,
+            completed_or_done: clamp_i32(completed_checks, 0, required_runs),
+            total_steps: required_runs,
+        }
+    }
+    if indicator == IND_LEARNING && suppression_kind == suppress_learning && learning_total > 0 {
+        return CBatteryIndicator {
+            indicator_kind: indicator,
+            has_progress: 1,
+            pad0: 0,
+            pad1: 0,
+            completed_or_done: clamp_i32(learning_done, 0, learning_total),
+            total_steps: learning_total,
+        }
+    }
+    CBatteryIndicator {
+        indicator_kind: indicator,
+        has_progress: 0,
+        pad0: 0,
+        pad1: 0,
+        completed_or_done: 0,
+        total_steps: 0,
+    }
+}
+
+@export("muffle_ui_battery_indicator")
+pub fn muffle_ui_battery_indicator(
+    phase_kind: u8,
+    completed_checks: i32,
+    checking: u8,
+    has_range: u8,
+    suppression_kind: u8,
+    learning_done: i32,
+    learning_total: i32,
+) -> CBatteryIndicator {
+    battery_indicator(phase_kind, completed_checks, checking, has_range, suppression_kind, learning_done, learning_total)
+}
+
+// MARK: - Canonical Theme Palettes (Single Source of Truth for Crema / Crema Dark / Blood Moon)
+
+pub fn panel_palette(theme_id: u8) -> CPanelPalette {
+    if theme_id == THEME_CREMA_DARK {
+        return CPanelPalette {
+            ground: 0x0E0B09,
+            shell_border: 0x2B231C,
+            dome_inner: 0x352B21,
+            dome_mid: 0x1E1812,
+            dome_outer: 0x130F0C,
+            dome_border: 0x2C241D,
+            dome_ink: 0xF5ECDC,
+            dome_muted: 0x9E8F7C,
+            dome_track: 0x30271E,
+            dome_fill: 0xEFE2CB,
+            dome_control_fill: 0x120E0B,
+            dome_control_border: 0x362C23,
+            bay: 0x15110E,
+            bay_well: 0x17120E,
+            bay_border: 0x2A221B,
+            bay_raised: 0x251E17,
+            text: 0xF3EADB,
+            quiet: 0x9B8E7E,
+            slab: 0xEFE2CB,
+            slab_ink: 0x16110D,
+            accent: 0xE3C699,
+            mesh_line: 0xD4B07C,
+            mesh_front: 0xF3E5CC,
+            mesh_node_fill: 0x120E0B,
+            mesh_stem: 0x4A3E33,
+            hot_accent: 0,
+            dome_control_opacity_pct: 76,
+            has_hot_accent: 0,
+            is_dark_dome: 1,
+            pad0: 0,
+        }
+    }
+    if theme_id == THEME_BLOOD_MOON {
+        return CPanelPalette {
+            ground: 0x0C070A,
+            shell_border: 0x481523,
+            dome_inner: 0xB00D2F,
+            dome_mid: 0x490919,
+            dome_outer: 0x13070D,
+            dome_border: 0x591224,
+            dome_ink: 0xFFF2F2,
+            dome_muted: 0xF0B8C1,
+            dome_track: 0x59202D,
+            dome_fill: 0xFF5265,
+            dome_control_fill: 0x210912,
+            dome_control_border: 0x742335,
+            bay: 0x190D12,
+            bay_well: 0x150A10,
+            bay_border: 0x3F1A25,
+            bay_raised: 0x46202B,
+            text: 0xFFF0F1,
+            quiet: 0xC9A3AC,
+            slab: 0xFF5265,
+            slab_ink: 0x20050C,
+            accent: 0xFF8994,
+            mesh_line: 0xFF3459,
+            mesh_front: 0xFFBBC0,
+            mesh_node_fill: 0x25040D,
+            mesh_stem: 0x752236,
+            hot_accent: 0xFF5E68,
+            dome_control_opacity_pct: 85,
+            has_hot_accent: 1,
+            is_dark_dome: 1,
+            pad0: 0,
+        }
+    }
+    // Default: Crema (0)
+    CPanelPalette {
+        ground: 0x110D0B,
+        shell_border: 0x302821,
+        dome_inner: 0xF7EFE0,
+        dome_mid: 0xEADCC4,
+        dome_outer: 0xDCC9AB,
+        dome_border: 0x2E261F,
+        dome_ink: 0x191410,
+        dome_muted: 0x746655,
+        dome_track: 0xCAB99E,
+        dome_fill: 0x1B1510,
+        dome_control_fill: 0xFAF3E6,
+        dome_control_border: 0xC7B69B,
+        bay: 0x16120E,
+        bay_well: 0x181310,
+        bay_border: 0x2C241D,
+        bay_raised: 0x261F19,
+        text: 0xF3EADB,
+        quiet: 0x9B8E7E,
+        slab: 0xEFE2CB,
+        slab_ink: 0x17120E,
+        accent: 0xE3C699,
+        mesh_line: 0xD4B07C,
+        mesh_front: 0xF3E5CC,
+        mesh_node_fill: 0x130F0C,
+        mesh_stem: 0x4A3E33,
+        hot_accent: 0,
+        dome_control_opacity_pct: 75,
+        has_hot_accent: 0,
+        is_dark_dome: 0,
+        pad0: 0,
+    }
+}
+
+@export("muffle_ui_panel_palette")
+pub fn muffle_ui_panel_palette(theme_id: u8) -> CPanelPalette {
+    panel_palette(theme_id)
+}
+
+// MARK: - Blood Moon Drip Kinematics
+
+fn drip_depth(time: f64) -> f64 {
+    let a = clamp_f64(time / 1.05, 0.0, 1.0)
+    let b = clamp_f64((1.35 - time) / 0.30, 0.0, 1.0)
+    5.0 + 3.5 * a * b
+}
+
+fn fmod_nonneg(x: f64, period: f64) -> f64 {
+    if x <= 0.0 || period <= 0.0 { return 0.0 }
+    x - (x / period).floor() * period
+}
+
+fn runoff_pos(x: f64, width: f64, height: f64, time: f64) -> (f64, f64) {
+    let reach: f64 = 59.0
+    let turn_end: f64 = 0.78
+    let descent: f64 = 0.56
+    let corner = CONSOLE_DOME_HEIGHT + CONSOLE_TOP_GAP + CONSOLE_RAIL_HEIGHT + CONSOLE_RAIL_GAP * 0.5
+    let y0 = CONSOLE_DOME_HEIGHT + reach
+    let left = x < width * 0.5
+    let margin = CONSOLE_INSET * 0.5
+    let side = if left { margin } else { width - margin }
+    if time < 0.4 {
+        let t = clamp_f64(time, 0.0, 0.4) / 0.4
+        return (x, y0 + (corner - y0) * t * t)
+    }
+    if time < turn_end {
+        let t = (time - 0.4) / (turn_end - 0.4)
+        let s = t * t * (3.0 - 2.0 * t)
+        return (x + (side - x) * s, corner)
+    }
+    let t = clamp_f64((time - turn_end) / descent, 0.0, 1.0)
+    let bottom = corner + (height + 6.0 - corner) * t * t
+    let inset_raw = bottom - height + 8.0
+    let inset = 1.5 * (if inset_raw > 0.0 { inset_raw } else { 0.0 })
+    let px = if left { side + inset } else { side - inset }
+    (px, bottom)
+}
+
+fn runoff_pool(width: f64, height: f64, since_release: f64) -> (f64, f64) {
+    let cycle: f64 = 1.68
+    let turn_end: f64 = 0.78
+    let descent: f64 = 0.56
+    let corner = CONSOLE_DOME_HEIGHT + CONSOLE_TOP_GAP + CONSOLE_RAIL_HEIGHT + CONSOLE_RAIL_GAP * 0.5
+    let distance = height - corner
+    if distance <= 2.0 { return (0.0, 0.0) }
+    let landing = turn_end + descent * ((distance - 2.0) / (distance + 6.0)).sqrt()
+    let age = since_release - landing
+    if age <= 0.0 { return (0.0, 0.0) }
+    let time = fmod_nonneg(age, cycle)
+    let rem = clamp_f64(1.0 - time / 0.95, 0.0, 1.0)
+    let spread = 1.0 - rem * rem
+    let fill = clamp_f64(((age / cycle).floor() + spread) / 3.0, 0.0, 1.0)
+    let wave = (std.f64.PI * clamp_f64(time / 0.65, 0.0, 1.0)).sin()
+    let depth = clamp_f64(age / 0.16, 0.0, 1.0) * (3.5 + 2.6 * fill + wave)
+    let _ = width
+    (fill, depth)
+}
+
+pub fn blood_moon_frame(elapsed: f64, width: f64, height: f64) -> CBloodMoonFrame {
+    let full_time: f64 = 60.0
+    let rise_time: f64 = 9.0
+    let impact: f64 = 1.43
+    let cycle: f64 = 1.68
+    let release: f64 = 1.05
+    let reach: f64 = 59.0
+    let stagger = cycle * 0.5
+
+    if !elapsed.is_finite() || !width.is_finite() || !height.is_finite()
+        || elapsed <= 0.0 || width <= 80.0 || height <= CONSOLE_DOME_HEIGHT {
+        return CBloodMoonFrame {
+            visible: 0, settled: 0, has_ledge: 0, has_channels: 0, pad0: 0,
+            scale_y: 0.0, left_phase: 0.0, right_phase: 0.0, left_depth: 0.0, right_depth: 0.0,
+            channel_level: height,
+            left_bead_active: 0, right_bead_active: 0, pad1: 0, pad2: 0,
+            left_bead_x: 0.0, left_bead_y: 0.0, right_bead_x: 0.0, right_bead_y: 0.0,
+            left_pool_fill: 0.0, left_pool_depth: 0.0, right_pool_fill: 0.0, right_pool_depth: 0.0,
+        }
+    }
+
+    let settled_b = elapsed >= full_time
+    let scale_y = smooth01(elapsed / 0.56)
+    let left_p = if settled_b { 0.0 } else { fmod_nonneg(elapsed, cycle) }
+    let right_p = if settled_b || elapsed <= stagger { 0.0 } else { fmod_nonneg(elapsed - stagger, cycle) }
+    let l_depth = drip_depth(left_p)
+    let r_depth = drip_depth(right_p)
+
+    let capped = if elapsed < full_time { elapsed } else { full_time }
+    let age = capped - impact
+    let has_ledge: u8 = if age > 0.0 { 1 } else { 0 }
+    let has_channels: u8 = if elapsed > rise_time { 1 } else { 0 }
+    let channel_level = if elapsed > rise_time {
+        let prog = clamp_f64((elapsed - rise_time) / (full_time - rise_time), 0.0, 1.0)
+        height - (height - CONSOLE_DOME_HEIGHT) * prog
+    } else {
+        height
+    }
+
+    let margin = CONSOLE_INSET + CONSOLE_RAIL_GAP * 0.5
+    let left_gap = margin + CONSOLE_NOISE_WIDTH
+    let right_gap = width - margin - CONSOLE_SCENE_WIDTH
+
+    let lb_act: u8 = 0
+    let lb_x: f64 = 0.0
+    let lb_y: f64 = 0.0
+    let rb_act: u8 = 0
+    let rb_x: f64 = 0.0
+    let rb_y: f64 = 0.0
+    let lp_fill: f64 = 0.0
+    let lp_depth: f64 = 0.0
+    let rp_fill: f64 = 0.0
+    let rp_depth: f64 = 0.0
+
+    if age > 0.0 {
+        let l_since = age - release
+        let lp = runoff_pool(width, height, l_since)
+        lp_fill = lp.0
+        lp_depth = lp.1
+        if age >= release && channel_level > CONSOLE_DOME_HEIGHT + reach - 12.0 {
+            let fl = fmod_nonneg(l_since, cycle)
+            let pt = runoff_pos(left_gap, width, height, fl)
+            let lim_y = if height + 5.0 < channel_level + 28.0 { height + 5.0 } else { channel_level + 28.0 }
+            if pt.1 < lim_y {
+                lb_act = 1
+                lb_x = pt.0
+                lb_y = pt.1
+            }
+        }
+        let r_age = age - stagger
+        if r_age > 0.0 {
+            let r_since = r_age - release
+            let rp = runoff_pool(width, height, r_since)
+            rp_fill = rp.0
+            rp_depth = rp.1
+            if r_age >= release && channel_level > CONSOLE_DOME_HEIGHT + reach - 12.0 {
+                let fl = fmod_nonneg(r_since, cycle)
+                let pt = runoff_pos(right_gap, width, height, fl)
+                let lim_y = if height + 5.0 < channel_level + 28.0 { height + 5.0 } else { channel_level + 28.0 }
+                if pt.1 < lim_y {
+                    rb_act = 1
+                    rb_x = pt.0
+                    rb_y = pt.1
+                }
+            }
+        }
+    }
+
+    CBloodMoonFrame {
+        visible: 1,
+        settled: if settled_b { 1 } else { 0 },
+        has_ledge: has_ledge,
+        has_channels: has_channels,
+        pad0: 0,
+        scale_y: scale_y,
+        left_phase: left_p,
+        right_phase: right_p,
+        left_depth: l_depth,
+        right_depth: r_depth,
+        channel_level: channel_level,
+        left_bead_active: lb_act,
+        right_bead_active: rb_act,
+        pad1: 0,
+        pad2: 0,
+        left_bead_x: lb_x,
+        left_bead_y: lb_y,
+        right_bead_x: rb_x,
+        right_bead_y: rb_y,
+        left_pool_fill: lp_fill,
+        left_pool_depth: lp_depth,
+        right_pool_fill: rp_fill,
+        right_pool_depth: rp_depth,
+    }
+}
+
+@export("muffle_ui_blood_moon_frame")
+pub fn muffle_ui_blood_moon_frame(elapsed: f64, width: f64, height: f64) -> CBloodMoonFrame {
+    blood_moon_frame(elapsed, width, height)
+}
+
+// MARK: - History Bar Chart Scaling & Active Bar Selection
+
+pub fn history_chart_layout(
+    bar_seconds: [f64],
+    selected_index: i32,
+    hovered_index: i32,
+    mut out_norm_heights: [f64],
+) -> CHistoryChartLayout {
+    let n = bar_seconds.len()
+    if n > 32 {
+        return CHistoryChartLayout {
+            status: UI_ERR_INVALID, effective_active: -1, bar_count: 0, is_empty: 1,
+            pad0: 0, pad1: 0, pad2: 0, max_seconds: 1.0,
+        }
+    }
+    if out_norm_heights.len() < n {
+        return CHistoryChartLayout {
+            status: UI_ERR_BUF_TOO_SMALL, effective_active: -1, bar_count: n.to_u32(), is_empty: 1,
+            pad0: 0, pad1: 0, pad2: 0, max_seconds: 1.0,
+        }
+    }
+    let max_s: f64 = 0.0
+    let total_s: f64 = 0.0
+    for i in 0..n {
+        let v = bar_seconds[i]
+        if !v.is_finite() || v < 0.0 {
+            return CHistoryChartLayout {
+                status: UI_ERR_INVALID, effective_active: -1, bar_count: 0, is_empty: 1,
+                pad0: 0, pad1: 0, pad2: 0, max_seconds: 1.0,
+            }
+        }
+        total_s += v
+        if v > max_s { max_s = v }
+    }
+    let empty_b = n == 0 || total_s <= 0.0
+    let denom = if max_s > 1.0 { max_s } else { 1.0 }
+    for i in 0..n {
+        out_norm_heights[i] = clamp_f64(bar_seconds[i] / denom, 0.0, 1.0)
+    }
+    let effective = if empty_b {
+        -1
+    } else if selected_index >= 0 && selected_index.to_u64() < n {
+        selected_index
+    } else if hovered_index >= 0 && hovered_index.to_u64() < n {
+        hovered_index
+    } else {
+        -1
+    }
+    CHistoryChartLayout {
+        status: UI_OK,
+        effective_active: effective,
+        bar_count: n.to_u32(),
+        is_empty: if empty_b { 1 } else { 0 },
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+        max_seconds: denom,
+    }
+}
+
+@export("muffle_ui_history_chart_layout")
+pub fn muffle_ui_history_chart_layout(
+    bar_seconds: [f64],
+    selected_index: i32,
+    hovered_index: i32,
+    mut out_norm_heights: [f64],
+) -> CHistoryChartLayout {
+    history_chart_layout(bar_seconds, selected_index, hovered_index, mut out_norm_heights)
+}

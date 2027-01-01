@@ -1,0 +1,394 @@
+namespace muffle_ui
+
+// Entry point for Variant B (`Muffle-0.4.0-BloodUI.app`):
+// - Live mode: native Metal floating Crema panel + zero-wakeup pipe fd (`sh.fd`) to Swift `libMuffleHost.dylib`
+// - `--demo [variant]`: offline interactive Metal window with sample data
+// - `--snapshot <out.png> [variant]`: headless 2x Retina Metal offscreen render -> PNG via `pkg/image`
+
+fn parse_theme_env() -> u8 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("MUFFLE_SNAPSHOT_THEME") ?? ""
+    if raw == "cremaDark" { return muffle_core.ui_state.THEME_CREMA_DARK }
+    if raw == "bloodMoon" { return muffle_core.ui_state.THEME_BLOOD_MOON }
+    muffle_core.ui_state.THEME_CREMA
+}
+
+/// Polls host snapshot and returns true if any rendered state changed (requiring `r.invalidate`).
+fn sync_from_host(mut s: muffle_uikit.AppState) -> bool needs { MuffleHost } {
+    if s.host_handle == 0u64 { return false }
+    s.host_sync_needed = false
+    MuffleHost.drain_wake(s.host_handle)
+    let hdr = muffle_uikit.HostHeaderC {}
+    let ok = MuffleHost.poll_state(
+        s.host_handle,
+        mut hdr,
+        muffle_uikit.HOST_HEADER_BYTES,
+        mut s.eq_bands,
+        mut s.eq_freqs,
+        mut s.eq_presets,
+        mut s.history_bars,
+    )
+    if ok == 0u8 { return false }
+
+    let prev_rev = s.header.state_revision
+    let prev_epoch = s.header.control_epoch
+    let visual_changed = hdr.hardware_code != s.header.hardware_code
+        || hdr.noise_mode != s.header.noise_mode
+        || hdr.theme_code != s.header.theme_code
+        || hdr.connection_state != s.header.connection_state
+    let req = hdr.toggle_requested
+    let toggled = false
+    if req == 1u8 {
+        s.panel_visible = !s.panel_visible
+        toggled = true
+        MuffleHost.set_panel_visible(s.host_handle, if s.panel_visible { 1u8 } else { 0u8 })
+    } else if req == 2u8 {
+        // Finder/Spotlight reopen: show if hidden, never toggle an already visible panel off (A-S5-23).
+        toggled = true
+        if !s.panel_visible {
+            s.panel_visible = true
+            MuffleHost.set_panel_visible(s.host_handle, 1u8)
+        }
+    }
+
+    if hdr.control_epoch != prev_epoch {
+        muffle_uikit.invalidate_stale_gestures(mut s, hdr.control_epoch)
+    }
+
+    if hdr.quick_source != 1u8 {
+        muffle_uikit.clear_panel_hold_ownership(mut s)
+    }
+
+    // Explicitly cancel any active 3D drag when the connected 3D hero disappears (A-S5-28).
+    if hdr.connection_state != 2u8 || hdr.locked != 0u8 || !s.panel_visible || s.show_history {
+        muffle_uikit.cancel_3d_drag_if_active(mut s)
+    }
+
+    if hdr.theme_code == muffle_core.ui_state.THEME_BLOOD_MOON && s.header.theme_code != muffle_core.ui_state.THEME_BLOOD_MOON {
+        s.blood_moon_elapsed = 0.0
+    }
+
+    s.header = hdr
+    s.selected_history_bar = s.header.selected_history_bar.to_i32()
+    if visual_changed { s.head_dirty = true }
+
+    let rev_changed = s.header.state_revision != s.synced_revision
+    if rev_changed {
+        s.synced_revision = s.header.state_revision
+        s.model_title = read_host_string(s.host_handle, muffle_uikit.TEXT_MODEL_TITLE, 0u32)
+        s.codec_firmware = read_host_string(s.host_handle, muffle_uikit.TEXT_CODEC_FIRMWARE, 0u32)
+        s.preset_name = read_host_string(s.host_handle, muffle_uikit.TEXT_PRESET_NAME, 0u32)
+        s.issue_text = read_host_string(s.host_handle, muffle_uikit.TEXT_ISSUE, 0u32)
+        s.model_message = read_host_string(s.host_handle, muffle_uikit.TEXT_MODEL_MESSAGE, 0u32)
+        s.today_label = read_host_string(s.host_handle, muffle_uikit.TEXT_TODAY_LABEL, 0u32)
+        s.battery_detail = read_host_string(s.host_handle, muffle_uikit.TEXT_BATTERY_DETAIL, 0u32)
+        s.battery_explanation = read_host_string(s.host_handle, muffle_uikit.TEXT_BATTERY_EXPLANATION, 0u32)
+        s.history_range = read_host_string(s.host_handle, muffle_uikit.TEXT_HISTORY_RANGE, 0u32)
+        s.history_primary = read_host_string(s.host_handle, muffle_uikit.TEXT_HISTORY_PRIMARY, 0u32)
+        s.history_status = read_host_string(s.host_handle, muffle_uikit.TEXT_HISTORY_STATUS, 0u32)
+        s.history_batt_val = read_host_string(s.host_handle, muffle_uikit.TEXT_HISTORY_BATT_VAL, 0u32)
+        s.history_batt_sub = read_host_string(s.host_handle, muffle_uikit.TEXT_HISTORY_BATT_SUB, 0u32)
+        s.history_device_title = read_host_string(s.host_handle, muffle_uikit.TEXT_HISTORY_DEVICE, s.header.history_device_index)
+        s.history_a11y = read_host_string(s.host_handle, muffle_uikit.TEXT_HISTORY_A11Y, 0u32)
+        s.metrics_storage_error = read_host_string(s.host_handle, muffle_uikit.TEXT_METRICS_ERROR, 0u32)
+
+        s.scene_names.clear()
+        s.pinned_scene_ids.clear()
+        for i in 0u64..s.header.pinned_scene_count.to_u64() {
+            s.scene_names.push(read_host_string(s.host_handle, muffle_uikit.TEXT_SCENE_NAME, i.to_u32()))
+            s.pinned_scene_ids.push(read_host_string(s.host_handle, muffle_uikit.TEXT_PINNED_SCENE_ID, i.to_u32()))
+        }
+        s.all_scene_names.clear()
+        s.all_scene_ids.clear()
+        for i in 0u64..s.header.all_scene_total.to_u64() {
+            s.all_scene_names.push(read_host_string(s.host_handle, muffle_uikit.TEXT_ALL_SCENE_NAME, i.to_u32()))
+            s.all_scene_ids.push(read_host_string(s.host_handle, muffle_uikit.TEXT_ALL_SCENE_ID, i.to_u32()))
+        }
+        if s.all_scene_names.len() <= 9u64 {
+            s.all_scenes_page = 0
+        } else {
+            let max_p = ((s.all_scene_names.len() + 8u64) / 9u64).to_i32() - 1
+            if s.all_scenes_page > max_p { s.all_scenes_page = max_p }
+        }
+        s.preset_names.clear()
+        for i in 0u64..s.header.eq_preset_count.to_u64() {
+            s.preset_names.push(read_host_string(s.host_handle, muffle_uikit.TEXT_PRESET_ENTRY, i.to_u32()))
+        }
+        s.history_ticks.clear()
+        s.history_details.clear()
+        for i in 0u64..s.header.history_bar_count.to_u64() {
+            s.history_ticks.push(read_host_string(s.host_handle, muffle_uikit.TEXT_HISTORY_TICK, i.to_u32()))
+            s.history_details.push(read_host_string(s.host_handle, muffle_uikit.TEXT_HISTORY_DETAIL, i.to_u32()))
+        }
+    }
+    rev_changed || visual_changed || toggled || s.header.state_revision != prev_rev || s.header.control_epoch != prev_epoch
+}
+
+fn flush_host_actions(mut s: muffle_uikit.AppState) -> bool needs { MuffleHost } {
+    if s.pending_actions.is_empty() { return false }
+    if s.host_handle == 0u64 {
+        s.pending_actions.clear()
+        return false
+    }
+    let n = s.pending_actions.len()
+    for i in 0u64..n {
+        let act = s.pending_actions[i]
+        match act.kind {
+            muffle_uikit.ACT_CONNECT => MuffleHost.connect(s.host_handle)
+            muffle_uikit.ACT_SET_NOISE => MuffleHost.set_noise(
+                s.host_handle, act.arg0.to_u8(), act.arg1, act.arg2.to_u8(), act.arg3.to_u8(), act.epoch
+            )
+            muffle_uikit.ACT_SET_EQ_CURVE => MuffleHost.set_eq_curve(
+                s.host_handle, act.eq_bands.view_of(), act.epoch
+            )
+            muffle_uikit.ACT_SELECT_PRESET => MuffleHost.select_preset(
+                s.host_handle, act.arg0.to_u8(), act.epoch
+            )
+            muffle_uikit.ACT_SET_DSEE => MuffleHost.set_dsee(
+                s.host_handle, act.arg0.to_u8(), act.epoch
+            )
+            muffle_uikit.ACT_APPLY_SCENE_ID => {
+                let id_bytes = std.bytes.of_str(act.text_arg)
+                MuffleHost.apply_scene_id(s.host_handle, id_bytes.view_of(), act.epoch)
+            }
+            muffle_uikit.ACT_QUICK_LISTEN => MuffleHost.quick_listen(s.host_handle, act.arg0.to_u8(), act.epoch)
+            muffle_uikit.ACT_DISMISS_ISSUE => MuffleHost.dismiss_issue(s.host_handle, act.epoch)
+            muffle_uikit.ACT_TOGGLE_THEME => MuffleHost.toggle_theme(s.host_handle, act.arg0.to_u8())
+            muffle_uikit.ACT_SET_HISTORY_PERIOD => MuffleHost.set_history_period(s.host_handle, act.arg0.to_u8())
+            muffle_uikit.ACT_SELECT_HISTORY_BAR => MuffleHost.select_history_bar(s.host_handle, act.arg0)
+            muffle_uikit.ACT_SELECT_HISTORY_DEVICE => MuffleHost.select_history_device(s.host_handle, act.arg0)
+            muffle_uikit.ACT_OPEN_SETTINGS => MuffleHost.open_settings(s.host_handle)
+            muffle_uikit.ACT_CHECK_UPDATES => MuffleHost.check_updates(s.host_handle)
+            muffle_uikit.ACT_DRAG_3D => MuffleHost.drag_3d(s.host_handle, act.arg0.to_u8(), act.drag_dx, act.drag_dy, 0u8)
+            muffle_uikit.ACT_SET_VISIBLE => MuffleHost.set_panel_visible(s.host_handle, act.arg0.to_u8())
+            _ => {}
+        }
+    }
+    s.pending_actions.clear()
+    true
+}
+
+fn upload_3d_if_dirty(mut s: muffle_uikit.AppState, mut win: ui.Window, dt_sec: f64) -> bool needs { MuffleHost, ui.WindowHost } {
+    if !s.head_dirty || s.host_handle == 0u64 || s.header.connection_state != 2u8 { return false }
+    let blood_moon: u8 = if s.header.theme_code == muffle_core.ui_state.THEME_BLOOD_MOON { 1u8 } else { 0u8 }
+    let ok = MuffleHost.render_3d(
+        s.host_handle,
+        s.header.hardware_code,
+        s.header.noise_mode,
+        blood_moon,
+        dt_sec,
+        mut s.head_rgba,
+    )
+    if ok != 0u8 {
+        s.head_image = win.replace_image(s.head_image, s.head_rgba.view_of(), 264u64, 184u64)
+        s.head_dirty = false
+        return true
+    }
+    false
+}
+
+fn run_snapshot(path: str, variant: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, MuffleHost, ui.WindowHost } {
+    let theme_code = parse_theme_env()
+    let host_variant = if variant == "history" { "default" } else { variant }
+    let v_bytes = std.bytes.of_str(host_variant)
+    let handle = MuffleHost.create(1u8, v_bytes.view_of())
+    if handle == 0u64 {
+        std.sys.Stdio.eprintln("muffle-blood-ui: failed to initialize sample host")
+        return 1u8
+    }
+    defer MuffleHost.destroy(handle)
+
+    let state = muffle_uikit.new_app_state(handle, MuffleHost.wake_fd(handle), true)
+    let _ = sync_from_host(mut state)
+    state.header.theme_code = theme_code
+    state.header.panel_key_focused = 1u8
+    if variant == "history" {
+        state.show_history = true
+    }
+    if theme_code == muffle_core.ui_state.THEME_BLOOD_MOON {
+        state.blood_moon_elapsed = 0.7
+    }
+    let h = muffle_uikit.panel_height(state)
+
+    let sh = ui.Window.open(398.0, h, "Muffle", .Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("muffle-blood-ui: headless Metal window failed to open")
+        return 2u8
+    }
+    defer sh.close()
+
+    state.head_dirty = true
+    let _ = upload_3d_if_dirty(mut state, mut sh, 0.0)
+
+    let scene = ui.Scene.open<muffle_uikit.Msg>(512u64, 398.0, h)
+    let kind = scene.step_host_with(state, mut sh, muffle_uikit.draw_panel)
+    let _ = sh.present_offscreen(mut scene, kind, true)
+
+    let px = sh.pixel_size()
+    let total = px.w.to_u64() * px.h.to_u64() * 4u64
+    if total == 0u64 {
+        std.sys.Stdio.eprintln("muffle-blood-ui: zero pixel buffer from headless window")
+        return 1u8
+    }
+    let bgra = Vec.filled<u8>(total, 0u8)
+    let got = sh.read_pixels(mut bgra)
+    if got < total {
+        std.sys.Stdio.eprintln("muffle-blood-ui: short read_pixels ($got / $total)")
+        return 1u8
+    }
+
+    // Window.read_pixels returns BGRA8; swap B <-> R into straight RGBA8 for PNG encoding.
+    let i: u64 = 0u64
+    while i < total {
+        let b = bgra[i]
+        bgra[i] = bgra[i + 2u64]
+        bgra[i + 2u64] = b
+        i += 4u64
+    }
+
+    let img = image.Image { w: px.w, h: px.h, pixels: move bgra }
+    let png = image.png_encode(img) catch {
+        _ => {
+            std.sys.Stdio.eprintln("muffle-blood-ui: PNG encoding failed")
+            return 1u8
+        }
+    }
+    std.sys.Fs.write(path, png) catch {
+        _ => {
+            std.sys.Stdio.eprintln("muffle-blood-ui: failed to write $path")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+fn run_interactive(demo_mode: bool, variant: str) -> u8 needs { std.sys.Env, std.sys.Stdio, MuffleHost, ui.WindowHost } {
+    let mode_byte: u8 = if demo_mode { 1u8 } else { 0u8 }
+    let v_bytes = std.bytes.of_str(variant)
+    let handle = MuffleHost.create(mode_byte, v_bytes.view_of())
+    if handle == 0u64 {
+        return if demo_mode { 1u8 } else { 0u8 }
+    }
+    defer MuffleHost.destroy(handle)
+
+    let wfd = MuffleHost.wake_fd(handle)
+    if wfd < 0 {
+        std.sys.Stdio.eprintln("muffle-blood-ui: host wakeup descriptor unavailable")
+        return 1u8
+    }
+    let state = muffle_uikit.new_app_state(handle, wfd, demo_mode)
+    let _ = sync_from_host(mut state)
+    if !demo_mode {
+        state.panel_visible = state.header.initial_visible != 0u8
+    } else {
+        let env_theme = parse_theme_env()
+        if env_theme != state.header.theme_code {
+            MuffleHost.set_theme(handle, env_theme)
+            let _ = sync_from_host(mut state)
+        }
+    }
+
+    let r = ui.app.Runner.open<muffle_uikit.WinId, muffle_uikit.Msg>()
+    defer r.close()
+    r.set_idle_wait_ms(60000u64)
+
+    let title = if demo_mode { "Muffle · Blood UI Demo" } else { "Muffle" }
+    let dock_hidden = false
+    loop {
+        let keep = r.next(
+            mut state,
+            { s, mut sh =>
+                let h = muffle_uikit.clamped_panel_height(s)
+                // Use FloatingPanel in BOTH live and demo modes so expanded pickers, battery details,
+                // and History resize reactively while staying clamped to the display's usable frame (A-S5-22, A-S5-30).
+                let close_pol = if demo_mode { ui.app.ClosePolicy.Close } else { ui.app.ClosePolicy.Hide }
+                sh.window_with(muffle_uikit.WinId.Main, title, ui.app.WindowSpec {
+                    kind: ui.app.WindowKind.FloatingPanel {
+                        size: ui.Size { w: 398.0, h: h },
+                        focus: ui.PanelFocus.Activating,
+                        close: close_pol,
+                        visible: s.panel_visible,
+                    },
+                    theme: .Dark,
+                    capacity: 512u64,
+                })
+                sh.on_close(muffle_uikit.Msg.WindowClosed)
+                sh.on_quit(muffle_uikit.Msg.QuitApp)
+
+                if s.wake_fd >= 0 {
+                    sh.fd(s.wake_fd, muffle_uikit.Msg.HostSync)
+                }
+
+                if muffle_uikit.should_spin_3d(s) {
+                    let spin_ms: i64 = if s.head_dragging { 33 } else { 50 }
+                    sh.every("spin3d", std.time.millis(spin_ms), muffle_uikit.Msg.Render3DFrame)
+                }
+                if muffle_uikit.blood_moon_animates(s) {
+                    sh.every("drips", std.time.millis(33), muffle_uikit.Msg.DripTick)
+                }
+            },
+            { _id, s, mut v =>
+                muffle_uikit.draw_panel(s, mut v)
+            },
+            { mut s, move msg, mut cmds =>
+                muffle_uikit.update_state(mut s, move msg, mut cmds)
+            },
+        )
+        // Reconcile all active drag and focus captures (Quick Listen, Ambient, EQ, and 3D hero)
+        // before flushing actions so silent capture loss in pkg/ui never leaves abandoned previews,
+        // stuck 3D drag timers, or stranded Quick Listen holds (A-S5-40, A-S5-41, A-S5-47, A-S5-48).
+        let capture_reconciled = false
+        if r.find_slot(muffle_uikit.WinId.Main) is .Some(slot_ix) {
+            let leased_slot = r.take_slot(slot_ix)
+            if move leased_slot is .Some(lw) {
+                capture_reconciled = muffle_uikit.reconcile_active_captures(mut state, lw.session.scene)
+                r.restore_slot(slot_ix, move lw)
+            }
+        }
+        let had_action = flush_host_actions(mut state)
+        let synced_changed = if state.host_sync_needed || had_action {
+            sync_from_host(mut state)
+        } else {
+            false
+        }
+        // Flush any cleanup actions generated during sync_from_host (e.g. 3D drag cancel on disconnect, A-S5-28).
+        if !state.pending_actions.is_empty() {
+            let _ = flush_host_actions(mut state)
+        }
+        let uploaded_3d = false
+        let _ = r.with_window(muffle_uikit.WinId.Main) { mut win =>
+            if !demo_mode && !dock_hidden {
+                let _ = win.set_dock_icon_visible(false)
+                dock_hidden = true
+            }
+            if state.head_dirty {
+                let dt: f64 = if muffle_uikit.should_spin_3d(state) {
+                    if state.head_dragging { 0.033 } else { 0.050 }
+                } else {
+                    0.0
+                }
+                uploaded_3d = upload_3d_if_dirty(mut state, mut win, dt)
+            }
+        }
+        // Explicitly invalidate whenever host state synced, a fresh 3D frame uploaded, or capture reconciled (N-S5-04, A-S5-04, A-S5-40, A-S5-47, A-S5-48).
+        if synced_changed || uploaded_3d || capture_reconciled {
+            r.invalidate(muffle_uikit.WinId.Main)
+        }
+        if !keep || state.quit_requested { break }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, MuffleHost } {
+        let args = std.os.args()
+        match muffle_uikit.parse_cli_args(args.view_of()) {
+            muffle_uikit.CliCommand.Live => run_interactive(false, "default")
+            muffle_uikit.CliCommand.Demo { variant } => run_interactive(true, variant)
+            muffle_uikit.CliCommand.Snapshot { path, variant } => run_snapshot(path, variant)
+            muffle_uikit.CliCommand.Invalid => {
+                std.sys.Stdio.eprintln("usage: MuffleBloodUI [--demo [variant] | --snapshot <file.png> [variant]]")
+                2u8
+            }
+        }
+    }
+}

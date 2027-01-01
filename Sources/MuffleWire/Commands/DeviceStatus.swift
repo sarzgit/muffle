@@ -1,3 +1,6 @@
+import BloodBridge
+import BloodMuffle
+
 // Read-only status. Opcodes confirmed against a WH-1000XM6 on firmware 3.1.5 (see docs/xm6-capture.md).
 
 /// 00 00 -> 01 00 <protocol info>. Sent first on every new channel.
@@ -8,9 +11,13 @@
 public enum Handshake {
     public static let query: [UInt8] = [0x00, 0x00]
 
-    /// True only for a v2 reply with table 1 (the one Muffle uses) enabled.
+    /// True only for a v2 reply with table 1 (the one Muffle uses) enabled. Backed by Blood.
     public static func isV2Reply(_ body: [UInt8]) -> Bool {
-        body.count == 8 && body[0] == 0x01 && body[1] == 0x00 && body[6] == 0x00
+        (try? BloodRuntime.call {
+            BloodRuntime.withNonNullInput(body) { ptr, len in
+                muffle_wire_handshake_is_v2(ptr, len) == 1
+            }
+        }) ?? false
     }
 }
 
@@ -18,14 +25,18 @@ public enum Handshake {
 public enum ModelName {
     public static let query: [UInt8] = [0x04, 0x01]
 
-    /// The model string, only when the length byte matches the reply exactly.
+    /// The model string, only when the length byte matches the reply exactly. Backed by Blood (A6-S2-08).
     public static func parse(body: [UInt8]) -> String? {
-        guard body.count >= 3, body[0] == 0x05, body[1] == 0x01 else { return nil }
-        let length = Int(body[2])
-        guard length > 0, body.count == 3 + length else { return nil }
-        let bytes = body[3...]
-        guard bytes.allSatisfy({ $0 >= 0x20 && $0 < 0x7F }) else { return nil }
-        return String(decoding: bytes, as: UTF8.self)
+        guard let span = try? BloodRuntime.call({
+            BloodRuntime.withNonNullInput(body) { ptr, len in
+                muffle_wire_parse_model_name(ptr, len)
+            }
+        }), span.valid == 1,
+              span.offset <= UInt64(body.count),
+              span.length <= UInt64(body.count) - span.offset else { return nil }
+        let start = Int(span.offset)
+        let end = start + Int(span.length)
+        return String(decoding: body[start..<end], as: UTF8.self)
     }
 }
 
@@ -41,10 +52,14 @@ public struct Battery: Equatable, Sendable {
 
     public static let query: [UInt8] = [0x22, 0x00]
 
-    /// Reads the reply (23) or a notification (25).
+    /// Reads the reply (23) or a notification (25). Backed by Blood.
     public init?(body: [UInt8]) {
-        guard body.count >= 4, body[0] == 0x23 || body[0] == 0x25, body[1] == 0x00, body[2] <= 100, body[3] <= 1 else { return nil }
-        self.init(percent: Int(body[2]), charging: body[3] == 1)
+        guard let decoded = try? BloodRuntime.call({
+            BloodRuntime.withNonNullInput(body) { ptr, len in
+                muffle_wire_parse_battery(ptr, len)
+            }
+        }), decoded.valid == 1 else { return nil }
+        self.init(percent: Int(decoded.percent), charging: decoded.charging == 1)
     }
 
     /// One bud or the case: `<percent> <charging>` at `offset`. Charging 01 means charging.
@@ -72,16 +87,20 @@ public struct EarbudBattery: Equatable, Sendable {
         self.chargingCase = chargingCase
     }
 
-    /// Folds a reply or notification in. Returns false when the body isn't one of these sub-types.
+    /// Folds a reply or notification in. Returns false when the body isn't one of these sub-types. Backed by Blood.
     public mutating func apply(body: [UInt8], pair: UInt8, caseType: UInt8) -> Bool {
-        guard body.count >= 2, body[0] == 0x23 || body[0] == 0x25 else { return false }
-        if body[1] == pair, let left = Battery.at(body, 2), let right = Battery.at(body, 4) {
-            self.left = left
-            self.right = right
+        guard let decoded = try? BloodRuntime.call({
+            BloodRuntime.withNonNullInput(body) { ptr, len in
+                muffle_wire_parse_earbud_battery(ptr, len, pair, caseType)
+            }
+        }), decoded.valid == 1 else { return false }
+        if (decoded.mask & 0x03) == 0x03 {
+            self.left = Battery(percent: Int(decoded.left_percent), charging: decoded.left_charging == 1)
+            self.right = Battery(percent: Int(decoded.right_percent), charging: decoded.right_charging == 1)
             return true
         }
-        if body[1] == caseType, let value = Battery.at(body, 2) {
-            chargingCase = value
+        if (decoded.mask & 0x04) == 0x04 {
+            chargingCase = Battery(percent: Int(decoded.case_percent), charging: decoded.case_charging == 1)
             return true
         }
         return false
@@ -107,10 +126,14 @@ public enum Codec: Equatable, Sendable {
         }
     }
 
-    /// Reads the reply (13) or a notification (15).
+    /// Reads the reply (13) or a notification (15). Backed by Blood.
     public init?(body: [UInt8]) {
-        guard body.count >= 3, body[0] == 0x13 || body[0] == 0x15, body[1] == 0x02 else { return nil }
-        self.init(code: body[2])
+        guard let code = try? BloodRuntime.call({
+            BloodRuntime.withNonNullInput(body) { ptr, len in
+                muffle_wire_parse_codec(ptr, len)
+            }
+        }), code >= 0 && code <= 255 else { return nil }
+        self.init(code: UInt8(code))
     }
 
     public var name: String {
@@ -130,11 +153,18 @@ public enum Codec: Equatable, Sendable {
 public enum Firmware {
     public static let query: [UInt8] = [0x04, 0x02]
 
+    /// Backed by Blood `muffle_wire_parse_firmware` (A6-S2-08).
     public static func version(body: [UInt8]) -> String? {
-        guard body.count >= 3, body[0] == 0x05, body[1] == 0x02 else { return nil }
-        let length = Int(body[2])
-        guard body.count >= 3 + length, length > 0 else { return nil }
-        return String(decoding: body[3..<(3 + length)], as: UTF8.self)
+        guard let span = try? BloodRuntime.call({
+            BloodRuntime.withNonNullInput(body) { ptr, len in
+                muffle_wire_parse_firmware(ptr, len)
+            }
+        }), span.valid == 1,
+              span.offset <= UInt64(body.count),
+              span.length <= UInt64(body.count) - span.offset else { return nil }
+        let start = Int(span.offset)
+        let end = start + Int(span.length)
+        return String(decoding: body[start..<end], as: UTF8.self)
     }
 }
 
@@ -148,8 +178,12 @@ public enum SpeakToChat {
     public static let query: [UInt8] = [0xF6, type]
 
     public static func isEnabled(body: [UInt8]) -> Bool? {
-        guard body.count >= 3, body[0] == 0xF7 || body[0] == 0xF9, body[1] == type, body[2] <= 1 else { return nil }
-        return body[2] == 0
+        guard let v = try? BloodRuntime.call({
+            BloodRuntime.withNonNullInput(body) { ptr, len in
+                muffle_wire_parse_speak_to_chat(ptr, len)
+            }
+        }), v >= 0 else { return nil }
+        return v == 1
     }
 }
 
@@ -157,12 +191,19 @@ public enum SpeakToChat {
 public enum DSEE {
     public static let query: [UInt8] = [0xE6, 0x01]
 
+    /// Backed by Blood `muffle_wire_build_dsee` (A6-S2-08).
     public static func command(enabled: Bool) -> [UInt8] {
-        [0xE8, 0x01, enabled ? 1 : 0]
+        (try? BloodWire.encodeWithRetry(initialCapacity: 3) { outPtr, outLen in
+            muffle_wire_build_dsee(enabled ? 1 : 0, outPtr, outLen)
+        }) ?? []
     }
 
     public static func isEnabled(body: [UInt8]) -> Bool? {
-        guard body.count >= 3, body[0] == 0xE7 || body[0] == 0xE9, body[1] == 0x01, body[2] <= 1 else { return nil }
-        return body[2] == 1
+        guard let v = try? BloodRuntime.call({
+            BloodRuntime.withNonNullInput(body) { ptr, len in
+                muffle_wire_parse_dsee(ptr, len)
+            }
+        }), v >= 0 else { return nil }
+        return v == 1
     }
 }

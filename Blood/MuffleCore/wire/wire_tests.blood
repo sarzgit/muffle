@@ -1,0 +1,302 @@
+namespace muffle_core.wire
+
+test "permanent deny list blocks all dangerous opcodes across every profile" {
+    let denied: [u8; 8] = [0xF8, 0x98, 0x24, 0x2D, 0xC4, 0x34, 0x38, 0x3E]
+    let profiles: [u8; 5] = [PROFILE_DISCOVERY, PROFILE_WH1000XM6, PROFILE_WH1000XM5, PROFILE_WF1000XM5, PROFILE_ULT_WEAR]
+    for p_idx in 0..5u64 {
+        let spec = profile_spec(profiles[p_idx])
+        for d_idx in 0..8u64 {
+            let op = denied[d_idx]
+            let body: [u8; 2] = [op, 0x00]
+            let r = validate_command(body, spec)
+            assert r.status == WIRE_ERR_FORBIDDEN_OPCODE
+            assert r.detail == op
+        }
+    }
+}
+
+test "exhaustive opcode scan allows only the 13 known opcodes" {
+    let xm6 = profile_spec(PROFILE_WH1000XM6)
+    let allowed_count: u64 = 0
+    let forbidden_count: u64 = 0
+    for op_u64 in 0..256u64 {
+        let op = op_u64.to_u8()
+        let r = check_opcode(op)
+        if r.status == WIRE_OK {
+            allowed_count += 1
+        } else if r.status == WIRE_ERR_FORBIDDEN_OPCODE {
+            forbidden_count += 1
+        } else {
+            assert r.status == WIRE_ERR_OPCODE_NOT_ALLOWED
+            let body: [u8; 2] = [op, 0x00]
+            let v = validate_command(body, xm6)
+            assert v.status == WIRE_ERR_OPCODE_NOT_ALLOWED
+        }
+    }
+    assert allowed_count == 13
+    assert forbidden_count == 8
+}
+
+test "discovery profile refuses all setters and allows only identify reads" {
+    let disc = profile_spec(PROFILE_DISCOVERY)
+    assert validate_command([0x00, 0x00], disc).status == WIRE_OK
+    assert validate_command([0x04, 0x01], disc).status == WIRE_OK
+    assert validate_command([0x04, 0x02], disc).status == WIRE_OK
+    assert validate_command([0x22, 0x00], disc).status == WIRE_ERR_MALFORMED_COMMAND
+    assert validate_command([0xE8, 0x01, 0x01], disc).status == WIRE_ERR_MALFORMED_COMMAND
+    assert validate_command([0x68, 0x19, 0x01, 1, 0, 0, 10, 0, 0], disc).status == WIRE_ERR_MALFORMED_COMMAND
+}
+
+test "ult wear refuses DSEE and requires mode byte in EQ setters" {
+    let ult = profile_spec(PROFILE_ULT_WEAR)
+    assert validate_command([0xE6, 0x01], ult).status == WIRE_ERR_MALFORMED_COMMAND
+    assert validate_command([0xE8, 0x01, 0x01], ult).status == WIRE_ERR_MALFORMED_COMMAND
+    assert validate_command([0xF6, 0x0C], ult).status == WIRE_ERR_MALFORMED_COMMAND
+    // Valid ULT preset switch (subtype 0x03, preset 0x16, mode 2, count 0)
+    assert validate_command([0x58, 0x03, 0x16, 0x02, 0x00], ult).status == WIRE_OK
+    // Invalid ULT mode 3 rejected
+    assert validate_command([0x58, 0x03, 0x16, 0x03, 0x00], ult).status == WIRE_ERR_MALFORMED_COMMAND
+    // Valid ULT 6-band manual curve
+    assert validate_command([0x58, 0x03, 0xA0, 0x01, 6, 10, 12, 8, 10, 14, 16], ult).status == WIRE_OK
+    // XM6 subtype 0x00 rejected on ULT WEAR
+    assert validate_command([0x58, 0x00, 0x00, 0x00], ult).status == WIRE_ERR_MALFORMED_COMMAND
+}
+
+test "table 2 dataType 0x0E and invalid sequence are rejected" {
+    let xm6 = profile_spec(PROFILE_WH1000XM6)
+    let out: [u8; 64] = [0; 64]
+    let r_alt = encode_command_into([0x00, 0x00], 0, KIND_COMMAND_ALT, xm6, mut out)
+    assert r_alt.status == WIRE_ERR_UNSUPPORTED_DATA_TYPE
+    assert r_alt.detail == KIND_COMMAND_ALT
+
+    let r_seq = encode_command_into([0x00, 0x00], 2, KIND_COMMAND, xm6, mut out)
+    assert r_seq.status == WIRE_ERR_INVALID_SEQUENCE
+    assert r_seq.detail == 2
+}
+
+test "escaping handles 0x3E, 0x3C, 0x3D and rejects invalid escapes" {
+    let out: [u8; 64] = [0; 64]
+    // 16000 Hz = 0x3E80 inside raw frame
+    let body: [u8; 3] = [0x3E, 0x3D, 0x3C]
+    let r = frame_into(KIND_COMMAND, 0, body, mut out)
+    assert r.status == WIRE_OK
+    assert out[0] == 0x3E
+    assert out[r.written - 1] == 0x3C
+    // 0x3E -> 3D 2E, 0x3D -> 3D 2D, 0x3C -> 3D 2C
+    assert restore_escaped(0x2E) == .Some(0x3E)
+    assert restore_escaped(0x2D) == .Some(0x3D)
+    assert restore_escaped(0x2C) == .Some(0x3C)
+    assert restore_escaped(0x3D) == .None
+    assert restore_escaped(0x2F) == .None
+}
+
+test "static ACK frames match exact wire bytes and refuse ACK-of-ACK" {
+    let out: [u8; 16] = [0; 16]
+    let r0 = ack_into(KIND_COMMAND, 0, mut out)
+    assert r0.status == WIRE_OK
+    assert r0.written == 9
+    assert out[0] == 0x3E && out[1] == 0x01 && out[2] == 1 && out[7] == 2 && out[8] == 0x3C
+
+    let r1 = ack_into(KIND_COMMAND, 1, mut out)
+    assert r1.status == WIRE_OK
+    assert out[2] == 0 && out[7] == 1
+
+    let r_ack = ack_into(KIND_ACK, 0, mut out)
+    assert r_ack.status == WIRE_ERR_UNSUPPORTED_DATA_TYPE
+
+    let r_bad_seq = ack_into(KIND_COMMAND, 2, mut out)
+    assert r_bad_seq.status == WIRE_ERR_INVALID_SEQUENCE
+}
+
+test "model matching handles aliases and rejects legacy or prefix-spoofed models" {
+    assert match_profile_model([87, 72, 45, 49, 48, 48, 48, 88, 77, 54]) == PROFILE_WH1000XM6
+    assert match_profile_model([32, 119, 104, 45, 49, 48, 48, 48, 120, 109, 54, 32]) == PROFILE_WH1000XM6
+    assert match_profile_model([87, 72, 45, 85, 76, 84, 57, 48, 48, 78]) == PROFILE_ULT_WEAR
+    // WH-1000XM4 (legacy) and WH-1000XM50 (spoof) -> discovery (0)
+    assert match_profile_model([87, 72, 45, 49, 48, 48, 48, 88, 77, 52]) == PROFILE_DISCOVERY
+    assert match_profile_model([87, 72, 45, 49, 48, 48, 48, 88, 77, 53, 48]) == PROFILE_DISCOVERY
+}
+
+test "xm6 noise parser rejects zero level and nonzero adaptive bytes as non-reproducible" {
+    let ok = parse_noise([0x67, 0x19, 0x01, 1, 1, 1, 13, 0, 0], 0x19)
+    assert ok.valid == 1 && ok.mode == NOISE_MODE_AMBIENT && ok.reproducible == 1 && ok.raw_level == 13
+
+    let zero_lvl = parse_noise([0x67, 0x19, 0x01, 1, 0, 0, 0, 0, 0], 0x19)
+    assert zero_lvl.valid == 1 && zero_lvl.raw_level == 0 && zero_lvl.clamped_level == 1 && zero_lvl.reproducible == 0
+
+    let adaptive = parse_noise([0x67, 0x19, 0x01, 1, 1, 0, 10, 1, 0], 0x19)
+    assert adaptive.valid == 1 && adaptive.auto_ambient == 1 && adaptive.reproducible == 0
+}
+
+@budget(max_heap_allocs: 0)
+fn hot_gate_check() -> u32 {
+    let xm6 = profile_spec(PROFILE_WH1000XM6)
+    let out: [u8; 32] = [0; 32]
+    let r = encode_command_into([0x68, 0x19, 0x01, 1, 1, 1, 15, 0, 0], 0, KIND_COMMAND, xm6, mut out)
+    r.status
+}
+
+test "hot wire gate and encoder allocate zero heap memory" {
+    assert hot_gate_check() == WIRE_OK
+}
+
+test "refresh read planner matches all five profiles and short-buffer retry" {
+    let out: [u8; 64] = [0; 64]
+    let xm6 = profile_spec(PROFILE_WH1000XM6)
+    let r_short = plan_refresh_reads(xm6, mut out[0..4])
+    assert r_short.status == WIRE_ERR_BUFFER_TOO_SMALL && r_short.required == 38
+
+    let r_xm6 = plan_refresh_reads(xm6, mut out[0..64])
+    assert r_xm6.status == WIRE_OK && r_xm6.written == 38 && out[0] == 9
+    // First read: Firmware [0x04, 0x02], matchSubType=1
+    assert out[1] == 2 && out[2] == 1 && out[3] == 0x04 && out[4] == 0x02
+
+    let r_wf = plan_refresh_reads(profile_spec(PROFILE_WF1000XM5), mut out[0..64])
+    assert r_wf.status == WIRE_OK && out[0] == 9
+
+    let r_ult = plan_refresh_reads(profile_spec(PROFILE_ULT_WEAR), mut out[0..64])
+    assert r_ult.status == WIRE_OK && out[0] == 6
+
+    let r_disc = plan_refresh_reads(profile_spec(PROFILE_DISCOVERY), mut out[0..64])
+    assert r_disc.status == WIRE_OK && out[0] == 1
+}
+
+test "live EQ capability validator enforces profile subtype, counts, uniqueness, presets, and exact length" {
+    let xm6 = profile_spec(PROFILE_WH1000XM6)
+    let xm5 = profile_spec(PROFILE_WH1000XM5)
+    let ult = profile_spec(PROFILE_ULT_WEAR)
+
+    // Valid XM6 table
+    assert validate_eq_capability([0x51, 0x04, 10, 13, 2, 0x00, 0, 0x30, 0], xm6)
+    // Wrong subtype, duplicate preset, out-of-profile preset 0x10, trailing byte, named preset on XM6
+    assert !validate_eq_capability([0x51, 0xFF, 10, 13, 1, 0x30, 0], xm6)
+    assert !validate_eq_capability([0x51, 0x04, 10, 13, 2, 0x30, 0, 0x30, 0], xm6)
+    assert !validate_eq_capability([0x51, 0x04, 10, 13, 2, 0x30, 0, 0x10, 0], xm6)
+    assert !validate_eq_capability([0x51, 0x04, 10, 13, 1, 0x30, 0, 0x00], xm6)
+    assert !validate_eq_capability([0x51, 0x04, 10, 13, 1, 0x30, 1, 65], xm6)
+
+    // Valid XM5 table with named preset & rejected subtype 0x03
+    assert validate_eq_capability([0x51, 0x00, 6, 21, 1, 0x10, 2, 69, 81], xm5)
+    assert !validate_eq_capability([0x51, 0x03, 6, 21, 1, 0x10, 0], xm5)
+
+    // Valid ULT WEAR table & rejected duplicate/out-of-profile/truncated
+    assert validate_eq_capability([0x51, 0x03, 6, 21, 10, 2, 0x00, 0, 0x10, 0], ult)
+    assert !validate_eq_capability([0x51, 0x03, 6, 21, 10, 2, 0x10, 0, 0x10, 0], ult)
+    assert !validate_eq_capability([0x51, 0x03, 6, 21, 10, 1, 0x30, 0], ult)
+    assert !validate_eq_capability([0x51], ult)
+}
+
+test "model name, firmware, EQ frequencies, preset command, and DSEE command builders/decoders (A6-S2-08)" {
+    let model = parse_model_name_span([0x05, 0x01, 3, 88, 77, 54])
+    assert model.valid == 1 && model.offset == 3 && model.length == 3
+    assert parse_model_name_span([0x05, 0x01, 3, 88, 77]).valid == 0
+    assert parse_model_name_span([0x05, 0x01, 1, 0x01]).valid == 0
+
+    let fw = parse_firmware_span([0x05, 0x02, 5, 51, 46, 49, 46, 53])
+    assert fw.valid == 1 && fw.offset == 3 && fw.length == 5
+    assert parse_firmware_span([0x05, 0x02, 0]).valid == 0
+
+    let freqs_out: [i32; 4] = [0; 4]
+    let freq_body: [u8; 9] = [0x5B, 0x00, 2, 0x01, 0x00, 0x1F, 0x01, 0x3E, 0x80]
+    let rf_short = parse_eq_frequencies(freq_body, mut freqs_out[0..1])
+    assert rf_short.status == WIRE_ERR_BUFFER_TOO_SMALL && rf_short.required == 2
+    let rf_ok = parse_eq_frequencies(freq_body, mut freqs_out[0..4])
+    assert rf_ok.status == WIRE_OK && rf_ok.written == 2 && freqs_out[0] == 31 && freqs_out[1] == 16000
+    assert parse_eq_frequencies([0x5B, 0x00, 2, 0x01, 0x00], mut freqs_out[0..4]).status == WIRE_ERR_MALFORMED_COMMAND
+
+    let cmd_out: [u8; 8] = [0; 8]
+    let rp = build_eq_preset_command(0x30, mut cmd_out[0..8])
+    assert rp.status == WIRE_OK && rp.written == 4 && cmd_out[0] == 0x58 && cmd_out[1] == 0x00 && cmd_out[2] == 0x30 && cmd_out[3] == 0x00
+
+    let rd1 = build_dsee_command(1, mut cmd_out[0..8])
+    assert rd1.status == WIRE_OK && rd1.written == 3 && cmd_out[0] == 0xE8 && cmd_out[1] == 0x01 && cmd_out[2] == 1
+    let rd0 = build_dsee_command(0, mut cmd_out[0..8])
+    assert rd0.status == WIRE_OK && rd0.written == 3 && cmd_out[2] == 0
+}
+
+test "stream_advance_and_eq_capability_parsing" {
+    // 1. Frame containing reserved bytes (0x3E, 0x3C, 0x3D) round-trips via stream_advance
+    let raw_body: [u8; 4] = [0x5B, 0x00, 0x3E, 0x3D]
+    let framed: [u8; 32] = [0; 32]
+    let fr = frame_into(KIND_COMMAND, 1, raw_body, mut framed[0..32])
+    assert fr.status == WIRE_OK
+    let scratch: [u8; 64] = [0; 64]
+    // Split mid-escape across two chunks
+    let mid = fr.written / 2
+    let s1 = stream_advance(framed[0..mid], 0, 0, 0, 0, 0, 0, mut scratch[0..64])
+    assert s1.frame_ready == 0 && s1.in_frame == 1 && s1.current_is_corrupt == 0 && s1.starts_seen == 1
+    let s2 = stream_advance(
+        framed[mid..fr.written],
+        s1.in_frame, s1.pending_escape, s1.current_is_corrupt, s1.buf_len,
+        s1.dropped_frames, s1.starts_seen, mut scratch[0..64]
+    )
+    assert s2.frame_ready == 1 && s2.data_type == KIND_COMMAND && s2.sequence == 1 && s2.body_len == 4
+    assert scratch[6] == 0x5B && scratch[7] == 0x00 && scratch[8] == 0x3E && scratch[9] == 0x3D
+
+    // 2. Split corrupt escape (`3E 3D 2F`) immediately sets current_is_corrupt == 1 before trailing 3C
+    let bad_esc: [u8; 3] = [0x3E, 0x3D, 0x2F]
+    let sc = stream_advance(bad_esc, 0, 0, 0, 0, 0, 0, mut scratch[0..64])
+    assert sc.frame_ready == 0 && sc.in_frame == 1 && sc.current_is_corrupt == 1 && sc.dropped_frames == 0
+    let sc_end = stream_advance([0x3C], sc.in_frame, sc.pending_escape, sc.current_is_corrupt, sc.buf_len, sc.dropped_frames, sc.starts_seen, mut scratch[0..64])
+    assert sc_end.frame_ready == 0 && sc_end.in_frame == 0 && sc_end.current_is_corrupt == 0 && sc_end.dropped_frames == 1
+
+    // 3. General EQ capability decoding (XM6 unnamed, Clear Bass named, ULT subtype 03, duplicates rejected, short-buffer retry)
+    let triples: [i32; 12] = [0; 12]
+    let xm6_cap: [u8; 9] = [0x51, 0x04, 10, 13, 2, 0x00, 0, 0x30, 0]
+    let c_short = parse_eq_capability(xm6_cap, EQ_LAYOUT_TEN_BAND, mut triples[0..3])
+    assert c_short.status == WIRE_ERR_BUFFER_TOO_SMALL && c_short.entries_required == 6 && triples[0] == 0
+    let c_ok = parse_eq_capability(xm6_cap, EQ_LAYOUT_TEN_BAND, mut triples[0..12])
+    assert c_ok.status == WIRE_OK && c_ok.band_count == 10 && c_ok.level_steps == 13 && c_ok.preset_count == 2
+    assert triples[0] == 0x00 && triples[1] == 7 && triples[2] == 0
+    assert triples[3] == 0x30 && triples[4] == 9 && triples[5] == 0
+
+    let ult_cap: [u8; 10] = [0x51, 0x03, 6, 21, 10, 2, 0x00, 0, 0xA0, 0]
+    let cu = parse_eq_capability(ult_cap, EQ_LAYOUT_ULT_SIX, mut triples[0..12])
+    assert cu.status == WIRE_OK && cu.band_count == 6 && cu.level_steps == 21 && cu.preset_count == 2
+    // Non-ULT layout rejects subtype 0x03; duplicate preset rejected
+    assert parse_eq_capability(ult_cap, EQ_LAYOUT_NONE, mut triples[0..12]).status == WIRE_ERR_MALFORMED_COMMAND
+    let dup_cap: [u8; 9] = [0x51, 0x04, 10, 13, 2, 0x30, 0, 0x30, 0]
+    assert parse_eq_capability(dup_cap, EQ_LAYOUT_TEN_BAND, mut triples[0..12]).status == WIRE_ERR_MALFORMED_COMMAND
+
+    // 4. XM6 noise decoder distinguishes legitimate adaptive settings from malformed FF FF / out-of-range adaptive bytes (A12-S2-01)
+    let adapt_ok: [u8; 9] = [0x67, 0x19, 0x01, 0x01, 0x01, 0x00, 15, 0x01, 0x02]
+    let d_adapt = parse_noise(adapt_ok, 0x19)
+    assert d_adapt.valid == 1 && d_adapt.reproducible == 0 && d_adapt.auto_ambient == 1 && d_adapt.sensitivity == 2
+    let adapt_bad1: [u8; 9] = [0x69, 0x19, 0x01, 0x01, 0x01, 0x00, 15, 0xFF, 0xFF]
+    let adapt_bad2: [u8; 9] = [0x69, 0x19, 0x01, 0x01, 0x01, 0x00, 15, 0x02, 0x00]
+    let adapt_bad3: [u8; 9] = [0x69, 0x19, 0x01, 0x01, 0x01, 0x00, 15, 0x00, 0x03]
+    assert parse_noise(adapt_bad1, 0x19).valid == 0
+    assert parse_noise(adapt_bad2, 0x19).valid == 0
+    assert parse_noise(adapt_bad3, 0x19).valid == 0
+}
+
+test "live WH-1000XM6 59 04 unsolicited EQ notification parses strictly for 10-band XM6 only" {
+    // Captured live from WH-1000XM6 firmware 3.1.5 after 58 00 30 00 (Heavy) and 58 00 A0 0A ... (Manual).
+    let notify_heavy: [u8; 14] = [0x59, 0x04, 0x30, 0x0A, 0x0A, 0x0A, 0x05, 0x05, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06]
+    let notify_manual: [u8; 14] = [0x59, 0x04, 0xA0, 0x0A, 0x0C, 0x0C, 0x0C, 0x03, 0x03, 0x06, 0x08, 0x08, 0x07, 0x08]
+
+    let d1 = parse_eq_setting(notify_heavy, 6, EQ_LAYOUT_TEN_BAND)
+    assert d1.valid == 1 && d1.preset == 0x30 && d1.band_count == 10
+    assert d1.b0 == 4 && d1.b1 == 4 && d1.b2 == -1 && d1.b3 == -1 && d1.b4 == 0
+
+    let d2 = parse_eq_setting(notify_manual, 6, EQ_LAYOUT_NONE)
+    assert d2.valid == 1 && d2.preset == 0xA0 && d2.band_count == 10
+    assert d2.b0 == 6 && d2.b3 == -3 && d2.b5 == 0 && d2.b6 == 2 && d2.b8 == 1 && d2.b9 == 2
+
+    // Negative controls: 57 04 reply, wrong center, Clear Bass layout, ULT layout, wrong band count, and out-of-range gain must reject.
+    let bad_reply_57: [u8; 14] = [0x57, 0x04, 0x30, 0x0A, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06]
+    assert parse_eq_setting(bad_reply_57, 6, EQ_LAYOUT_TEN_BAND).valid == 0
+    assert parse_eq_setting(bad_reply_57, 6, EQ_LAYOUT_NONE).valid == 0
+    assert parse_eq_setting(notify_heavy, 10, EQ_LAYOUT_NONE).valid == 0
+    assert parse_eq_setting(notify_heavy, 6, EQ_LAYOUT_CLEAR_BASS_SIX).valid == 0
+    assert parse_eq_setting(notify_heavy, 10, EQ_LAYOUT_ULT_SIX).valid == 0
+    let bad_six_band: [u8; 10] = [0x59, 0x04, 0x00, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06]
+    assert parse_eq_setting(bad_six_band, 6, EQ_LAYOUT_NONE).valid == 0
+    assert parse_eq_setting(bad_six_band, 6, EQ_LAYOUT_CLEAR_BASS_SIX).valid == 0
+    let bad_gain: [u8; 14] = [0x59, 0x04, 0x30, 0x0A, 0x0D, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06]
+    assert parse_eq_setting(bad_gain, 6, EQ_LAYOUT_TEN_BAND).valid == 0
+    // Out-of-profile preset (e.g. 0x16 Clear Bass preset) must reject under BOTH ten-band and unspecified layouts (A-S5-59).
+    let bad_preset: [u8; 14] = [0x59, 0x04, 0x16, 0x0A, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06]
+    assert parse_eq_setting(bad_preset, 6, EQ_LAYOUT_TEN_BAND).valid == 0
+    assert parse_eq_setting(bad_preset, 6, EQ_LAYOUT_NONE).valid == 0
+}

@@ -70,9 +70,27 @@ enum Startup {
             guard let preferences else { return false }
             return try? savedWarning(in: preferences, domain: domain)
         }
-        guard let saved = onDisk() else { return false }
-        let classic = saved || classicPending()
+        let saved = onDisk()
+        let classicPendingFlag = classicPending()
         let crema = marker.pending
+        let swiftClean = (saved == false) && !classicPendingFlag && !crema
+        let policy = BloodScenesBridge.planStartupRecovery(
+            prefsReadable: saved != nil,
+            prefsFlag: saved == true,
+            defaultsPending: classicPendingFlag,
+            filePending: crema
+        )
+        switch policy {
+        case .failClosed: return false
+        case .clean:
+            // Independent Swift safety backstop: never let a defective `.clean` Blood decision
+            // bypass unreadable preferences or any pending recovery marker (A-S3-15).
+            guard swiftClean else { return false }
+            return true
+        case .confirmRecovery: break
+        }
+        guard let saved else { return false }
+        let classic = saved || classicPendingFlag
         guard classic || crema else { return true }
         guard confirm() else { return false }
         if crema {
@@ -90,36 +108,70 @@ enum Startup {
     }
 
     static func begin() -> Bool {
-        guard Bundle.main.bundleIdentifier == bundleID else { return false }
-        let other = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .first { $0.processIdentifier != getpid() && !$0.isTerminated }
-        if let other {
-            other.activate()
-            return false
+        // Explicitly initialize NSApplication.shared before live recovery can present modal alerts (A-S5-37).
+        let app = NSApplication.shared
+        return begin(
+            bundleIdentifier: Bundle.main.bundleIdentifier,
+            hasOtherRunningInstance: {
+                let other = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                    .first { $0.processIdentifier != getpid() && !$0.isTerminated }
+                if let other {
+                    other.activate()
+                    return true
+                }
+                return false
+            },
+            supportDirectory: URL.applicationSupportDirectory,
+            preferencesDirectory: URL.libraryDirectory.appending(path: "Preferences", directoryHint: .isDirectory),
+            defaults: .standard,
+            recoveryDomain: bundleID,
+            presentConfirmAlert: {
+                let alert = NSAlert()
+                alert.messageText = "Quick Listen was interrupted"
+                alert.informativeText = "Check your headphones’ noise control before Muffle reconnects."
+                alert.addButton(withTitle: "Quit")
+                alert.addButton(withTitle: "I’ve checked")
+                app.activate(ignoringOtherApps: true)
+                return alert.runModal() == .alertSecondButtonReturn
+            },
+            presentErrorAlert: {
+                let alert = NSAlert()
+                alert.messageText = "Muffle couldn’t clear the recovery reminder."
+                alert.informativeText = "Check for another running copy and verify access to Preferences and Application Support."
+                alert.addButton(withTitle: "Quit")
+                app.activate(ignoringOtherApps: true)
+                alert.runModal()
+            }
+        )
+    }
+
+    package static func begin(
+        bundleIdentifier: String?,
+        hasOtherRunningInstance: () -> Bool = { false },
+        supportDirectory: URL,
+        preferencesDirectory: URL,
+        defaults: UserDefaults,
+        recoveryDomain: String = Startup.bundleID,
+        retainLock: Bool = true,
+        presentConfirmAlert: () -> Bool,
+        presentErrorAlert: () -> Void
+    ) -> Bool {
+        _ = NSApplication.shared
+        guard bundleIdentifier == bundleID else { return false }
+        if hasOtherRunningInstance() { return false }
+        guard let lock = acquire(in: supportDirectory) else { return false }
+        if retainLock {
+            instance = lock
         }
-        let support = URL.applicationSupportDirectory
-        guard let lock = acquire(in: support) else { return false }
-        instance = lock
-        let file = support.appending(path: folder, directoryHint: .isDirectory).appending(path: "QuickListen.v1")
+        let file = supportDirectory.appending(path: folder, directoryHint: .isDirectory).appending(path: "QuickListen.v1")
         var cancelled = false
-        let preferences = URL.libraryDirectory.appending(path: "Preferences", directoryHint: .isDirectory)
-        let ready = recover(defaults: .standard, domain: bundleID, file: file, preferences: preferences) {
-            let alert = NSAlert()
-            alert.messageText = "Quick Listen was interrupted"
-            alert.informativeText = "Check your headphones’ noise control before Muffle reconnects."
-            alert.addButton(withTitle: "Quit")
-            alert.addButton(withTitle: "I’ve checked")
-            NSApp.activate()
-            cancelled = alert.runModal() != .alertSecondButtonReturn
-            return !cancelled
+        let ready = recover(defaults: defaults, domain: recoveryDomain, file: file, preferences: preferencesDirectory) {
+            let confirmed = presentConfirmAlert()
+            cancelled = !confirmed
+            return confirmed
         }
         if !ready && !cancelled {
-            let alert = NSAlert()
-            alert.messageText = "Muffle couldn’t clear the recovery reminder."
-            alert.informativeText = "Check for another running copy and verify access to Preferences and Application Support."
-            alert.addButton(withTitle: "Quit")
-            NSApp.activate()
-            alert.runModal()
+            presentErrorAlert()
         }
         return ready
     }

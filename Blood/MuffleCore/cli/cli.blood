@@ -1,0 +1,989 @@
+namespace muffle_core.cli
+
+// Pure Blood muffle CLI argument parser and output formatter (strict v0.3.0 parity:
+// status, probe, noise, eq preset, eq bands, dsee, help; zero --json or sample mode added).
+
+pub const CLI_INVALID: u8 = 0
+pub const CLI_HELP: u8 = 1
+pub const CLI_STATUS: u8 = 2
+pub const CLI_PROBE: u8 = 3
+pub const CLI_NOISE: u8 = 4
+pub const CLI_EQ_PRESET: u8 = 5
+pub const CLI_EQ_BANDS: u8 = 6
+pub const CLI_DSEE: u8 = 7
+
+// CLI execution plan action kinds
+pub const CLI_PLAN_INVALID: u8 = 0
+pub const CLI_PLAN_STATUS: u8 = 1
+pub const CLI_PLAN_PROBE: u8 = 2
+pub const CLI_PLAN_SET_NOISE: u8 = 3
+pub const CLI_PLAN_SET_PRESET: u8 = 4
+pub const CLI_PLAN_SET_BANDS: u8 = 5
+pub const CLI_PLAN_SET_DSEE: u8 = 6
+pub const CLI_PLAN_ERR_UNKNOWN_PRESET: u8 = 7
+pub const CLI_PLAN_ERR_INVALID_BANDS: u8 = 8
+pub const CLI_PLAN_ERR_UNSUPPORTED: u8 = 9
+pub const CLI_PLAN_ERR_PRESET_REFUSED: u8 = 10
+pub const CLI_PLAN_ERR_UNVERIFIED_NOISE: u8 = 11
+
+// CLI outcome classifications for exit-code decisions (A8-S2-08)
+pub const CLI_OUTCOME_OK: u8 = 0
+pub const CLI_OUTCOME_HELP: u8 = 1
+pub const CLI_OUTCOME_RUNTIME_ERROR: u8 = 2
+pub const CLI_OUTCOME_REFUSED: u8 = 3
+pub const CLI_OUTCOME_USAGE_ERROR: u8 = 4
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CliExecutionPlan {
+    pub action_kind: u8,
+    pub noise_mode: u8,
+    pub noise_voice: u8,
+    pub noise_level: u8,
+    pub preset_code: u8,
+    pub dsee_enabled: u8,
+    pub band_count: u8,
+    pub pad0: u8,
+    pub b0: i8, pub b1: i8, pub b2: i8, pub b3: i8, pub b4: i8,
+    pub b5: i8, pub b6: i8, pub b7: i8, pub b8: i8, pub b9: i8,
+    pub pad1: u8, pub pad2: u8,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CliCommand {
+    pub kind: u8,
+    pub is_read_only: u8,     // 1 for help/status/probe (zero setter auth); 0 for noise/eq/dsee
+    pub noise_mode: u8,       // 0=off, 1=nc, 2=ambient
+    pub has_level: u8,
+    pub level: u8,            // 1..=20
+    pub focus_on_voice: u8,
+    pub dsee_enabled: u8,
+    pub band_count: u8,       // 6 or 10
+    pub b0: i8, pub b1: i8, pub b2: i8, pub b3: i8, pub b4: i8,
+    pub b5: i8, pub b6: i8, pub b7: i8, pub b8: i8, pub b9: i8,
+    pub pad0: u8, pub pad1: u8,
+}
+
+fn empty_cmd(kind: u8, read_only: u8) -> CliCommand {
+    CliCommand {
+        kind: kind,
+        is_read_only: read_only,
+        noise_mode: 0,
+        has_level: 0,
+        level: 0,
+        focus_on_voice: 0,
+        dsee_enabled: 0,
+        band_count: 0,
+        b0: 0, b1: 0, b2: 0, b3: 0, b4: 0,
+        b5: 0, b6: 0, b7: 0, b8: 0, b9: 0,
+        pad0: 0, pad1: 0,
+    }
+}
+
+fn parse_i8_range(tok: str, lo: i64, hi: i64) -> Option<i8> {
+    let n = tok.len()
+    if n == 0 {
+        return .None
+    }
+    let idx: u64 = 0
+    let neg = false
+    let first = tok.byte(0)
+    if first == 45 { // '-'
+        neg = true
+        idx = 1
+    } else if first == 43 { // '+' (matches Swift Int("+5") parity)
+        idx = 1
+    }
+    if idx >= n {
+        return .None
+    }
+    let acc: i64 = 0
+    while idx < n {
+        let ch = tok.byte(idx)
+        if ch < 48 || ch > 57 {
+            return .None
+        }
+        // Saturate above 1000 so arbitrarily long zero-padded values ("0000000000000005") parse
+        // cleanly while oversized numbers still reject against [lo, hi] with zero overflow.
+        if acc <= 1000 {
+            acc = acc * 10 + (ch - 48).to_i64()
+        }
+        idx += 1
+    }
+    let val = if neg { -acc } else { acc }
+    if val < lo || val > hi {
+        return .None
+    }
+    .Some(val.to_i8())
+}
+
+/// Parses NUL-separated CLI arguments (excluding argv[0]).
+pub fn parse_nul_args(raw: [u8]) -> CliCommand {
+    let invalid = empty_cmd(CLI_INVALID, 1)
+    let args: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] == 0 {
+            let s = try { std.text.from_utf8_slice(raw[start..i])? } catch {
+                std.Malformed { .. } => return invalid,
+            }
+            args.push(move s)
+            start = i + 1
+        }
+    }
+    if start < raw.len() {
+        let s = try { std.text.from_utf8_slice(raw[start..raw.len()])? } catch {
+            std.Malformed { .. } => return invalid,
+        }
+        args.push(move s)
+    }
+    if args.is_empty() {
+        return invalid
+    }
+    let cmd = args[0]
+    if cmd == "help" || cmd == "-h" || cmd == "--help" {
+        return empty_cmd(CLI_HELP, 1)
+    }
+    if cmd == "status" && args.len() == 1 {
+        return empty_cmd(CLI_STATUS, 1)
+    }
+    if cmd == "probe" && args.len() == 1 {
+        return empty_cmd(CLI_PROBE, 1)
+    }
+    if cmd == "noise" && args.len() >= 2 {
+        let sub = args[1]
+        if sub == "off" && args.len() == 2 {
+            return CliCommand { kind: CLI_NOISE, is_read_only: 0, noise_mode: 0, ..invalid }
+        }
+        if sub == "nc" && args.len() == 2 {
+            return CliCommand { kind: CLI_NOISE, is_read_only: 0, noise_mode: 1, ..invalid }
+        }
+        if sub == "ambient" {
+            let has_level: u8 = 0
+            let level: u8 = 0
+            let voice: u8 = 0
+            for idx in 2..args.len() {
+                let w = args[idx]
+                if w == "voice" && voice == 0 {
+                    voice = 1
+                } else if has_level == 0 {
+                    if parse_i8_range(w, 1, 20) is .Some(v) {
+                        has_level = 1
+                        level = v.to_u8()
+                    } else {
+                        return invalid
+                    }
+                } else {
+                    return invalid
+                }
+            }
+            return CliCommand {
+                kind: CLI_NOISE,
+                is_read_only: 0,
+                noise_mode: 2,
+                has_level: has_level,
+                level: level,
+                focus_on_voice: voice,
+                ..invalid
+            }
+        }
+        return invalid
+    }
+    if cmd == "eq" && args.len() >= 3 {
+        let sub = args[1]
+        if sub == "preset" {
+            return empty_cmd(CLI_EQ_PRESET, 0)
+        }
+        if sub == "bands" {
+            let count = args.len() - 2
+            if count != 6 && count != 10 {
+                return invalid
+            }
+            let vals: [i8; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            for j in 0..count {
+                if parse_i8_range(args[2 + j], -10, 10) is .Some(v) {
+                    vals[j] = v
+                } else {
+                    return invalid
+                }
+            }
+            return CliCommand {
+                kind: CLI_EQ_BANDS,
+                is_read_only: 0,
+                band_count: count.to_u8(),
+                b0: vals[0], b1: vals[1], b2: vals[2], b3: vals[3], b4: vals[4],
+                b5: vals[5], b6: vals[6], b7: vals[7], b8: vals[8], b9: vals[9],
+                ..invalid
+            }
+        }
+        return invalid
+    }
+    if cmd == "dsee" && args.len() == 2 {
+        if args[1] == "on" {
+            return CliCommand { kind: CLI_DSEE, is_read_only: 0, dsee_enabled: 1, ..invalid }
+        }
+        if args[1] == "off" {
+            return CliCommand { kind: CLI_DSEE, is_read_only: 0, dsee_enabled: 0, ..invalid }
+        }
+    }
+    invalid
+}
+
+fn copy_str(src: str, mut out: [u8], pos: u64) -> u64 {
+    let n = src.len()
+    for i in 0..n {
+        out[pos + i] = src.byte(i)
+    }
+    pos + n
+}
+
+fn copy_slice(src: [u8], mut out: [u8], pos: u64) -> u64 {
+    let n = src.len()
+    for i in 0..n {
+        out[pos + i] = src[i]
+    }
+    pos + n
+}
+
+fn u64_digits(v: u64) -> u64 {
+    if v < 10 { return 1 }
+    let x = v
+    let d: u64 = 0
+    while x > 0 {
+        x = x / 10
+        d += 1
+    }
+    d
+}
+
+fn append_u64_dec(v: u64, mut out: [u8], pos: u64) -> u64 {
+    let d = u64_digits(v)
+    let x = v
+    let idx = pos + d
+    if x == 0 {
+        out[pos] = 48
+        return pos + 1
+    }
+    while x > 0 {
+        idx -= 1
+        out[idx] = (48 + (x % 10)).to_u8()
+        x = x / 10
+    }
+    pos + d
+}
+
+fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 55 + n }
+}
+
+fn clear_bass_label(idx: u64) -> str {
+    if idx == 0 { return "Bass" }
+    if idx == 1 { return "400" }
+    if idx == 2 { return "1k" }
+    if idx == 3 { return "2.5k" }
+    if idx == 4 { return "6.3k" }
+    if idx == 5 { return "16k" }
+    ""
+}
+
+fn battery_piece_len(pct: u8, chg: u8) -> u64 {
+    u64_digits(pct.to_u64()) + 1 + (if chg != 0 { 11 } else { 0 })
+}
+
+fn append_battery_piece(pct: u8, chg: u8, mut out: [u8], pos: u64) -> u64 {
+    let p = append_u64_dec(pct.to_u64(), mut out, pos)
+    out[p] = 37 // '%'
+    p += 1
+    if chg != 0 {
+        p = copy_str(" (charging)", mut out, p)
+    }
+    p
+}
+
+/// Formats CLI model header: `<name>` or `<name> (untested with Muffle)`.
+pub fn format_header(name: [u8], is_verified: u8, mut out: [u8]) -> muffle_core.wire.WireResult {
+    let suffix = " (untested with Muffle)"
+    let needed = name.len() + (if is_verified != 0 { 0 } else { suffix.len() })
+    if out.len() < needed {
+        return muffle_core.wire.err_result(8, 0, needed)
+    }
+    let pos = copy_slice(name, mut out, 0)
+    if is_verified == 0 {
+        pos = copy_str(suffix, mut out, pos)
+    }
+    muffle_core.wire.ok_result(pos, needed)
+}
+
+/// Formats CLI battery line (single headset or L/R/case earbuds).
+pub fn format_battery_line(
+    has_single: u8, single_pct: u8, single_chg: u8,
+    has_l: u8, l_pct: u8, l_chg: u8,
+    has_r: u8, r_pct: u8, r_chg: u8,
+    has_c: u8, c_pct: u8, c_chg: u8,
+    mut out: [u8]
+) -> muffle_core.wire.WireResult {
+    let prefix = "  battery        "
+    if has_single != 0 {
+        let needed = prefix.len() + battery_piece_len(single_pct, single_chg)
+        if out.len() < needed {
+            return muffle_core.wire.err_result(8, 0, needed)
+        }
+        let p = copy_str(prefix, mut out, 0)
+        p = append_battery_piece(single_pct, single_chg, mut out, p)
+        return muffle_core.wire.ok_result(p, needed)
+    }
+    let parts: u64 = 0
+    let body_len: u64 = 0
+    if has_l != 0 {
+        body_len += 2 + battery_piece_len(l_pct, l_chg)
+        parts += 1
+    }
+    if has_r != 0 {
+        if parts > 0 { body_len += 2 }
+        body_len += 2 + battery_piece_len(r_pct, r_chg)
+        parts += 1
+    }
+    if has_c != 0 {
+        if parts > 0 { body_len += 2 }
+        body_len += 5 + battery_piece_len(c_pct, c_chg)
+        parts += 1
+    }
+    let needed = prefix.len() + body_len
+    if out.len() < needed {
+        return muffle_core.wire.err_result(8, 0, needed)
+    }
+    let p = copy_str(prefix, mut out, 0)
+    let wrote: u64 = 0
+    if has_l != 0 {
+        p = copy_str("L ", mut out, p)
+        p = append_battery_piece(l_pct, l_chg, mut out, p)
+        wrote += 1
+    }
+    if has_r != 0 {
+        if wrote > 0 { p = copy_str(", ", mut out, p) }
+        p = copy_str("R ", mut out, p)
+        p = append_battery_piece(r_pct, r_chg, mut out, p)
+        wrote += 1
+    }
+    if has_c != 0 {
+        if wrote > 0 { p = copy_str(", ", mut out, p) }
+        p = copy_str("case ", mut out, p)
+        p = append_battery_piece(c_pct, c_chg, mut out, p)
+    }
+    muffle_core.wire.ok_result(p, needed)
+}
+
+/// Formats labeled status lines: 0=codec, 1=firmware, 2=noise control.
+pub fn format_labeled_line(kind: u8, value: [u8], mut out: [u8]) -> muffle_core.wire.WireResult {
+    let prefix = if kind == 0 {
+        "  codec          "
+    } else if kind == 1 {
+        "  firmware       "
+    } else if kind == 2 {
+        "  noise control  "
+    } else {
+        return muffle_core.wire.err_result(4, kind, 0)
+    }
+    let needed = prefix.len() + value.len()
+    if out.len() < needed {
+        return muffle_core.wire.err_result(8, 0, needed)
+    }
+    let p = copy_str(prefix, mut out, 0)
+    p = copy_slice(value, mut out, p)
+    muffle_core.wire.ok_result(p, needed)
+}
+
+fn band_label_len(idx: u64, has_clear_bass: u8, freqs: [i32]) -> u64 {
+    if has_clear_bass != 0 {
+        let lbl = clear_bass_label(idx)
+        if !lbl.is_empty() { return lbl.len() }
+        return u64_digits(idx + 1)
+    }
+    if idx < freqs.len() {
+        let hz = freqs[idx].to_i64()
+        if hz >= 1000 {
+            return u64_digits((hz / 1000).to_u64()) + 1
+        }
+        if hz >= 0 {
+            return u64_digits(hz.to_u64())
+        }
+        return 1 + u64_digits((0 - hz).to_u64())
+    }
+    u64_digits(idx + 1)
+}
+
+fn append_band_label(idx: u64, has_clear_bass: u8, freqs: [i32], mut out: [u8], pos: u64) -> u64 {
+    if has_clear_bass != 0 {
+        let lbl = clear_bass_label(idx)
+        if !lbl.is_empty() { return copy_str(lbl, mut out, pos) }
+        return append_u64_dec(idx + 1, mut out, pos)
+    }
+    if idx < freqs.len() {
+        let hz = freqs[idx].to_i64()
+        if hz >= 1000 {
+            let p = append_u64_dec((hz / 1000).to_u64(), mut out, pos)
+            out[p] = 107 // 'k'
+            return p + 1
+        }
+        if hz >= 0 {
+            return append_u64_dec(hz.to_u64(), mut out, pos)
+        }
+        out[pos] = 45 // '-'
+        return append_u64_dec((0 - hz).to_u64(), mut out, pos + 1)
+    }
+    append_u64_dec(idx + 1, mut out, pos)
+}
+
+/// Formats complete CLI equalizer line: `  equalizer      <preset>  <label>:<+/-val> ...`.
+pub fn format_eq_line(
+    preset_name: [u8],
+    has_clear_bass: u8,
+    freqs: [i32],
+    bands: [i32],
+    mut out: [u8]
+) -> muffle_core.wire.WireResult {
+    let prefix = "  equalizer      "
+    let needed = prefix.len() + preset_name.len() + 2
+    for i in 0..bands.len() {
+        if i > 0 { needed += 1 }
+        needed += band_label_len(i, has_clear_bass, freqs) + 1
+        let v = bands[i].to_i64()
+        if v > 0 {
+            needed += 1 + u64_digits(v.to_u64())
+        } else if v < 0 {
+            needed += 1 + u64_digits((0 - v).to_u64())
+        } else {
+            needed += 1
+        }
+    }
+    if out.len() < needed {
+        return muffle_core.wire.err_result(8, 0, needed)
+    }
+    let p = copy_str(prefix, mut out, 0)
+    p = copy_slice(preset_name, mut out, p)
+    p = copy_str("  ", mut out, p)
+    for i in 0..bands.len() {
+        if i > 0 {
+            out[p] = 32 // ' '
+            p += 1
+        }
+        p = append_band_label(i, has_clear_bass, freqs, mut out, p)
+        out[p] = 58 // ':'
+        p += 1
+        let v = bands[i].to_i64()
+        if v > 0 {
+            out[p] = 43 // '+'
+            p += 1
+            p = append_u64_dec(v.to_u64(), mut out, p)
+        } else if v < 0 {
+            out[p] = 45 // '-'
+            p += 1
+            p = append_u64_dec((0 - v).to_u64(), mut out, p)
+        } else {
+            out[p] = 48 // '0'
+            p += 1
+        }
+    }
+    muffle_core.wire.ok_result(p, needed)
+}
+
+/// Formats raw bytes as space-separated uppercase hex ("0A 1B FF"). Pure & non-mutating.
+pub fn format_hex(bytes: [u8], mut out: [u8]) -> muffle_core.wire.WireResult {
+    if bytes.is_empty() {
+        return muffle_core.wire.ok_result(0, 0)
+    }
+    let needed = bytes.len() * 3 - 1
+    if out.len() < needed {
+        return muffle_core.wire.err_result(8, 0, needed)
+    }
+    let p: u64 = 0
+    for i in 0..bytes.len() {
+        if i > 0 {
+            out[p] = 32
+            p += 1
+        }
+        let b = bytes[i]
+        out[p] = hex_nibble(b >> 4)
+        out[p + 1] = hex_nibble(b & 0x0F)
+        p += 2
+    }
+    muffle_core.wire.ok_result(p, needed)
+}
+
+/// Formats the CLI noise-control description ("off", "noise cancelling", or
+/// "ambient sound, level N[, focus on voice]") into caller-owned buffer. Pure & non-mutating.
+pub fn format_noise_desc(mode: u8, level: u8, focus_on_voice: u8, mut out: [u8]) -> muffle_core.wire.WireResult {
+    if mode == 0 {
+        let s = "off"
+        if out.len() < s.len() { return muffle_core.wire.err_result(8, 0, s.len()) }
+        let n = copy_str(s, mut out, 0)
+        return muffle_core.wire.ok_result(n, n)
+    }
+    if mode == 1 {
+        let s = "noise cancelling"
+        if out.len() < s.len() { return muffle_core.wire.err_result(8, 0, s.len()) }
+        let n = copy_str(s, mut out, 0)
+        return muffle_core.wire.ok_result(n, n)
+    }
+    let prefix = "ambient sound, level "
+    let suffix = ", focus on voice"
+    let digits = u64_digits(level.to_u64())
+    let needed = prefix.len() + digits + (if focus_on_voice != 0 { suffix.len() } else { 0 })
+    if out.len() < needed {
+        return muffle_core.wire.err_result(8, 0, needed)
+    }
+    let pos = copy_str(prefix, mut out, 0)
+    pos = append_u64_dec(level.to_u64(), mut out, pos)
+    if focus_on_voice != 0 {
+        pos = copy_str(suffix, mut out, pos)
+    }
+    muffle_core.wire.ok_result(pos, needed)
+}
+
+/// Formats the CLI DSEE status line into caller-owned buffer. Pure & non-mutating.
+pub fn format_dsee_line(enabled: u8, mut out: [u8]) -> muffle_core.wire.WireResult {
+    let s = if enabled != 0 { "  DSEE Extreme   on" } else { "  DSEE Extreme   off" }
+    if out.len() < s.len() { return muffle_core.wire.err_result(8, 0, s.len()) }
+    let n = copy_str(s, mut out, 0)
+    muffle_core.wire.ok_result(n, n)
+}
+
+/// Formats the CLI Speak-to-Chat (read-only) status line into caller-owned buffer. Pure & non-mutating.
+pub fn format_speak_line(enabled: u8, mut out: [u8]) -> muffle_core.wire.WireResult {
+    let s = if enabled != 0 { "  Speak-to-Chat  on (read-only)" } else { "  Speak-to-Chat  off (read-only)" }
+    if out.len() < s.len() { return muffle_core.wire.err_result(8, 0, s.len()) }
+    let n = copy_str(s, mut out, 0)
+    muffle_core.wire.ok_result(n, n)
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn slice_eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower(a[i]) != ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+fn compose_latin_lower(base: u32, comb: u32) -> Option<u32> {
+    if comb == 0x0300 { // grave
+        if base == 0x61 { return .Some(0xE0) }
+        if base == 0x65 { return .Some(0xE8) }
+        if base == 0x69 { return .Some(0xEC) }
+        if base == 0x6F { return .Some(0xF2) }
+        if base == 0x75 { return .Some(0xF9) }
+    } else if comb == 0x0301 { // acute
+        if base == 0x61 { return .Some(0xE1) }
+        if base == 0x63 { return .Some(0x107) }
+        if base == 0x65 { return .Some(0xE9) }
+        if base == 0x69 { return .Some(0xED) }
+        if base == 0x6C { return .Some(0x13A) }
+        if base == 0x6E { return .Some(0x144) }
+        if base == 0x6F { return .Some(0xF3) }
+        if base == 0x72 { return .Some(0x155) }
+        if base == 0x73 { return .Some(0x15B) }
+        if base == 0x75 { return .Some(0xFA) }
+        if base == 0x79 { return .Some(0xFD) }
+        if base == 0x7A { return .Some(0x17A) }
+    } else if comb == 0x0302 { // circumflex
+        if base == 0x61 { return .Some(0xE2) }
+        if base == 0x63 { return .Some(0x109) }
+        if base == 0x65 { return .Some(0xEA) }
+        if base == 0x67 { return .Some(0x11D) }
+        if base == 0x68 { return .Some(0x125) }
+        if base == 0x69 { return .Some(0xEE) }
+        if base == 0x6A { return .Some(0x135) }
+        if base == 0x6F { return .Some(0xF4) }
+        if base == 0x73 { return .Some(0x15D) }
+        if base == 0x75 { return .Some(0xFB) }
+        if base == 0x77 { return .Some(0x175) }
+        if base == 0x79 { return .Some(0x177) }
+    } else if comb == 0x0303 { // tilde
+        if base == 0x61 { return .Some(0xE3) }
+        if base == 0x69 { return .Some(0x129) }
+        if base == 0x6E { return .Some(0xF1) }
+        if base == 0x6F { return .Some(0xF5) }
+        if base == 0x75 { return .Some(0x169) }
+    } else if comb == 0x0304 { // macron
+        if base == 0x61 { return .Some(0x101) }
+        if base == 0x65 { return .Some(0x113) }
+        if base == 0x69 { return .Some(0x12B) }
+        if base == 0x6F { return .Some(0x14D) }
+        if base == 0x75 { return .Some(0x16B) }
+    } else if comb == 0x0306 { // breve
+        if base == 0x61 { return .Some(0x103) }
+        if base == 0x65 { return .Some(0x115) }
+        if base == 0x67 { return .Some(0x11F) }
+        if base == 0x69 { return .Some(0x12D) }
+        if base == 0x6F { return .Some(0x14F) }
+        if base == 0x75 { return .Some(0x16D) }
+    } else if comb == 0x0307 { // dot above
+        if base == 0x63 { return .Some(0x10B) }
+        if base == 0x65 { return .Some(0x117) }
+        if base == 0x67 { return .Some(0x121) }
+        if base == 0x7A { return .Some(0x17C) }
+    } else if comb == 0x0308 { // diaeresis
+        if base == 0x61 { return .Some(0xE4) }
+        if base == 0x65 { return .Some(0xEB) }
+        if base == 0x69 { return .Some(0xEF) }
+        if base == 0x6F { return .Some(0xF6) }
+        if base == 0x75 { return .Some(0xFC) }
+        if base == 0x79 { return .Some(0xFF) }
+    } else if comb == 0x030A { // ring above (A + U+030A -> å, U + U+030A -> ů)
+        if base == 0x61 { return .Some(0xE5) }
+        if base == 0x75 { return .Some(0x16F) }
+    } else if comb == 0x030B { // double acute
+        if base == 0x6F { return .Some(0x151) }
+        if base == 0x75 { return .Some(0x171) }
+    } else if comb == 0x030C { // caron (J + U+030C -> ǰ, c/d/e/l/n/r/s/t/z/a/i/o/u)
+        if base == 0x61 { return .Some(0x1CE) }
+        if base == 0x63 { return .Some(0x10D) }
+        if base == 0x64 { return .Some(0x10F) }
+        if base == 0x65 { return .Some(0x11B) }
+        if base == 0x69 { return .Some(0x1D0) }
+        if base == 0x6A { return .Some(0x1F0) }
+        if base == 0x6C { return .Some(0x13E) }
+        if base == 0x6E { return .Some(0x148) }
+        if base == 0x6F { return .Some(0x1D2) }
+        if base == 0x72 { return .Some(0x159) }
+        if base == 0x73 { return .Some(0x161) }
+        if base == 0x74 { return .Some(0x165) }
+        if base == 0x75 { return .Some(0x1D4) }
+        if base == 0x7A { return .Some(0x17E) }
+    } else if comb == 0x0327 { // cedilla
+        if base == 0x63 { return .Some(0xE7) }
+        if base == 0x67 { return .Some(0x123) }
+        if base == 0x6B { return .Some(0x137) }
+        if base == 0x6C { return .Some(0x13C) }
+        if base == 0x6E { return .Some(0x146) }
+        if base == 0x72 { return .Some(0x157) }
+        if base == 0x73 { return .Some(0x15F) }
+        if base == 0x74 { return .Some(0x163) }
+    } else if comb == 0x0328 { // ogonek
+        if base == 0x61 { return .Some(0x105) }
+        if base == 0x65 { return .Some(0x119) }
+        if base == 0x69 { return .Some(0x12F) }
+        if base == 0x75 { return .Some(0x173) }
+    }
+    .None
+}
+
+/// Raw-ABI Unicode lowercasing + single-mark Latin-1/Latin-Extended-A canonical composition
+/// (A5-S2-08, A6-S2-06, A7-S2-10): applies `std.text.lower_char`, expands `U+0130 -> i + U+0307`,
+/// and folds single-mark Latin NFD sequences (grave, acute, circumflex, tilde, macron, breve,
+/// dot above, diaeresis, ring above, double acute, caron including `J + U+030C -> ǰ`, cedilla,
+/// ogonek) into lowercase NFC. For arbitrary multi-mark or non-Latin canonical equivalence,
+/// callers normalize after lowercasing (`lowercased().precomposedStringWithCanonicalMapping`)
+/// across the bridge (which `CLICommandGuard.resolvePreset` enforces).
+fn unicode_lower(s: str) -> str {
+    let scalars: Vec<u32> = []
+    for c in s.chars() {
+        let code: u32 = c
+        if code == 0x0130 {
+            scalars.push(0x0069)
+            scalars.push(0x0307)
+        } else {
+            let lc: u32 = std.text.lower_char(c)
+            if !scalars.is_empty() {
+                let prev = scalars[scalars.len() - 1]
+                if compose_latin_lower(prev, lc) is .Some(composed) {
+                    scalars[scalars.len() - 1] = composed
+                    continue
+                }
+            }
+            scalars.push(lc)
+        }
+    }
+    let out = std.text.with_capacity(s.len())
+    for i in 0..scalars.len() {
+        std.text.push_scalar(mut out, scalars[i])
+    }
+    out
+}
+
+fn slice_eq_unicode_ci(a: [u8], b: [u8]) -> bool {
+    let sa = try { std.text.from_utf8_slice(a)? } catch {
+        std.Malformed { .. } => return slice_eq_ascii_ci(a, b),
+    }
+    let sb = try { std.text.from_utf8_slice(b)? } catch {
+        std.Malformed { .. } => return slice_eq_ascii_ci(a, b),
+    }
+    unicode_lower(sa) == unicode_lower(sb)
+}
+
+/// Bounded hex parser matching Swift `UInt8(digits, radix: 16)` after stripping optional `0x`/`0X`
+/// (A5-S2-08, A6-S2-06): accepts optional `0x`/`0X`, optional `+`/`-` sign (`+30`, `0x+30`, `-0`,
+/// `0x-0`), and arbitrary leading zeros (`0x0030`, `0030`), while rejecting negative non-zero
+/// values (`-1`, `-30`), bare signs (`+`, `-`), non-hex digits, and values `> 255` without overflow.
+fn parse_hex_u8(bytes: [u8]) -> Option<u8> {
+    let start: u64 = 0
+    if bytes.len() >= 2 && bytes[0] == 48 && (bytes[1] == 120 || bytes[1] == 88) { // "0x" / "0X"
+        start = 2
+    }
+    if start >= bytes.len() {
+        return .None
+    }
+    let neg = false
+    if bytes[start] == 43 { // '+'
+        start += 1
+    } else if bytes[start] == 45 { // '-'
+        neg = true
+        start += 1
+    }
+    if start >= bytes.len() {
+        return .None
+    }
+    let acc: u32 = 0
+    for i in start..bytes.len() {
+        let ch = bytes[i]
+        let d: u32 = if ch >= 48 && ch <= 57 {
+            (ch - 48).to_u32()
+        } else if ch >= 65 && ch <= 70 {
+            (ch - 55).to_u32()
+        } else if ch >= 97 && ch <= 102 {
+            (ch - 87).to_u32()
+        } else {
+            return .None
+        }
+        if acc <= 255 {
+            acc = acc * 16 + d
+        }
+    }
+    if neg {
+        if acc == 0 { return .Some(0) }
+        return .None
+    }
+    if acc > 255 {
+        return .None
+    }
+    .Some(acc.to_u8())
+}
+
+/// Resolves a CLI preset text (case-insensitive Unicode advertised name or optional-0x hex code)
+/// against the headset's advertised presets (`preset_codes` + 2-byte big-endian length-prefixed
+/// `preset_names_packed` so embedded NUL bytes in preset names preserve exact 1-to-1 slots, A12-S2-03).
+/// Returns `0..255` on match, `-1` if unknown or malformed.
+pub fn resolve_preset(query: [u8], preset_codes: [u8], preset_names_packed: [u8]) -> i32 {
+    if query.is_empty() || preset_codes.is_empty() {
+        return -1
+    }
+    // 1. Verify exact 1-to-1 length-prefixed name table and match advertised preset name
+    let pos: u64 = 0
+    let matched_code: i32 = -1
+    for idx in 0..preset_codes.len() {
+        if pos + 2 > preset_names_packed.len() {
+            return -1
+        }
+        let name_len: u64 = (preset_names_packed[pos].to_u64() << 8) | preset_names_packed[pos + 1].to_u64()
+        pos += 2
+        if pos + name_len > preset_names_packed.len() {
+            return -1
+        }
+        if matched_code < 0 && slice_eq_unicode_ci(preset_names_packed[pos..pos + name_len], query) {
+            matched_code = preset_codes[idx].to_i32()
+        }
+        pos += name_len
+    }
+    if pos != preset_names_packed.len() {
+        return -1
+    }
+    if matched_code >= 0 {
+        return matched_code
+    }
+    // 2. Match hex code (with or without 0x prefix, including zero-padded representable values)
+    if parse_hex_u8(query) is .Some(code) {
+        for i in 0..preset_codes.len() {
+            if preset_codes[i] == code {
+                return code.to_i32()
+            }
+        }
+    }
+    -1
+}
+
+/// Pure Blood CLI target planner (A4-S2-09): resolves model-specific noise merging, preset checks,
+/// manual EQ band count & range checks, and DSEE capability checks.
+pub fn plan_cli_execution(
+    cmd: CliCommand,
+    spec: muffle_core.wire.ProfileSpec,
+    has_current_noise: u8,
+    cur_level: u8,
+    resolved_preset: i32
+) -> CliExecutionPlan {
+    let empty = CliExecutionPlan {
+        action_kind: CLI_PLAN_INVALID,
+        noise_mode: 0, noise_voice: 0, noise_level: 10,
+        preset_code: 0, dsee_enabled: 0, band_count: 0, pad0: 0,
+        b0: 0, b1: 0, b2: 0, b3: 0, b4: 0, b5: 0, b6: 0, b7: 0, b8: 0, b9: 0,
+        pad1: 0, pad2: 0,
+    }
+    if cmd.kind == CLI_STATUS {
+        return CliExecutionPlan { action_kind: CLI_PLAN_STATUS, ..empty }
+    }
+    if cmd.kind == CLI_PROBE {
+        return CliExecutionPlan { action_kind: CLI_PLAN_PROBE, ..empty }
+    }
+    if cmd.kind == CLI_NOISE {
+        if spec.noise_sub_type == 0 {
+            return CliExecutionPlan { action_kind: CLI_PLAN_ERR_UNSUPPORTED, ..empty }
+        }
+        let level: u8 = if cmd.has_level != 0 {
+            if cmd.level < 1 || cmd.level > 20 {
+                return CliExecutionPlan { action_kind: CLI_PLAN_INVALID, ..empty }
+            }
+            cmd.level
+        } else {
+            // Inheriting stored ambient level REQUIRES a verified, valid current raw noise report (1..=20);
+            // NEVER substitute a default level 10 when noise metadata is missing, truncated, malformed, or trapped (A8-S2-02).
+            if has_current_noise == 0 || cur_level < 1 || cur_level > 20 {
+                return CliExecutionPlan { action_kind: CLI_PLAN_ERR_UNVERIFIED_NOISE, ..empty }
+            }
+            cur_level
+        }
+        let voice: u8 = if cmd.noise_mode == 2 && cmd.focus_on_voice != 0 { 1 } else { 0 }
+        return CliExecutionPlan {
+            action_kind: CLI_PLAN_SET_NOISE,
+            noise_mode: cmd.noise_mode,
+            noise_voice: voice,
+            noise_level: level,
+            ..empty
+        }
+    }
+    if cmd.kind == CLI_EQ_PRESET {
+        if resolved_preset < 0 || resolved_preset > 255 {
+            return CliExecutionPlan { action_kind: CLI_PLAN_ERR_UNKNOWN_PRESET, ..empty }
+        }
+        let code = resolved_preset.to_u8()
+        if spec.eq_layout == muffle_core.wire.EQ_LAYOUT_NONE || !muffle_core.wire.spec_has_preset(spec, code) {
+            return CliExecutionPlan { action_kind: CLI_PLAN_ERR_PRESET_REFUSED, preset_code: code, ..empty }
+        }
+        return CliExecutionPlan { action_kind: CLI_PLAN_SET_PRESET, preset_code: code, ..empty }
+    }
+    if cmd.kind == CLI_EQ_BANDS {
+        let expected_count = muffle_core.wire.eq_band_count(spec.eq_layout)
+        let max_db = (muffle_core.wire.eq_max_level(spec.eq_layout) / 2).to_i64()
+        if expected_count == 0 || cmd.band_count.to_u64() != expected_count {
+            return CliExecutionPlan { action_kind: CLI_PLAN_ERR_INVALID_BANDS, ..empty }
+        }
+        let vals: [i8; 10] = [cmd.b0, cmd.b1, cmd.b2, cmd.b3, cmd.b4, cmd.b5, cmd.b6, cmd.b7, cmd.b8, cmd.b9]
+        for i in 0..expected_count {
+            let v = vals[i].to_i64()
+            if v < -max_db || v > max_db {
+                return CliExecutionPlan { action_kind: CLI_PLAN_ERR_INVALID_BANDS, ..empty }
+            }
+        }
+        return CliExecutionPlan {
+            action_kind: CLI_PLAN_SET_BANDS,
+            band_count: cmd.band_count,
+            b0: cmd.b0, b1: cmd.b1, b2: cmd.b2, b3: cmd.b3, b4: cmd.b4,
+            b5: cmd.b5, b6: cmd.b6, b7: cmd.b7, b8: cmd.b8, b9: cmd.b9,
+            ..empty
+        }
+    }
+    if cmd.kind == CLI_DSEE {
+        if spec.has_dsee == 0 {
+            return CliExecutionPlan { action_kind: CLI_PLAN_ERR_UNSUPPORTED, ..empty }
+        }
+        return CliExecutionPlan { action_kind: CLI_PLAN_SET_DSEE, dsee_enabled: cmd.dsee_enabled, ..empty }
+    }
+    empty
+}
+
+/// Pure Blood CLI exit-code classifier matching v0.3.0 (`0` ok/help, `2` usage, `1` runtime/refused) (A8-S2-08).
+pub fn cli_exit_code(outcome_kind: u8) -> i32 {
+    if outcome_kind == CLI_OUTCOME_OK || outcome_kind == CLI_OUTCOME_HELP {
+        return 0
+    }
+    if outcome_kind == CLI_OUTCOME_USAGE_ERROR {
+        return 2
+    }
+    1
+}
+
+@export("muffle_cli_parse")
+pub fn muffle_cli_parse(nul_args: [u8]) -> CliCommand {
+    parse_nul_args(nul_args)
+}
+
+@export("muffle_cli_exit_code")
+pub fn muffle_cli_exit_code(outcome_kind: u8) -> i32 {
+    cli_exit_code(outcome_kind)
+}
+
+@export("muffle_cli_resolve_preset")
+pub fn muffle_cli_resolve_preset(query: [u8], preset_codes: [u8], preset_names_packed: [u8]) -> i32 {
+    resolve_preset(query, preset_codes, preset_names_packed)
+}
+
+@export("muffle_cli_plan_execution")
+pub fn muffle_cli_plan_execution(
+    cmd: CliCommand,
+    spec: muffle_core.wire.ProfileSpec,
+    has_current_noise: u8,
+    cur_level: u8,
+    resolved_preset: i32
+) -> CliExecutionPlan {
+    plan_cli_execution(cmd, spec, has_current_noise, cur_level, resolved_preset)
+}
+
+@export("muffle_cli_format_header")
+pub fn muffle_cli_format_header(name: [u8], is_verified: u8, mut out: [u8]) -> muffle_core.wire.WireResult {
+    format_header(name, is_verified, mut out)
+}
+
+@export("muffle_cli_format_battery")
+pub fn muffle_cli_format_battery(
+    has_single: u8, single_pct: u8, single_chg: u8,
+    has_l: u8, l_pct: u8, l_chg: u8,
+    has_r: u8, r_pct: u8, r_chg: u8,
+    has_c: u8, c_pct: u8, c_chg: u8,
+    mut out: [u8]
+) -> muffle_core.wire.WireResult {
+    format_battery_line(
+        has_single, single_pct, single_chg,
+        has_l, l_pct, l_chg,
+        has_r, r_pct, r_chg,
+        has_c, c_pct, c_chg,
+        mut out
+    )
+}
+
+@export("muffle_cli_format_labeled_line")
+pub fn muffle_cli_format_labeled_line(kind: u8, value: [u8], mut out: [u8]) -> muffle_core.wire.WireResult {
+    format_labeled_line(kind, value, mut out)
+}
+
+@export("muffle_cli_format_eq_line")
+pub fn muffle_cli_format_eq_line(
+    preset_name: [u8],
+    has_clear_bass: u8,
+    freqs: [i32],
+    bands: [i32],
+    mut out: [u8]
+) -> muffle_core.wire.WireResult {
+    format_eq_line(preset_name, has_clear_bass, freqs, bands, mut out)
+}
+
+@export("muffle_cli_format_hex")
+pub fn muffle_cli_format_hex(bytes: [u8], mut out: [u8]) -> muffle_core.wire.WireResult {
+    format_hex(bytes, mut out)
+}
+
+@export("muffle_cli_format_noise_desc")
+pub fn muffle_cli_format_noise_desc(mode: u8, level: u8, focus_on_voice: u8, mut out: [u8]) -> muffle_core.wire.WireResult {
+    format_noise_desc(mode, level, focus_on_voice, mut out)
+}
+
+@export("muffle_cli_format_dsee_line")
+pub fn muffle_cli_format_dsee_line(enabled: u8, mut out: [u8]) -> muffle_core.wire.WireResult {
+    format_dsee_line(enabled, mut out)
+}
+
+@export("muffle_cli_format_speak_line")
+pub fn muffle_cli_format_speak_line(enabled: u8, mut out: [u8]) -> muffle_core.wire.WireResult {
+    format_speak_line(enabled, mut out)
+}

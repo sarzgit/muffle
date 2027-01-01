@@ -1,4 +1,44 @@
+import AppKit
+import MuffleWire
 import SwiftUI
+
+enum BatteryPresentation {
+    static func symbol(_ battery: Battery) -> String {
+        if let pres = BloodUIStateBridge.batteryPresentation(percent: battery.percent, charging: battery.charging, isDarkDome: false) {
+            switch pres.symbol_code {
+            case 0: return "battery.100percent.bolt"
+            case 1: return "battery.0percent"
+            case 2: return "battery.25percent"
+            case 3: return "battery.50percent"
+            case 4: return "battery.75percent"
+            default: return "battery.100percent"
+            }
+        }
+        if battery.charging { return "battery.100percent.bolt" }
+        switch battery.percent {
+        case ..<13: return "battery.0percent"
+        case ..<38: return "battery.25percent"
+        case ..<63: return "battery.50percent"
+        case ..<88: return "battery.75percent"
+        default: return "battery.100percent"
+        }
+    }
+
+    static func color(_ battery: Battery) -> NSColor {
+        if let pres = BloodUIStateBridge.batteryPresentation(percent: battery.percent, charging: battery.charging, isDarkDome: false) {
+            if battery.charging { return Theme.nsText }
+            switch pres.panel_color_code {
+            case 2: return Theme.nsCritical
+            case 1: return Theme.nsWarning
+            default: return Theme.nsSecondary
+            }
+        }
+        if battery.charging { return Theme.nsText }
+        if battery.percent <= 15 { return Theme.nsCritical }
+        if battery.percent <= 30 { return Theme.nsWarning }
+        return Theme.nsSecondary
+    }
+}
 
 /// Computed with the forecast. Finishing five checks is distinct from passing them.
 enum BatteryCalibrationPhase: Equatable, Sendable {
@@ -23,6 +63,16 @@ enum BatteryIndicator: Equatable {
 
 extension BatteryForecastEvaluation {
     var indicator: BatteryIndicator? {
+        if let res = BloodUIStateBridge.batteryIndicator(phase: phase, hasRange: rangeHours != nil, suppression: suppressionReason) {
+            switch res.indicator_kind {
+            case 1: return .learning
+            case 2: return .calibrating(Int(res.completed_or_done))
+            case 3: return .calibrated
+            case 4: return .paused
+            case 5: return .rechecking
+            default: return nil
+            }
+        }
         if suppressionReason == .paused { return .paused }
         switch phase {
         case .complete: return .calibrated
@@ -36,6 +86,9 @@ extension BatteryForecastEvaluation {
     }
 
     var progressSteps: (done: Int, total: Int)? {
+        if let res = BloodUIStateBridge.batteryIndicator(phase: phase, hasRange: rangeHours != nil, suppression: suppressionReason) {
+            return res.has_progress != 0 ? (Int(res.completed_or_done), Int(res.total_steps)) : nil
+        }
         switch indicator {
         case .calibrating(let count): return (count, BatteryCalibrationReport.requiredRuns)
         case .learning:
