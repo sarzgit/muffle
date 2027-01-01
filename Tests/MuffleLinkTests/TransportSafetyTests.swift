@@ -983,7 +983,7 @@ struct TransportSafetyTests {
 
         // 2. Deterministic real off-main thread deinit barrier race (A6-S2-03, N6-S2-01):
         // Owner deinitializes on a dedicated background Thread (verified !Thread.isMainThread).
-        // Write completion arrives AFTER weakOwner becomes nil and BEFORE beginDetachedDrain runs!
+        // The completion arrives after the weak reference clears and before beginDetachedDrain runs.
         do {
             final class BarrierOwner: @unchecked Sendable {
                 let pool: PendingChannelWrites
@@ -1029,7 +1029,7 @@ struct TransportSafetyTests {
                 allowDetach: allowDetach,
                 wasOffMain: wasOffMain
             )
-            weak let weakOwner = strongOwner
+            let ownerReleased = { [weak owner = strongOwner] in owner == nil }
             _ = try strongOwner!.pool.submit(leakedBytes) { ptr, _, refcon in
                 leakedPtr = ptr
                 leakedRefcon = refcon
@@ -1048,7 +1048,7 @@ struct TransportSafetyTests {
             // Wait until deinit has ACTUALLY started on the real off-main thread!
             entered.wait()
             #expect(wasOffMain.withLock { $0 } == true)
-            #expect(weakOwner == nil)
+            #expect(ownerReleased())
             #expect(!fakeCh.relay.isDetached)
             #expect(fakeCh.delegate != nil)
             #expect(!fakeCh.lockReleased)
@@ -4544,8 +4544,8 @@ struct TransportSafetyTests {
         var fires = 0
         var driver: DeadlineDriver? = DeadlineDriver(onFire: { fires += 1 })
         driver?.sync(hasInFlight: true, isBroken: false, deadline: 100.05, now: 100.0)
-        weak let observedTimer = driver?.timerForTest
-        #expect(observedTimer?.isValid == true)
+        let timerIsValid = { [weak timer = driver?.timerForTest] in timer?.isValid == true }
+        #expect(timerIsValid())
 
         final class UncheckedDriverBox: @unchecked Sendable {
             var driver: DeadlineDriver?
@@ -4564,7 +4564,7 @@ struct TransportSafetyTests {
         // Drain main queue and wait past the 50ms deadline: timer must be invalidated on main thread with 0 fires!
         try await Task.sleep(for: .milliseconds(100))
         #expect(fires == 0)
-        #expect(observedTimer == nil || observedTimer?.isValid == false)
+        #expect(!timerIsValid())
     }
 
     @Test("Malformed XM6 adaptive bytes FF FF latch transaction integrity, fail confirmation, cancel waiting DSEE setters, and invalidate DSEE-only Scenes while preserving explicit edits and legitimate adaptive refusal (A12-S2-01)")

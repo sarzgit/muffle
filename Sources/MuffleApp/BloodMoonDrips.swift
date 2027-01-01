@@ -160,7 +160,7 @@ struct DripFrame: View {
             guard elapsed > 0 else { return }
             let bloodFrame = BloodUIStateBridge.bloodMoonFrame(elapsed: elapsed, width: size.width, height: size.height)
             if let bloodFrame, bloodFrame.visible == 0 { return }
-            let settled = bloodFrame.map { $0.settled != 0 } ?? (elapsed >= Self.fullTime)
+            let settled: Bool = bloodFrame.map { $0.settled != 0 } ?? (elapsed >= Self.fullTime)
             let stagger = BloodRunoff.cycle / 2
             func smooth(_ value: CGFloat) -> CGFloat {
                 let t = min(1, max(0, value))
