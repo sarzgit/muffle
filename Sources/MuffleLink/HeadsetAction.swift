@@ -44,11 +44,7 @@ private enum Field: String {
             guard let value = XM6Noise(body: body) else { throw ActionFailure.malformed }
             return .noise(value)
         case .capability:
-            guard let value = EqualizerCapability(body: body), body[1] == 4,
-                  value.bandCount == 10, value.levelSteps == 13,
-                  Set(value.presets.map(\.code)).count == value.presets.count,
-                  body.count == 5 + value.presets.count * 2,
-                  stride(from: 6, to: body.count, by: 2).allSatisfy({ body[$0] == 0 })
+            guard let value = EqualizerCapability.verifiedLive(body: body, profile: .wh1000xm6)
             else { throw ActionFailure.malformed }
             return .capability(value)
         case .eq:
@@ -94,6 +90,10 @@ final class HeadsetAction {
     var releaseRequested = false
     var ending = false
     private var releases: [CheckedContinuation<Void, Error>] = []
+    /// Injectable noise command builder for fault-injection testing of encoder failures (A2-S2-08, N2-S2-02).
+    package var noiseCommandBuilder: (NoiseControl) throws -> [UInt8] = {
+        try $0.checkedCommand(subType: NoiseControl.subType)
+    }
 
     static let temporary = NoiseControl(mode: .ambient, focusOnVoice: true, ambientLevel: 20)
 
@@ -227,8 +227,21 @@ final class HeadsetAction {
         return value
     }
 
-    private func write(_ body: [UInt8], confirm field: Field) async throws {
-        _ = try await coordinator.perform(.write(body), for: self)
+    private func encodeNoise(_ noise: NoiseControl) throws -> [UInt8] {
+        do {
+            return try noiseCommandBuilder(noise)
+        } catch {
+            throw ActionFailure.malformed
+        }
+    }
+
+    private func write(_ body: [UInt8], intent: WriteIntent, confirm field: Field) async throws {
+        // Fail closed before Request.write precondition if an encoder produced empty or non-setter bytes (A2-S2-08, N2-S2-02).
+        guard let op = body.first, OpcodeGate.setters.contains(op) else {
+            throw ActionFailure.malformed
+        }
+        let auth = WriteAuthorization(profile: .wh1000xm6, intent: intent)
+        _ = try await coordinator.perform(.write(body), writeAuth: auth, for: self)
         try coordinator.check(self)
         try await read(field)
     }
@@ -258,20 +271,25 @@ final class HeadsetAction {
             guard NoiseControl.levels.contains(target.ambientLevel) else { throw ActionFailure.level }
             noise = target
             if report.autoAmbient != 0 || report.sensitivity != 0 { throw ActionFailure.adaptive }
+            if hold && coordinator.restoreDisabled { throw ActionFailure.restore }
             if report.reproducible != target {
                 if hold {
                     guard report.reproducible != nil else { throw ActionFailure.level }
                     guard coordinator.supportsRestore(report) else { throw ActionFailure.restore }
                     original = report
                 }
-                try await write(target.command, confirm: .noise)
+                try await write(
+                    try encodeNoise(target),
+                    intent: .noise(mode: target.mode, focusOnVoice: target.focusOnVoice, ambientLevel: target.ambientLevel),
+                    confirm: .noise
+                )
             }
         }
         if let preset, case .eq(let value) = expected[.eq], value.preset != preset {
-            try await write(Equalizer.selectPreset(preset), confirm: .eq)
+            try await write(Equalizer.selectPreset(preset), intent: .eqPreset(code: preset, ultMode: nil), confirm: .eq)
         }
         if let dsee, expected[.dsee] != .dsee(dsee) {
-            try await write(DSEE.command(enabled: dsee), confirm: .dsee)
+            try await write(DSEE.command(enabled: dsee), intent: .dsee(enabled: dsee), confirm: .dsee)
         }
         // A single confirmation already covers a one-field action. Check the whole combination
         // after multiple fields, including any that were unchanged before the first write.
@@ -290,21 +308,28 @@ final class HeadsetAction {
         try await read(.noise)
         if let original {
             try await settleNoiseEvent()
-            guard coordinator.supportsRestore(original), let target = original.reproducible else {
+            guard let steps = coordinator.verifiedRestoreSteps(for: original) else {
                 throw ActionFailure.restore
             }
             // The XM6 ignores level and voice on non-Ambient writes. Restore those
             // fields while still in Ambient, and require a fresh match before the
-            // final mode change. No retry or compensating write on any discrepancy.
-            let ambient = NoiseControl(mode: .ambient, focusOnVoice: original.voice, ambientLevel: original.level)
-            if ambient != Self.temporary {
+            // final mode change. Each legitimate step mints its own single-use WriteAuthorization.
+            if let ambient = steps.ambientStep {
                 restoringAmbient = ambient
-                try await write(ambient.command, confirm: .noise)
+                try await write(
+                    try encodeNoise(ambient),
+                    intent: .noise(mode: .ambient, focusOnVoice: ambient.focusOnVoice, ambientLevel: ambient.ambientLevel),
+                    confirm: .noise
+                )
             }
-            if target.mode != .ambient {
+            if let target = steps.finalStep {
                 try await settleNoiseEvent()
-                guard coordinator.supportsRestore(original) else { throw ActionFailure.restore }
-                try await write(target.command, confirm: .noise)
+                guard coordinator.verifiedRestoreSteps(for: original) != nil else { throw ActionFailure.restore }
+                try await write(
+                    try encodeNoise(target),
+                    intent: .noise(mode: target.mode, focusOnVoice: false, ambientLevel: target.ambientLevel),
+                    confirm: .noise
+                )
             }
             guard expected[.noise] == .noise(original) else { throw ActionFailure.conflict }
         }

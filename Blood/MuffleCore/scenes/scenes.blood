@@ -1,0 +1,745 @@
+namespace muffle_core.scenes
+
+// Pure stateless Scenes validation (#34 fast single-pass library validator), target/match/diff
+// planner, and shortcut action router (Stage 3).
+
+pub const ROUTE_UNKNOWN: u8 = 0
+pub const ROUTE_LISTEN: u8 = 1
+pub const ROUTE_NOISE_OFF: u8 = 2
+pub const ROUTE_NOISE_CANCEL: u8 = 3
+pub const ROUTE_NOISE_AMBIENT: u8 = 4
+pub const ROUTE_SCENE: u8 = 5
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CSceneMeta {
+    pub id_hi: u64,
+    pub id_lo: u64,
+    pub name_offset: u32,
+    pub name_len: u32,
+    pub pinned: u8,
+    pub has_mode: u8,
+    pub mode: u8, // 0 = off, 1 = noiseCancelling, 2 = ambient
+    pub voice: u8,
+    pub level: i32,
+    pub has_preset: u8,
+    pub preset: u8,
+    pub has_dsee: u8,
+    pub dsee: u8,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CSceneTarget {
+    pub has_noise: u8,
+    pub mode: u8,
+    pub voice: u8,
+    pub level: u8,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CSceneDiff {
+    pub send_noise: u8,
+    pub noise_mode: u8,
+    pub noise_voice: u8,
+    pub noise_level: u8,
+    pub send_preset: u8,
+    pub preset: u8,
+    pub send_dsee: u8,
+    pub dsee: u8,
+}
+
+pub const THEME_CREMA: u8 = 0
+pub const THEME_CREMA_DARK: u8 = 1
+pub const THEME_BLOOD_MOON: u8 = 2
+
+pub const STARTUP_POLICY_FAIL_CLOSED: u8 = 0
+pub const STARTUP_POLICY_CLEAN: u8 = 1
+pub const STARTUP_POLICY_CONFIRM_RECOVERY: u8 = 2
+
+pub const CRUD_NOOP: u8 = 0
+pub const CRUD_CREATE: u8 = 1
+pub const CRUD_UPDATE: u8 = 2
+pub const CRUD_DELETE: u8 = 3
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CSceneCrudPlan {
+    pub action: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub target_index: u32,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CReorderPlan {
+    pub valid: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub target_index: u32,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CShortcutRoute {
+    pub kind: u8,
+    pub noise_mode: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+}
+
+// MARK: - Unicode Whitespace, Newline, and Scene Validation (#34)
+
+fn is_newline_scalar(cp: u32) -> bool {
+    cp == 0x000A || cp == 0x000B || cp == 0x000C || cp == 0x000D
+        || cp == 0x0085 || cp == 0x2028 || cp == 0x2029
+}
+
+fn is_ws_or_nl_scalar(cp: u32) -> bool {
+    if cp == 0x20 || (cp >= 0x09 && cp <= 0x0D) { return true }
+    if cp < 0x80 { return false }
+    cp == 0x0085 || cp == 0x00A0 || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x2028 || cp == 0x2029
+        || cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+fn trim_ws_bounds(s: str) -> (u64, u64) {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        let dec = std.text.decode_char(s, start)
+        let cp: u32 = dec.c
+        if is_ws_or_nl_scalar(cp) {
+            start += dec.len
+        } else {
+            break
+        }
+    }
+    let end: u64 = start
+    let pos: u64 = start
+    while pos < n {
+        let dec = std.text.decode_char(s, pos)
+        let cp: u32 = dec.c
+        let next = pos + dec.len
+        if !is_ws_or_nl_scalar(cp) {
+            end = next
+        }
+        pos = next
+    }
+    (start, end)
+}
+
+fn is_ascii_only(bytes: [u8]) -> bool {
+    for i in 0..bytes.len() {
+        if bytes[i] >= 0x80 { return false }
+    }
+    true
+}
+
+fn ascii_trim_bounds(bytes: [u8]) -> (u64, u64) {
+    let start: u64 = 0
+    let end: u64 = bytes.len()
+    while start < end {
+        let b = bytes[start]
+        if b == 32 || (b >= 9 && b <= 13) { start += 1 } else { break }
+    }
+    while end > start {
+        let b = bytes[end - 1]
+        if b == 32 || (b >= 9 && b <= 13) { end -= 1 } else { break }
+    }
+    (start, end)
+}
+
+fn name_valid_utf8(name_utf8: [u8]) -> Option<(u64, u64)> {
+    // Fast path for pure ASCII scene names (99%+ of scenes, #34 zero-allocation validation).
+    if is_ascii_only(name_utf8) {
+        let (s, e) = ascii_trim_bounds(name_utf8)
+        let len = e - s
+        if len == 0 || len > 48 { return .None }
+        for i in s..e {
+            let b = name_utf8[i]
+            if b == 10 || b == 11 || b == 12 || b == 13 { return .None }
+        }
+        return .Some((s, e))
+    }
+    let text_r = try std.text.from_utf8_slice(name_utf8)
+    let .Ok(text) = text_r else { return .None }
+    let (s, e) = trim_ws_bounds(text)
+    if e <= s { return .None }
+    let trimmed = text[s..e]
+    let pos: u64 = 0
+    let count: u64 = 0
+    while pos < trimmed.len() {
+        let dec = std.text.decode_char(trimmed, pos)
+        let cp: u32 = dec.c
+        if is_newline_scalar(cp) { return .None }
+        count += 1
+        if count > 48 { return .None }
+        pos += dec.len
+    }
+    .Some((s, e))
+}
+
+fn xm6_preset_allowed(preset: u8) -> bool {
+    let xm6 = muffle_core.wire.profile_spec(muffle_core.wire.PROFILE_WH1000XM6)
+    muffle_core.wire.spec_has_preset(xm6, preset)
+}
+
+pub fn validate_scene(
+    name_utf8: [u8],
+    has_mode: u8,
+    mode: u8,
+    level: i32,
+    has_preset: u8,
+    preset: u8,
+    has_dsee: u8
+) -> u8 {
+    let .Some(_) = name_valid_utf8(name_utf8) else { return 0 }
+    if has_mode == 0 && has_preset == 0 && has_dsee == 0 { return 0 }
+    if has_mode != 0 && mode > muffle_core.wire.NOISE_MODE_AMBIENT { return 0 }
+    if level < 1 || level > 20 { return 0 }
+    if has_preset != 0 && !xm6_preset_allowed(preset) { return 0 }
+    1
+}
+
+fn normalize_lower_utf8(bytes: [u8]) -> Option<str> {
+    if is_ascii_only(bytes) {
+        let out = std.bytes.Bytes.with_capacity(bytes.len())
+        for i in 0..bytes.len() {
+            let b = bytes[i]
+            if b >= 65 && b <= 90 {
+                out.push_byte(b + 32)
+            } else {
+                out.push_byte(b)
+            }
+        }
+        let sr = try out.to_str()
+        let .Ok(s) = sr else { return .None }
+        return .Some(s)
+    }
+    let tr = try std.text.from_utf8_slice(bytes)
+    let .Ok(text) = tr else { return .None }
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    let pos: u64 = 0
+    while pos < text.len() {
+        let dec = std.text.decode_char(text, pos)
+        let cp: u32 = dec.c
+        let lower_cp: u32 = if cp >= 65 && cp <= 90 {
+            cp + 32
+        } else if (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xDE) {
+            cp + 32
+        } else {
+            cp
+        }
+        if lower_cp < 0x80 {
+            out.push_byte(lower_cp.to_u8())
+        } else if lower_cp < 0x800 {
+            out.push_byte((0xC0 | (lower_cp >> 6)).to_u8())
+            out.push_byte((0x80 | (lower_cp & 0x3F)).to_u8())
+        } else if lower_cp < 0x10000 {
+            out.push_byte((0xE0 | (lower_cp >> 12)).to_u8())
+            out.push_byte((0x80 | ((lower_cp >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (lower_cp & 0x3F)).to_u8())
+        } else {
+            out.push_byte((0xF0 | (lower_cp >> 18)).to_u8())
+            out.push_byte((0x80 | ((lower_cp >> 12) & 0x3F)).to_u8())
+            out.push_byte((0x80 | ((lower_cp >> 6) & 0x3F)).to_u8())
+            out.push_byte((0x80 | (lower_cp & 0x3F)).to_u8())
+        }
+        pos += dec.len
+    }
+    let sr = try out.to_str()
+    let .Ok(s) = sr else { return .None }
+    .Some(s)
+}
+
+@overflow(wrap)
+fn hash_uuid_pair(hi: u64, lo: u64) -> u64 {
+    let x = (hi ^ (lo * 0x9e3779b97f4a7c15)) * 0xbf58476d1ce4e5b9
+    x ^ (x >> 31)
+}
+
+@overflow(wrap)
+fn hash_ascii_lower(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        h = (h ^ lb.to_u64()) * 1099511628211
+    }
+    h
+}
+
+fn ascii_lower_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = a[i]
+        let cb = b[i]
+        let la = if ca >= 65 && ca <= 90 { ca + 32 } else { ca }
+        let lb = if cb >= 65 && cb <= 90 { cb + 32 } else { cb }
+        if la != lb { return false }
+    }
+    true
+}
+
+fn next_pow2_min(n: u64) -> u64 {
+    let cap: u64 = 16
+    while cap < n * 2 {
+        cap = cap * 2
+    }
+    cap
+}
+
+pub fn validate_scene_library(scenes: [CSceneMeta], text_buf: [u8]) -> u8 {
+    let n = scenes.len()
+    if n == 0 { return 1 }
+
+    let cap = next_pow2_min(n)
+    let mask = cap - 1
+    let id_table = Vec.filled(cap, 0u64)
+    let pinned_count: u64 = 0
+
+    // Check whether all scene names are ASCII so we can run the zero-String-alloc open-addressed fast path (#34).
+    let all_ascii = is_ascii_only(text_buf)
+    if all_ascii {
+        let name_table = Vec.filled(cap, 0u64)
+        let trim_starts = Vec.filled(n, 0u32)
+        let trim_ends = Vec.filled(n, 0u32)
+        let xm6 = muffle_core.wire.profile_spec(muffle_core.wire.PROFILE_WH1000XM6)
+
+        for i in 0..n {
+            let sc = scenes[i]
+            let ns = sc.name_offset.to_u64()
+            let ne = ns + sc.name_len.to_u64()
+            if ne > text_buf.len() || ne > 4294967295 { return 0 }
+
+            let name_slice = text_buf[ns..ne]
+            let (ts, te) = ascii_trim_bounds(name_slice)
+            let tlen = te - ts
+            if tlen == 0 || tlen > 48 { return 0 }
+            for k in ts..te {
+                let b = name_slice[k]
+                if b == 10 || b == 11 || b == 12 || b == 13 { return 0 }
+            }
+            if sc.has_mode == 0 && sc.has_preset == 0 && sc.has_dsee == 0 { return 0 }
+            if sc.has_mode != 0 && sc.mode > muffle_core.wire.NOISE_MODE_AMBIENT { return 0 }
+            if sc.level < 1 || sc.level > 20 { return 0 }
+            if sc.has_preset != 0 && !muffle_core.wire.spec_has_preset(xm6, sc.preset) { return 0 }
+
+            if sc.pinned != 0 {
+                pinned_count += 1
+                if pinned_count > 3 { return 0 }
+            }
+
+            // Insert / probe UUID pair (0 heap allocations per scene)
+            let id_slot = hash_uuid_pair(sc.id_hi, sc.id_lo) & mask
+            loop {
+                let entry = id_table[id_slot]
+                if entry == 0 {
+                    id_table[id_slot] = i + 1
+                    break
+                }
+                let prev = scenes[entry - 1]
+                if prev.id_hi == sc.id_hi && prev.id_lo == sc.id_lo { return 0 }
+                id_slot = (id_slot + 1) & mask
+            }
+
+            // Insert / probe trimmed ASCII case-insensitive name (0 heap allocations per scene)
+            let abs_s = ns + ts
+            let abs_e = ns + te
+            trim_starts[i] = abs_s.to_u32()
+            trim_ends[i] = abs_e.to_u32()
+            let cur_trimmed = text_buf[abs_s..abs_e]
+            let n_slot = hash_ascii_lower(cur_trimmed) & mask
+            loop {
+                let entry = name_table[n_slot]
+                if entry == 0 {
+                    name_table[n_slot] = i + 1
+                    break
+                }
+                let pidx = entry - 1
+                let ps = trim_starts[pidx].to_u64()
+                let pe = trim_ends[pidx].to_u64()
+                if ascii_lower_eq(text_buf[ps..pe], cur_trimmed) { return 0 }
+                n_slot = (n_slot + 1) & mask
+            }
+        }
+        return 1
+    }
+
+    let seen_names: Map<str, u8> = Map.new()
+    for i in 0..n {
+        let sc = scenes[i]
+        let ns = sc.name_offset.to_u64()
+        let ne = ns + sc.name_len.to_u64()
+        if ne > text_buf.len() || ne > 4294967295 { return 0 }
+
+        let name_slice = text_buf[ns..ne]
+        let .Some((ts, te)) = name_valid_utf8(name_slice) else { return 0 }
+        if sc.has_mode == 0 && sc.has_preset == 0 && sc.has_dsee == 0 { return 0 }
+        if sc.has_mode != 0 && sc.mode > muffle_core.wire.NOISE_MODE_AMBIENT { return 0 }
+        if sc.level < 1 || sc.level > 20 { return 0 }
+        if sc.has_preset != 0 && !xm6_preset_allowed(sc.preset) { return 0 }
+
+        if sc.pinned != 0 {
+            pinned_count += 1
+            if pinned_count > 3 { return 0 }
+        }
+
+        let id_slot = hash_uuid_pair(sc.id_hi, sc.id_lo) & mask
+        loop {
+            let entry = id_table[id_slot]
+            if entry == 0 {
+                id_table[id_slot] = i + 1
+                break
+            }
+            let prev = scenes[entry - 1]
+            if prev.id_hi == sc.id_hi && prev.id_lo == sc.id_lo { return 0 }
+            id_slot = (id_slot + 1) & mask
+        }
+
+        let .Some(norm_name) = normalize_lower_utf8(name_slice[ts..te]) else { return 0 }
+        if seen_names.contains(norm_name) { return 0 }
+        seen_names.insert(move norm_name, 1)
+    }
+    1
+}
+
+// MARK: - Scene Target, Match, Diff, and Shortcut Router
+
+pub fn plan_scene_target(
+    has_mode: u8,
+    mode: u8,
+    voice: u8,
+    level: i32,
+    has_current: u8,
+    current_level: i32
+) -> CSceneTarget {
+    if has_mode == 0 || mode > muffle_core.wire.NOISE_MODE_AMBIENT {
+        return CSceneTarget { has_noise: 0, mode: 0, voice: 0, level: 1 }
+    }
+    let eff_voice: u8 = if mode == muffle_core.wire.NOISE_MODE_AMBIENT && voice != 0 { 1 } else { 0 }
+    let chosen_level = if mode == muffle_core.wire.NOISE_MODE_AMBIENT {
+        level
+    } else if has_current != 0 {
+        current_level
+    } else {
+        level
+    }
+    let clamped: u8 = if chosen_level < 1 { 1 } else if chosen_level > 20 { 20 } else { chosen_level.to_u8() }
+    CSceneTarget { has_noise: 1, mode: mode, voice: eff_voice, level: clamped }
+}
+
+pub fn scene_matches(
+    scene: CSceneMeta,
+    name_utf8: [u8],
+    has_noise: u8,
+    noise_mode: u8,
+    noise_voice: u8,
+    noise_level: i32,
+    has_eq_preset: u8,
+    eq_preset: u8,
+    has_dsee_state: u8,
+    dsee_state: u8
+) -> u8 {
+    if scene.has_mode != 0 {
+        if has_noise == 0 || noise_mode != scene.mode { return 0 }
+        if scene.mode == muffle_core.wire.NOISE_MODE_AMBIENT {
+            if noise_level != scene.level || (noise_voice != 0) != (scene.voice != 0) {
+                return 0
+            }
+        }
+    }
+    if scene.has_preset != 0 {
+        if has_eq_preset == 0 || eq_preset != scene.preset { return 0 }
+    }
+    if scene.has_dsee != 0 {
+        if has_dsee_state == 0 || (dsee_state != 0) != (scene.dsee != 0) { return 0 }
+    }
+    validate_scene(name_utf8, scene.has_mode, scene.mode, scene.level, scene.has_preset, scene.preset, scene.has_dsee)
+}
+
+pub fn plan_scene_diff(
+    scene: CSceneMeta,
+    has_noise: u8,
+    noise_mode: u8,
+    noise_voice: u8,
+    noise_level: i32,
+    has_eq_preset: u8,
+    eq_preset: u8,
+    has_dsee_state: u8,
+    dsee_state: u8
+) -> CSceneDiff {
+    let target = plan_scene_target(scene.has_mode, scene.mode, scene.voice, scene.level, has_noise, noise_level)
+    let send_noise: u8 = 0
+    if target.has_noise != 0 {
+        let already_same = has_noise != 0
+            && noise_mode == target.mode
+            && (target.mode != muffle_core.wire.NOISE_MODE_AMBIENT
+                || (noise_level == target.level.to_i32() && (noise_voice != 0) == (target.voice != 0)))
+        if !already_same { send_noise = 1 }
+    }
+    let send_preset: u8 = 0
+    if scene.has_preset != 0 && (has_eq_preset == 0 || eq_preset != scene.preset) {
+        send_preset = 1
+    }
+    let send_dsee: u8 = 0
+    if scene.has_dsee != 0 && (has_dsee_state == 0 || (dsee_state != 0) != (scene.dsee != 0)) {
+        send_dsee = 1
+    }
+    CSceneDiff {
+        send_noise: send_noise,
+        noise_mode: target.mode,
+        noise_voice: target.voice,
+        noise_level: target.level,
+        send_preset: send_preset,
+        preset: scene.preset,
+        send_dsee: send_dsee,
+        dsee: if scene.dsee != 0 { 1 } else { 0 },
+    }
+}
+
+fn slice_eq_str(bytes: [u8], want: str) -> bool {
+    if bytes.len() != want.len() { return false }
+    for i in 0..bytes.len() {
+        if bytes[i] != want.byte(i) { return false }
+    }
+    true
+}
+
+fn slice_starts_with_str(bytes: [u8], prefix: str) -> bool {
+    if bytes.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if bytes[i] != prefix.byte(i) { return false }
+    }
+    true
+}
+
+pub fn route_shortcut(id_utf8: [u8]) -> CShortcutRoute {
+    if slice_eq_str(id_utf8, "listen") {
+        return CShortcutRoute { kind: ROUTE_LISTEN, noise_mode: 0, pad0: 0, pad1: 0 }
+    }
+    if slice_eq_str(id_utf8, "noise.off") {
+        return CShortcutRoute { kind: ROUTE_NOISE_OFF, noise_mode: muffle_core.wire.NOISE_MODE_OFF, pad0: 0, pad1: 0 }
+    }
+    if slice_eq_str(id_utf8, "noise.cancel") {
+        return CShortcutRoute { kind: ROUTE_NOISE_CANCEL, noise_mode: muffle_core.wire.NOISE_MODE_CANCEL, pad0: 0, pad1: 0 }
+    }
+    if slice_eq_str(id_utf8, "noise.ambient") {
+        return CShortcutRoute { kind: ROUTE_NOISE_AMBIENT, noise_mode: muffle_core.wire.NOISE_MODE_AMBIENT, pad0: 0, pad1: 0 }
+    }
+    if slice_starts_with_str(id_utf8, "scene.") && id_utf8.len() > 6 {
+        return CShortcutRoute { kind: ROUTE_SCENE, noise_mode: 0, pad0: 0, pad1: 0 }
+    }
+    CShortcutRoute { kind: ROUTE_UNKNOWN, noise_mode: 0, pad0: 0, pad1: 0 }
+}
+
+// MARK: - C-ABI Exports
+
+@export("muffle_scenes_validate_scene")
+pub fn muffle_scenes_validate_scene(
+    name_utf8: [u8],
+    has_mode: u8,
+    mode: u8,
+    level: i32,
+    has_preset: u8,
+    preset: u8,
+    has_dsee: u8
+) -> u8 {
+    validate_scene(name_utf8, has_mode, mode, level, has_preset, preset, has_dsee)
+}
+
+@export("muffle_scenes_validate_library")
+pub fn muffle_scenes_validate_library(scenes: [CSceneMeta], text_buf: [u8]) -> u8 {
+    validate_scene_library(scenes, text_buf)
+}
+
+@export("muffle_scenes_plan_target")
+pub fn muffle_scenes_plan_target(
+    has_mode: u8,
+    mode: u8,
+    voice: u8,
+    level: i32,
+    has_current: u8,
+    current_level: i32
+) -> CSceneTarget {
+    plan_scene_target(has_mode, mode, voice, level, has_current, current_level)
+}
+
+@export("muffle_scenes_matches")
+pub fn muffle_scenes_matches(
+    scene: CSceneMeta,
+    name_utf8: [u8],
+    has_noise: u8,
+    noise_mode: u8,
+    noise_voice: u8,
+    noise_level: i32,
+    has_eq_preset: u8,
+    eq_preset: u8,
+    has_dsee_state: u8,
+    dsee_state: u8
+) -> u8 {
+    scene_matches(scene, name_utf8, has_noise, noise_mode, noise_voice, noise_level, has_eq_preset, eq_preset, has_dsee_state, dsee_state)
+}
+
+@export("muffle_scenes_plan_diff")
+pub fn muffle_scenes_plan_diff(
+    scene: CSceneMeta,
+    has_noise: u8,
+    noise_mode: u8,
+    noise_voice: u8,
+    noise_level: i32,
+    has_eq_preset: u8,
+    eq_preset: u8,
+    has_dsee_state: u8,
+    dsee_state: u8
+) -> CSceneDiff {
+    plan_scene_diff(scene, has_noise, noise_mode, noise_voice, noise_level, has_eq_preset, eq_preset, has_dsee_state, dsee_state)
+}
+
+pub fn plan_pinned_indices(scenes: [CSceneMeta], mut out_indices: [u32]) -> muffle_core.wire.WireResult {
+    let needed: u64 = 0
+    for i in 0..scenes.len() {
+        if scenes[i].pinned != 0 {
+            needed += 1
+            if needed == 3 { break }
+        }
+    }
+    if out_indices.len() < needed {
+        return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL, 0, needed)
+    }
+    let w: u64 = 0
+    for i in 0..scenes.len() {
+        if scenes[i].pinned != 0 {
+            out_indices[w] = i.to_u32()
+            w += 1
+            if w == 3 { break }
+        }
+    }
+    muffle_core.wire.ok_result(needed, needed)
+}
+
+pub fn can_pin_scene(scenes: [CSceneMeta], has_exclude: u8, exclude_index: u32) -> u8 {
+    let pinned: u64 = 0
+    for i in 0..scenes.len() {
+        if has_exclude != 0 && i == exclude_index.to_u64() { continue }
+        if scenes[i].pinned != 0 {
+            pinned += 1
+            if pinned >= 3 { return 0 }
+        }
+    }
+    1
+}
+
+pub fn plan_reorder_scene(count: u64, index: u64, delta: i32) -> CReorderPlan {
+    let invalid = CReorderPlan { valid: 0, pad0: 0, pad1: 0, pad2: 0, target_index: 0 }
+    if count == 0 || index >= count || delta == 0 { return invalid }
+    let target_i64 = index.to_i64() + delta.to_i64()
+    if target_i64 < 0 || target_i64 >= count.to_i64() || target_i64 > 4294967295 {
+        return invalid
+    }
+    CReorderPlan { valid: 1, pad0: 0, pad1: 0, pad2: 0, target_index: target_i64.to_u32() }
+}
+
+pub fn plan_theme_switch(current_theme: u8, option_down: u8) -> u8 {
+    if option_down != 0 && current_theme != THEME_BLOOD_MOON {
+        return THEME_BLOOD_MOON
+    }
+    if current_theme == THEME_CREMA {
+        return THEME_CREMA_DARK
+    }
+    THEME_CREMA
+}
+
+pub fn plan_startup_recovery(prefs_readable: u8, prefs_flag: u8, defaults_pending: u8, file_pending: u8) -> u8 {
+    if prefs_readable == 0 {
+        return STARTUP_POLICY_FAIL_CLOSED
+    }
+    if prefs_flag != 0 || defaults_pending != 0 || file_pending != 0 {
+        return STARTUP_POLICY_CONFIRM_RECOVERY
+    }
+    STARTUP_POLICY_CLEAN
+}
+
+pub fn plan_upsert_scene(scenes: [CSceneMeta], target_hi: u64, target_lo: u64) -> CSceneCrudPlan {
+    let noop = CSceneCrudPlan { action: CRUD_NOOP, pad0: 0, pad1: 0, pad2: 0, target_index: 0 }
+    if scenes.len() >= 4294967295 { return noop }
+    let match_idx: u64 = 0
+    let matches: u64 = 0
+    for i in 0..scenes.len() {
+        if scenes[i].id_hi == target_hi && scenes[i].id_lo == target_lo {
+            match_idx = i
+            matches += 1
+        }
+    }
+    if matches > 1 { return noop }
+    if matches == 1 {
+        return CSceneCrudPlan { action: CRUD_UPDATE, pad0: 0, pad1: 0, pad2: 0, target_index: match_idx.to_u32() }
+    }
+    CSceneCrudPlan { action: CRUD_CREATE, pad0: 0, pad1: 0, pad2: 0, target_index: scenes.len().to_u32() }
+}
+
+pub fn plan_delete_scene(scenes: [CSceneMeta], target_hi: u64, target_lo: u64) -> CSceneCrudPlan {
+    let noop = CSceneCrudPlan { action: CRUD_NOOP, pad0: 0, pad1: 0, pad2: 0, target_index: 0 }
+    if scenes.len() > 4294967295 { return noop }
+    let match_idx: u64 = 0
+    let matches: u64 = 0
+    for i in 0..scenes.len() {
+        if scenes[i].id_hi == target_hi && scenes[i].id_lo == target_lo {
+            match_idx = i
+            matches += 1
+        }
+    }
+    if matches != 1 { return noop }
+    CSceneCrudPlan { action: CRUD_DELETE, pad0: 0, pad1: 0, pad2: 0, target_index: match_idx.to_u32() }
+}
+
+@export("muffle_scenes_route_shortcut")
+pub fn muffle_scenes_route_shortcut(id_utf8: [u8]) -> CShortcutRoute {
+    route_shortcut(id_utf8)
+}
+
+@export("muffle_scenes_plan_pinned")
+pub fn muffle_scenes_plan_pinned(scenes: [CSceneMeta], mut out_indices: [u32]) -> muffle_core.wire.WireResult {
+    plan_pinned_indices(scenes, mut out_indices)
+}
+
+@export("muffle_scenes_can_pin")
+pub fn muffle_scenes_can_pin(scenes: [CSceneMeta], has_exclude: u8, exclude_index: u32) -> u8 {
+    can_pin_scene(scenes, has_exclude, exclude_index)
+}
+
+@export("muffle_scenes_plan_reorder")
+pub fn muffle_scenes_plan_reorder(count: u64, index: u64, delta: i32) -> CReorderPlan {
+    plan_reorder_scene(count, index, delta)
+}
+
+@export("muffle_scenes_plan_upsert")
+pub fn muffle_scenes_plan_upsert(scenes: [CSceneMeta], target_hi: u64, target_lo: u64) -> CSceneCrudPlan {
+    plan_upsert_scene(scenes, target_hi, target_lo)
+}
+
+@export("muffle_scenes_plan_delete")
+pub fn muffle_scenes_plan_delete(scenes: [CSceneMeta], target_hi: u64, target_lo: u64) -> CSceneCrudPlan {
+    plan_delete_scene(scenes, target_hi, target_lo)
+}
+
+@export("muffle_scenes_plan_theme_switch")
+pub fn muffle_scenes_plan_theme_switch(current_theme: u8, option_down: u8) -> u8 {
+    plan_theme_switch(current_theme, option_down)
+}
+
+@export("muffle_scenes_plan_startup_recovery")
+pub fn muffle_scenes_plan_startup_recovery(
+    prefs_readable: u8,
+    prefs_flag: u8,
+    defaults_pending: u8,
+    file_pending: u8
+) -> u8 {
+    plan_startup_recovery(prefs_readable, prefs_flag, defaults_pending, file_pending)
+}

@@ -1,0 +1,1009 @@
+namespace muffle_core.metrics
+
+// Pure stateless JSON schema codecs for index.json, history.json, and battery.json (Stage 3).
+// Matches v0.2.2 and v0.3.0 sorted-key ISO-8601 JSON format byte-for-byte.
+// Zero global state, zero crypto; runs directly on StoreIO's serial utility queue with no MainActor hop.
+
+pub const JSON_OK: u32 = 0
+pub const JSON_ERR_UNSUPPORTED_SCHEMA: u32 = 1
+pub const JSON_ERR_CORRUPT: u32 = 2
+pub const JSON_ERR_BUFFER_TOO_SMALL: u32 = 3
+
+@derive(Copy)
+@repr(C)
+pub struct CDeviceRecordMeta {
+    pub history_enabled: u8,
+    pub history_paused: u8,
+    pub battery_enabled: u8,
+    pub battery_paused: u8,
+    pub notice_state: u8, // 0 = nil (omitted), 1 = false, 2 = true
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub created_ref: f64,
+    pub last_seen_ref: f64,
+    pub id_offset: u32,
+    pub id_len: u32,
+    pub alias_offset: u32,
+    pub alias_len: u32,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct JsonCodecResult {
+    pub status: u32,
+    pub found_version: i32,
+    pub count: u64,
+    pub required_bytes: u64,
+    pub next_alias_number: i32,
+    pub last_percent: i32,
+    pub has_last_reading: u8,
+    pub last_charging: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub pad3: u8,
+    pub pad4: u8,
+    pub pad5: u8,
+    pub last_recorded_ref: f64,
+}
+
+fn empty_json_result(status: u32) -> JsonCodecResult {
+    JsonCodecResult {
+        status: status,
+        found_version: 0,
+        count: 0,
+        required_bytes: 0,
+        next_alias_number: 1,
+        last_percent: 0,
+        has_last_reading: 0,
+        last_charging: 0,
+        pad0: 0, pad1: 0, pad2: 0, pad3: 0, pad4: 0, pad5: 0,
+        last_recorded_ref: 0.0,
+    }
+}
+
+// MARK: - ISO-8601 Date Codec (full Gregorian 0001..9999, matching Foundation JSONEncoder/JSONDecoder .iso8601)
+
+fn parse_digits_i32(bytes: [u8], start: u64, count: u64) -> Option<i32> {
+    if start + count > bytes.len() { return .None }
+    let acc: i32 = 0
+    for i in 0..count {
+        let b = bytes[start + i]
+        if b < 48 || b > 57 { return .None }
+        acc = acc * 10 + (b - 48).to_i32()
+    }
+    .Some(acc)
+}
+
+pub fn parse_iso8601_ref(s: [u8]) -> Option<f64> {
+    // Format: YYYY-MM-DDTHH:MM:SS[.<frac>](Z|z|+HH:MM|-HH:MM|+HHMM|-HHMM)
+    // Returns Foundation timeIntervalSinceReferenceDate (2001-01-01T00:00:00Z) using exact i64 subtraction.
+    if s.len() < 20 { return .None }
+    if s[4] != 45 || s[7] != 45 || (s[10] != 84 && s[10] != 116) || s[13] != 58 || s[16] != 58 {
+        return .None
+    }
+    let .Some(year) = parse_digits_i32(s, 0, 4) else { return .None }
+    let .Some(month) = parse_digits_i32(s, 5, 2) else { return .None }
+    let .Some(day) = parse_digits_i32(s, 8, 2) else { return .None }
+    let .Some(hour) = parse_digits_i32(s, 11, 2) else { return .None }
+    let .Some(minute) = parse_digits_i32(s, 14, 2) else { return .None }
+    let .Some(second) = parse_digits_i32(s, 17, 2) else { return .None }
+
+    if year < 1 || year > 9999 || month < 1 || month > 12 { return .None }
+    let max_d = days_in_month_gregorian(year, month)
+    if day < 1 || day > max_d { return .None }
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 {
+        return .None
+    }
+
+    let pos: u64 = 19
+    let frac: f64 = 0.0
+    if pos < s.len() && s[pos] == 46 {
+        pos += 1
+        let scale: f64 = 0.1
+        let frac_digits: u64 = 0
+        while pos < s.len() && s[pos] >= 48 && s[pos] <= 57 {
+            if frac_digits < 9 {
+                frac = frac + (s[pos] - 48).to_f64() * scale
+                scale = scale * 0.1
+            }
+            frac_digits += 1
+            pos += 1
+        }
+        if frac_digits == 0 { return .None }
+    }
+
+    if pos >= s.len() { return .None }
+    let tz_offset: i64 = 0
+    let tz_byte = s[pos]
+    if tz_byte == 90 || tz_byte == 122 {
+        pos += 1
+    } else if tz_byte == 43 || tz_byte == 45 {
+        let sign: i64 = if tz_byte == 43 { 1 } else { -1 }
+        pos += 1
+        let .Some(tzh) = parse_digits_i32(s, pos, 2) else { return .None }
+        pos += 2
+        if pos < s.len() && s[pos] == 58 {
+            pos += 1
+        }
+        let .Some(tzm) = parse_digits_i32(s, pos, 2) else { return .None }
+        pos += 2
+        if tzh > 23 || tzm > 59 { return .None }
+        tz_offset = sign * (tzh.to_i64() * 3600 + tzm.to_i64() * 60)
+    } else {
+        return .None
+    }
+    if pos != s.len() { return .None }
+
+    let days = civil_to_days(year, month, day)
+    let whole_unix = days * 86400 + hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64() - tz_offset
+    let whole_ref = whole_unix - APPLE_REF_EPOCH_OFFSET
+    .Some(whole_ref.to_f64() + frac)
+}
+
+fn push_2_digits(mut out: std.bytes.Bytes, v: i64) {
+    out.push_byte((48 + (v / 10) % 10).to_u8())
+    out.push_byte((48 + (v % 10)).to_u8())
+}
+
+fn push_4_digits(mut out: std.bytes.Bytes, v: i64) {
+    out.push_byte((48 + (v / 1000) % 10).to_u8())
+    out.push_byte((48 + (v / 100) % 10).to_u8())
+    out.push_byte((48 + (v / 10) % 10).to_u8())
+    out.push_byte((48 + (v % 10)).to_u8())
+}
+
+fn days_to_civil(days_since_epoch: i64) -> (i64, i64, i64) {
+    // Howard Hinnant inverse civil_from_days algorithm (exact for years 0001..9999).
+    let z = days_since_epoch + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+pub fn push_iso8601_utc_ref(mut out: std.bytes.Bytes, ref_seconds: f64) -> bool {
+    if !std.f64.is_finite(ref_seconds) { return false }
+    let floored = std.f64.floor(ref_seconds)
+    // Bounds for years 0001-01-01T00:00:00Z .. 9999-12-31T23:59:59Z relative to 2001-01-01T00:00:00Z
+    if floored < -63113904000.0 || floored > 252423993599.0 { return false }
+    let total_sec = floored.to_i64() + APPLE_REF_EPOCH_OFFSET
+    let days = if total_sec >= 0 {
+        total_sec / 86400
+    } else {
+        (total_sec - 86399) / 86400
+    }
+    let rem = total_sec - days * 86400
+    let hour = rem / 3600
+    let minute = (rem % 3600) / 60
+    let second = rem % 60
+    let (year, month, day) = days_to_civil(days)
+    if year < 1 || year > 9999 { return false }
+    out.push_byte(34) // '"'
+    push_4_digits(mut out, year)
+    out.push_byte(45) // '-'
+    push_2_digits(mut out, month)
+    out.push_byte(45) // '-'
+    push_2_digits(mut out, day)
+    out.push_byte(84) // 'T'
+    push_2_digits(mut out, hour)
+    out.push_byte(58) // ':'
+    push_2_digits(mut out, minute)
+    out.push_byte(58) // ':'
+    push_2_digits(mut out, second)
+    out.push_byte(90) // 'Z'
+    out.push_byte(34) // '"'
+    true
+}
+
+fn push_json_f64(mut out: std.bytes.Bytes, val: f64) -> bool {
+    if !std.f64.is_finite(val) { return false }
+    if val == 0.0 {
+        out.push_byte(48) // normalize -0.0 and 0.0 to "0"
+        return true
+    }
+    // Emit clean integer representation when exact and within safe i64 range (matching Swift JSONEncoder).
+    let tr = std.f64.trunc(val)
+    if tr == val && tr >= -9007199254740991.0 && tr <= 9007199254740991.0 {
+        let iv = tr.to_i64()
+        out.push_i64(iv)
+        return true
+    }
+    let tmp: [u8; 32] = [0; 32]
+    let at: u64 = 0
+    std.json.put_f64(mut tmp, mut at, val)
+    out.push_bytes(tmp[0..at])
+    true
+}
+
+fn cursor_as_i64(c: std.json.Cursor) -> Option<i64> {
+    let r = try c.as_i64()
+    if r is .Ok(v) {
+        return .Some(v)
+    }
+    .None
+}
+
+fn cursor_as_i32(c: std.json.Cursor) -> Option<i32> {
+    let r = try c.as_i64()
+    if r is .Ok(v) {
+        if v >= -2147483648 && v <= 2147483647 {
+            return .Some(v.to_i32())
+        }
+    }
+    .None
+}
+
+fn check_trailing_ws(bytes: [u8], pos: u64) -> bool {
+    for i in pos..bytes.len() {
+        let b = bytes[i]
+        if b != 32 && b != 9 && b != 10 && b != 13 {
+            return false
+        }
+    }
+    true
+}
+
+fn validate_root_object_and_schema(json: [u8], supported_version: i32) -> (u32, i32) {
+    // Strictly validate JSON root object syntax, reject trailing junk and duplicate schemaVersion,
+    // and check schemaVersion FIRST so future schemas report JSON_ERR_UNSUPPORTED_SCHEMA.
+    if json.is_empty() { return (JSON_ERR_CORRUPT, 0) }
+    let root = std.json.Cursor.new(json)
+    let k = try root.kind()
+    let .Ok(kind) = k else { return (JSON_ERR_CORRUPT, 0) }
+    if !(kind is .Object) { return (JSON_ERR_CORRUPT, 0) }
+
+    let saw_schema = false
+    let found_ver: i32 = 0
+    let scan = std.json.Cursor.new(json)
+    loop {
+        let nf = try scan.next_field()
+        let .Ok(opt_f) = nf else { return (JSON_ERR_CORRUPT, 0) }
+        let .Some(f) = opt_f else { break }
+        if f.key_eq("schemaVersion") {
+            if saw_schema { return (JSON_ERR_CORRUPT, 0) }
+            let .Some(v) = cursor_as_i32(f.value) else { return (JSON_ERR_CORRUPT, 0) }
+            saw_schema = true
+            found_ver = v
+        } else {
+            let skip_r = try {
+                let vc = f.value
+                vc.skip_value()?
+            }
+            if skip_r is .Err(_) { return (JSON_ERR_CORRUPT, 0) }
+        }
+    }
+    if !check_trailing_ws(json, scan.offset()) {
+        return (JSON_ERR_CORRUPT, 0)
+    }
+    if !saw_schema {
+        return (JSON_ERR_CORRUPT, 0)
+    }
+    if found_ver != supported_version {
+        return (JSON_ERR_UNSUPPORTED_SCHEMA, found_ver)
+    }
+    (JSON_OK, found_ver)
+}
+
+// MARK: - history.json Codec
+
+fn decode_hour_bucket_cursor(c: std.json.Cursor) -> Option<CHourBucket> {
+    let k = try c.kind()
+    let .Ok(kind) = k else { return .None }
+    if !(kind is .Object) { return .None }
+    let scan = c
+    let has_key = false
+    let has_sec = false
+    let year: i64 = 0
+    let month: i64 = 0
+    let day: i64 = 0
+    let hour: i64 = 0
+    let utc_offset: i64 = 0
+    let seconds: f64 = 0.0
+
+    loop {
+        let nf = try scan.next_field()
+        let .Ok(opt_f) = nf else { return .None }
+        let .Some(f) = opt_f else { break }
+        if f.key_eq("seconds") {
+            if has_sec { return .None }
+            let sf = try f.value.as_f64()
+            let .Ok(sv) = sf else { return .None }
+            if !std.f64.is_finite(sv) { return .None }
+            seconds = sv
+            has_sec = true
+        } else if f.key_eq("key") {
+            if has_key { return .None }
+            let kk = try f.value.kind()
+            let .Ok(kkind) = kk else { return .None }
+            if !(kkind is .Object) { return .None }
+            let kscan = f.value
+            let hy = false
+            let hm = false
+            let hd = false
+            let hh = false
+            let ho = false
+            loop {
+                let knf = try kscan.next_field()
+                let .Ok(kopt) = knf else { return .None }
+                let .Some(kf) = kopt else { break }
+                if kf.key_eq("year") {
+                    if hy { return .None }
+                    let .Some(v) = cursor_as_i64(kf.value) else { return .None }
+                    year = v; hy = true
+                } else if kf.key_eq("month") {
+                    if hm { return .None }
+                    let .Some(v) = cursor_as_i64(kf.value) else { return .None }
+                    month = v; hm = true
+                } else if kf.key_eq("day") {
+                    if hd { return .None }
+                    let .Some(v) = cursor_as_i64(kf.value) else { return .None }
+                    day = v; hd = true
+                } else if kf.key_eq("hour") {
+                    if hh { return .None }
+                    let .Some(v) = cursor_as_i64(kf.value) else { return .None }
+                    hour = v; hh = true
+                } else if kf.key_eq("utcOffsetSeconds") {
+                    if ho { return .None }
+                    let .Some(v) = cursor_as_i64(kf.value) else { return .None }
+                    utc_offset = v; ho = true
+                }
+            }
+            if !hy || !hm || !hd || !hh || !ho { return .None }
+            has_key = true
+        }
+    }
+    if !has_key || !has_sec { return .None }
+    .Some(CHourBucket {
+        year: year, month: month, day: day, hour: hour, utc_offset: utc_offset,
+        seconds: seconds,
+    })
+}
+
+pub fn decode_history_json(
+    json: [u8],
+    supported_version: i32,
+    mut out_buckets: [CHourBucket]
+) -> JsonCodecResult {
+    let (vstat, found_ver) = validate_root_object_and_schema(json, supported_version)
+    if vstat != JSON_OK {
+        return JsonCodecResult { status: vstat, found_version: found_ver, ..empty_json_result(vstat) }
+    }
+    let scan = std.json.Cursor.new(json)
+    let saw_buckets = false
+    let parsed: Vec<CHourBucket> = []
+
+    loop {
+        let nf = try scan.next_field()
+        let .Ok(opt_f) = nf else { return empty_json_result(JSON_ERR_CORRUPT) }
+        let .Some(f) = opt_f else { break }
+        if f.key_eq("buckets") {
+            if saw_buckets { return empty_json_result(JSON_ERR_CORRUPT) }
+            let ak = try f.value.kind()
+            let .Ok(akind) = ak else { return empty_json_result(JSON_ERR_CORRUPT) }
+            if !(akind is .Array) { return empty_json_result(JSON_ERR_CORRUPT) }
+            saw_buckets = true
+            let arr = f.value
+            loop {
+                let ne = try arr.next_elem()
+                let .Ok(opt_e) = ne else { return empty_json_result(JSON_ERR_CORRUPT) }
+                let .Some(elem) = opt_e else { break }
+                let .Some(bucket) = decode_hour_bucket_cursor(elem) else {
+                    return empty_json_result(JSON_ERR_CORRUPT)
+                }
+                parsed.push(bucket)
+            }
+        }
+    }
+    if !saw_buckets { return empty_json_result(JSON_ERR_CORRUPT) }
+
+    let needed = parsed.len()
+    if out_buckets.len() < needed {
+        return JsonCodecResult {
+            status: JSON_ERR_BUFFER_TOO_SMALL,
+            found_version: found_ver,
+            count: needed,
+            ..empty_json_result(JSON_ERR_BUFFER_TOO_SMALL)
+        }
+    }
+    for i in 0..needed {
+        out_buckets[i] = parsed[i]
+    }
+    JsonCodecResult {
+        status: JSON_OK,
+        found_version: found_ver,
+        count: needed,
+        ..empty_json_result(JSON_OK)
+    }
+}
+
+pub fn encode_history_json(
+    schema_version: i32,
+    buckets: [CHourBucket],
+    mut out_json: [u8]
+) -> muffle_core.wire.WireResult {
+    let buf = std.bytes.Bytes.with_capacity(64 + buckets.len() * 110)
+    buf.push_str("{\"buckets\":[")
+    for i in 0..buckets.len() {
+        if i > 0 { buf.push_byte(44) }
+        let b = buckets[i]
+        buf.push_str("{\"key\":{\"day\":")
+        buf.push_i64(b.day)
+        buf.push_str(",\"hour\":")
+        buf.push_i64(b.hour)
+        buf.push_str(",\"month\":")
+        buf.push_i64(b.month)
+        buf.push_str(",\"utcOffsetSeconds\":")
+        buf.push_i64(b.utc_offset)
+        buf.push_str(",\"year\":")
+        buf.push_i64(b.year)
+        buf.push_str("},\"seconds\":")
+        if !push_json_f64(mut buf, b.seconds) {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, 0, 0)
+        }
+        buf.push_byte(125)
+    }
+    buf.push_str("],\"schemaVersion\":")
+    buf.push_i64(schema_version.to_i64())
+    buf.push_byte(125)
+    write_bytes_result(buf.view_of(), mut out_json)
+}
+
+// MARK: - battery.json Codec
+
+fn decode_held_out_run_cursor(c: std.json.Cursor) -> Option<(i32, i32, f64)> {
+    let k = try c.kind()
+    let .Ok(kind) = k else { return .None }
+    if !(kind is .Object) { return .None }
+    let scan = c
+    let hlo = false; let hhi = false; let hact = false
+    let lo: i32 = 0; let hi: i32 = 0; let act: f64 = 0.0
+    loop {
+        let nf = try scan.next_field()
+        let .Ok(opt_f) = nf else { return .None }
+        let .Some(f) = opt_f else { break }
+        if f.key_eq("predictedLowHours") {
+            if hlo { return .None }
+            let .Some(v) = cursor_as_i32(f.value) else { return .None }
+            lo = v; hlo = true
+        } else if f.key_eq("predictedHighHours") {
+            if hhi { return .None }
+            let .Some(v) = cursor_as_i32(f.value) else { return .None }
+            hi = v; hhi = true
+        } else if f.key_eq("actualHoursToEndpoint") {
+            if hact { return .None }
+            let af = try f.value.as_f64()
+            let .Ok(av) = af else { return .None }
+            if !std.f64.is_finite(av) { return .None }
+            act = av; hact = true
+        }
+    }
+    if !hlo || !hhi || !hact { return .None }
+    .Some((lo, hi, act))
+}
+
+fn decode_segment_cursor(c: std.json.Cursor) -> Option<CDischargeSegment> {
+    let k = try c.kind()
+    let .Ok(kind) = k else { return .None }
+    if !(kind is .Object) { return .None }
+    let scan = c
+    let hrec = false; let hdur = false; let hdrop = false; let hchk_key = false
+    let rec: f64 = 0.0; let dur: f64 = 0.0; let drop: i32 = 0
+    let has_chk: u8 = 0; let chk_lo: i32 = 0; let chk_hi: i32 = 0; let chk_act: f64 = 0.0
+    loop {
+        let nf = try scan.next_field()
+        let .Ok(opt_f) = nf else { return .None }
+        let .Some(f) = opt_f else { break }
+        if f.key_eq("recordedAt") {
+            if hrec { return .None }
+            let sr = try f.value.as_str()
+            let .Ok(sv) = sr else { return .None }
+            let .Some(ep) = parse_iso8601_ref(std.bytes.of_str(sv).view_of()) else { return .None }
+            rec = ep; hrec = true
+        } else if f.key_eq("durationSeconds") {
+            if hdur { return .None }
+            let df = try f.value.as_f64()
+            let .Ok(dv) = df else { return .None }
+            if !std.f64.is_finite(dv) { return .None }
+            dur = dv; hdur = true
+        } else if f.key_eq("dropPercent") {
+            if hdrop { return .None }
+            let .Some(v) = cursor_as_i32(f.value) else { return .None }
+            drop = v; hdrop = true
+        } else if f.key_eq("calibrationCheck") {
+            if hchk_key { return .None }
+            hchk_key = true
+            let ck = try f.value.kind()
+            let .Ok(ckind) = ck else { return .None }
+            if ckind is .Null {
+                has_chk = 0
+            } else {
+                let .Some((lo, hi, act)) = decode_held_out_run_cursor(f.value) else { return .None }
+                has_chk = 1; chk_lo = lo; chk_hi = hi; chk_act = act
+            }
+        }
+    }
+    if !hrec || !hdur || !hdrop { return .None }
+    .Some(CDischargeSegment {
+        recorded_at_ref: rec,
+        duration_seconds: dur,
+        drop_percent: drop,
+        has_check: has_chk,
+        pad0: 0, pad1: 0, pad2: 0,
+        check_low_hours: chk_lo,
+        check_high_hours: chk_hi,
+        check_actual_hours: chk_act,
+    })
+}
+
+fn decode_reading_cursor(c: std.json.Cursor) -> Option<(i32, u8, f64)> {
+    let k = try c.kind()
+    let .Ok(kind) = k else { return .None }
+    if !(kind is .Object) { return .None }
+    let scan = c
+    let hp = false; let hc = false; let hr = false
+    let pct: i32 = 0; let chg: u8 = 0; let rec: f64 = 0.0
+    loop {
+        let nf = try scan.next_field()
+        let .Ok(opt_f) = nf else { return .None }
+        let .Some(f) = opt_f else { break }
+        if f.key_eq("percent") {
+            if hp { return .None }
+            let .Some(v) = cursor_as_i32(f.value) else { return .None }
+            pct = v; hp = true
+        } else if f.key_eq("charging") {
+            if hc { return .None }
+            let cb = try f.value.as_bool()
+            let .Ok(cv) = cb else { return .None }
+            chg = if cv { 1 } else { 0 }; hc = true
+        } else if f.key_eq("recordedAt") {
+            if hr { return .None }
+            let sr = try f.value.as_str()
+            let .Ok(sv) = sr else { return .None }
+            let .Some(ep) = parse_iso8601_ref(std.bytes.of_str(sv).view_of()) else { return .None }
+            rec = ep; hr = true
+        }
+    }
+    if !hp || !hc || !hr { return .None }
+    .Some((pct, chg, rec))
+}
+
+pub fn decode_battery_json(
+    json: [u8],
+    supported_version: i32,
+    mut out_segments: [CDischargeSegment]
+) -> JsonCodecResult {
+    let (vstat, found_ver) = validate_root_object_and_schema(json, supported_version)
+    if vstat != JSON_OK {
+        return JsonCodecResult { status: vstat, found_version: found_ver, ..empty_json_result(vstat) }
+    }
+    let scan = std.json.Cursor.new(json)
+    let saw_segments = false
+    let saw_last = false
+    let parsed: Vec<CDischargeSegment> = []
+    let has_last: u8 = 0
+    let last_pct: i32 = 0
+    let last_chg: u8 = 0
+    let last_ep: f64 = 0.0
+
+    loop {
+        let nf = try scan.next_field()
+        let .Ok(opt_f) = nf else { return empty_json_result(JSON_ERR_CORRUPT) }
+        let .Some(f) = opt_f else { break }
+        if f.key_eq("segments") {
+            if saw_segments { return empty_json_result(JSON_ERR_CORRUPT) }
+            let ak = try f.value.kind()
+            let .Ok(akind) = ak else { return empty_json_result(JSON_ERR_CORRUPT) }
+            if !(akind is .Array) { return empty_json_result(JSON_ERR_CORRUPT) }
+            saw_segments = true
+            let arr = f.value
+            loop {
+                let ne = try arr.next_elem()
+                let .Ok(opt_e) = ne else { return empty_json_result(JSON_ERR_CORRUPT) }
+                let .Some(elem) = opt_e else { break }
+                let .Some(seg) = decode_segment_cursor(elem) else {
+                    return empty_json_result(JSON_ERR_CORRUPT)
+                }
+                parsed.push(seg)
+            }
+        } else if f.key_eq("lastReading") {
+            if saw_last { return empty_json_result(JSON_ERR_CORRUPT) }
+            saw_last = true
+            let lk = try f.value.kind()
+            let .Ok(lkind) = lk else { return empty_json_result(JSON_ERR_CORRUPT) }
+            if lkind is .Null {
+                has_last = 0
+            } else {
+                let .Some((pct, chg, ep)) = decode_reading_cursor(f.value) else {
+                    return empty_json_result(JSON_ERR_CORRUPT)
+                }
+                has_last = 1; last_pct = pct; last_chg = chg; last_ep = ep
+            }
+        }
+    }
+    if !saw_segments { return empty_json_result(JSON_ERR_CORRUPT) }
+
+    let needed = parsed.len()
+    if out_segments.len() < needed {
+        return JsonCodecResult {
+            status: JSON_ERR_BUFFER_TOO_SMALL,
+            found_version: found_ver,
+            count: needed,
+            has_last_reading: has_last,
+            last_percent: last_pct,
+            last_charging: last_chg,
+            last_recorded_ref: last_ep,
+            ..empty_json_result(JSON_ERR_BUFFER_TOO_SMALL)
+        }
+    }
+    for i in 0..needed {
+        out_segments[i] = parsed[i]
+    }
+    JsonCodecResult {
+        status: JSON_OK,
+        found_version: found_ver,
+        count: needed,
+        has_last_reading: has_last,
+        last_percent: last_pct,
+        last_charging: last_chg,
+        last_recorded_ref: last_ep,
+        ..empty_json_result(JSON_OK)
+    }
+}
+
+pub fn encode_battery_json(
+    schema_version: i32,
+    segments: [CDischargeSegment],
+    has_last: u8,
+    last_percent: i32,
+    last_charging: u8,
+    last_ref: f64,
+    mut out_json: [u8]
+) -> muffle_core.wire.WireResult {
+    let buf = std.bytes.Bytes.with_capacity(128 + segments.len() * 140)
+    buf.push_byte(123) // '{'
+    if has_last != 0 {
+        buf.push_str("\"lastReading\":{\"charging\":")
+        buf.push_str(if last_charging != 0 { "true" } else { "false" })
+        buf.push_str(",\"percent\":")
+        buf.push_i64(last_percent.to_i64())
+        buf.push_str(",\"recordedAt\":")
+        if !push_iso8601_utc_ref(mut buf, last_ref) {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, 0, 0)
+        }
+        buf.push_str("},")
+    }
+    buf.push_str("\"schemaVersion\":")
+    buf.push_i64(schema_version.to_i64())
+    buf.push_str(",\"segments\":[")
+    for i in 0..segments.len() {
+        if i > 0 { buf.push_byte(44) }
+        let s = segments[i]
+        buf.push_byte(123)
+        if s.has_check != 0 {
+            buf.push_str("\"calibrationCheck\":{\"actualHoursToEndpoint\":")
+            if !push_json_f64(mut buf, s.check_actual_hours) {
+                return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, 0, 0)
+            }
+            buf.push_str(",\"predictedHighHours\":")
+            buf.push_i64(s.check_high_hours.to_i64())
+            buf.push_str(",\"predictedLowHours\":")
+            buf.push_i64(s.check_low_hours.to_i64())
+            buf.push_str("},")
+        }
+        buf.push_str("\"dropPercent\":")
+        buf.push_i64(s.drop_percent.to_i64())
+        buf.push_str(",\"durationSeconds\":")
+        if !push_json_f64(mut buf, s.duration_seconds) {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, 0, 0)
+        }
+        buf.push_str(",\"recordedAt\":")
+        if !push_iso8601_utc_ref(mut buf, s.recorded_at_ref) {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, 0, 0)
+        }
+        buf.push_byte(125)
+    }
+    buf.push_str("]}")
+    write_bytes_result(buf.view_of(), mut out_json)
+}
+
+// MARK: - index.json Codec
+
+pub fn decode_index_json(
+    json: [u8],
+    supported_version: i32,
+    mut out_records: [CDeviceRecordMeta],
+    mut out_strings: [u8]
+) -> JsonCodecResult {
+    let (vstat, found_ver) = validate_root_object_and_schema(json, supported_version)
+    if vstat != JSON_OK {
+        return JsonCodecResult { status: vstat, found_version: found_ver, ..empty_json_result(vstat) }
+    }
+    let scan = std.json.Cursor.new(json)
+    let saw_next = false
+    let saw_devices = false
+    let next_alias: i32 = 1
+    let parsed: Vec<CDeviceRecordMeta> = []
+    let str_pool = std.bytes.Bytes.with_capacity(256)
+
+    loop {
+        let nf = try scan.next_field()
+        let .Ok(opt_f) = nf else { return empty_json_result(JSON_ERR_CORRUPT) }
+        let .Some(f) = opt_f else { break }
+        if f.key_eq("nextAliasNumber") {
+            if saw_next { return empty_json_result(JSON_ERR_CORRUPT) }
+            let .Some(v) = cursor_as_i32(f.value) else { return empty_json_result(JSON_ERR_CORRUPT) }
+            next_alias = v; saw_next = true
+        } else if f.key_eq("devices") {
+            if saw_devices { return empty_json_result(JSON_ERR_CORRUPT) }
+            let ak = try f.value.kind()
+            let .Ok(akind) = ak else { return empty_json_result(JSON_ERR_CORRUPT) }
+            if !(akind is .Array) { return empty_json_result(JSON_ERR_CORRUPT) }
+            saw_devices = true
+            let arr = f.value
+            loop {
+                let ne = try arr.next_elem()
+                let .Ok(opt_e) = ne else { return empty_json_result(JSON_ERR_CORRUPT) }
+                let .Some(elem) = opt_e else { break }
+                let ek = try elem.kind()
+                let .Ok(ekind) = ek else { return empty_json_result(JSON_ERR_CORRUPT) }
+                if !(ekind is .Object) { return empty_json_result(JSON_ERR_CORRUPT) }
+                let dscan = elem
+                let hid = false; let halias = false
+                let hhe = false; let hhp = false; let hbe = false; let hbp = false
+                let hnot = false; let hcr = false; let hls = false
+                let id_str = ""; let alias_str = ""
+                let he: u8 = 0; let hp: u8 = 0; let be: u8 = 0; let bp: u8 = 0
+                let notice: u8 = 0
+                let cr: f64 = 0.0; let ls: f64 = 0.0
+                loop {
+                    let dnf = try dscan.next_field()
+                    let .Ok(dopt) = dnf else { return empty_json_result(JSON_ERR_CORRUPT) }
+                    let .Some(df) = dopt else { break }
+                    if df.key_eq("id") {
+                        if hid { return empty_json_result(JSON_ERR_CORRUPT) }
+                        let r = try df.value.as_str()
+                        let .Ok(v) = r else { return empty_json_result(JSON_ERR_CORRUPT) }
+                        id_str = v; hid = true
+                    } else if df.key_eq("alias") {
+                        if halias { return empty_json_result(JSON_ERR_CORRUPT) }
+                        let r = try df.value.as_str()
+                        let .Ok(v) = r else { return empty_json_result(JSON_ERR_CORRUPT) }
+                        alias_str = v; halias = true
+                    } else if df.key_eq("historyEnabled") {
+                        if hhe { return empty_json_result(JSON_ERR_CORRUPT) }
+                        let r = try df.value.as_bool()
+                        let .Ok(v) = r else { return empty_json_result(JSON_ERR_CORRUPT) }
+                        he = if v { 1 } else { 0 }; hhe = true
+                    } else if df.key_eq("historyPaused") {
+                        if hhp { return empty_json_result(JSON_ERR_CORRUPT) }
+                        let r = try df.value.as_bool()
+                        let .Ok(v) = r else { return empty_json_result(JSON_ERR_CORRUPT) }
+                        hp = if v { 1 } else { 0 }; hhp = true
+                    } else if df.key_eq("batteryEnabled") {
+                        if hbe { return empty_json_result(JSON_ERR_CORRUPT) }
+                        let r = try df.value.as_bool()
+                        let .Ok(v) = r else { return empty_json_result(JSON_ERR_CORRUPT) }
+                        be = if v { 1 } else { 0 }; hbe = true
+                    } else if df.key_eq("batteryPaused") {
+                        if hbp { return empty_json_result(JSON_ERR_CORRUPT) }
+                        let r = try df.value.as_bool()
+                        let .Ok(v) = r else { return empty_json_result(JSON_ERR_CORRUPT) }
+                        bp = if v { 1 } else { 0 }; hbp = true
+                    } else if df.key_eq("calibrationNoticeShown") {
+                        if hnot { return empty_json_result(JSON_ERR_CORRUPT) }
+                        hnot = true
+                        let nk = try df.value.kind()
+                        let .Ok(nkind) = nk else { return empty_json_result(JSON_ERR_CORRUPT) }
+                        if nkind is .Null {
+                            notice = 0
+                        } else {
+                            let r = try df.value.as_bool()
+                            let .Ok(v) = r else { return empty_json_result(JSON_ERR_CORRUPT) }
+                            notice = if v { 2 } else { 1 }
+                        }
+                    } else if df.key_eq("createdAt") {
+                        if hcr { return empty_json_result(JSON_ERR_CORRUPT) }
+                        let r = try df.value.as_str()
+                        let .Ok(v) = r else { return empty_json_result(JSON_ERR_CORRUPT) }
+                        let .Some(ep) = parse_iso8601_ref(std.bytes.of_str(v).view_of()) else {
+                            return empty_json_result(JSON_ERR_CORRUPT)
+                        }
+                        cr = ep; hcr = true
+                    } else if df.key_eq("lastSeenAt") {
+                        if hls { return empty_json_result(JSON_ERR_CORRUPT) }
+                        let r = try df.value.as_str()
+                        let .Ok(v) = r else { return empty_json_result(JSON_ERR_CORRUPT) }
+                        let .Some(ep) = parse_iso8601_ref(std.bytes.of_str(v).view_of()) else {
+                            return empty_json_result(JSON_ERR_CORRUPT)
+                        }
+                        ls = ep; hls = true
+                    }
+                }
+                if !hid || !halias || !hhe || !hhp || !hbe || !hbp || !hcr || !hls {
+                    return empty_json_result(JSON_ERR_CORRUPT)
+                }
+                let id_bytes = std.bytes.of_str(id_str)
+                let alias_bytes = std.bytes.of_str(alias_str)
+                if str_pool.len() + id_bytes.len() + alias_bytes.len() > 2147483647 {
+                    return empty_json_result(JSON_ERR_CORRUPT)
+                }
+                let id_off = str_pool.len().to_u32()
+                str_pool.push_bytes(id_bytes.view_of())
+                let alias_off = str_pool.len().to_u32()
+                str_pool.push_bytes(alias_bytes.view_of())
+                parsed.push(CDeviceRecordMeta {
+                    history_enabled: he, history_paused: hp,
+                    battery_enabled: be, battery_paused: bp,
+                    notice_state: notice,
+                    pad0: 0, pad1: 0, pad2: 0,
+                    created_ref: cr, last_seen_ref: ls,
+                    id_offset: id_off, id_len: id_bytes.len().to_u32(),
+                    alias_offset: alias_off, alias_len: alias_bytes.len().to_u32(),
+                })
+            }
+        }
+    }
+    if !saw_next || !saw_devices { return empty_json_result(JSON_ERR_CORRUPT) }
+
+    let needed_recs = parsed.len()
+    let needed_bytes = str_pool.len()
+    if out_records.len() < needed_recs || out_strings.len() < needed_bytes {
+        return JsonCodecResult {
+            status: JSON_ERR_BUFFER_TOO_SMALL,
+            found_version: found_ver,
+            count: needed_recs,
+            required_bytes: needed_bytes,
+            next_alias_number: next_alias,
+            ..empty_json_result(JSON_ERR_BUFFER_TOO_SMALL)
+        }
+    }
+    for i in 0..needed_recs {
+        out_records[i] = parsed[i]
+    }
+    let pool_view = str_pool.view_of()
+    for i in 0..needed_bytes {
+        out_strings[i] = pool_view[i]
+    }
+    JsonCodecResult {
+        status: JSON_OK,
+        found_version: found_ver,
+        count: needed_recs,
+        required_bytes: needed_bytes,
+        next_alias_number: next_alias,
+        ..empty_json_result(JSON_OK)
+    }
+}
+
+pub fn encode_index_json(
+    schema_version: i32,
+    next_alias_number: i32,
+    records: [CDeviceRecordMeta],
+    strings: [u8],
+    mut out_json: [u8]
+) -> muffle_core.wire.WireResult {
+    let buf = std.bytes.Bytes.with_capacity(96 + records.len() * 220)
+    buf.push_str("{\"devices\":[")
+    for i in 0..records.len() {
+        if i > 0 { buf.push_byte(44) }
+        let r = records[i]
+        let id_s = r.id_offset.to_u64()
+        let id_e = id_s + r.id_len.to_u64()
+        let al_s = r.alias_offset.to_u64()
+        let al_e = al_s + r.alias_len.to_u64()
+        if id_e > strings.len() || al_e > strings.len() {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, 0, 0)
+        }
+        let id_txt = try std.text.from_utf8_slice(strings[id_s..id_e])
+        let .Ok(id_valid) = id_txt else {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, 0, 0)
+        }
+        let al_txt = try std.text.from_utf8_slice(strings[al_s..al_e])
+        let .Ok(al_valid) = al_txt else {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, 0, 0)
+        }
+
+        buf.push_str("{\"alias\":")
+        std.json.push_str(mut buf, al_valid)
+        buf.push_str(",\"batteryEnabled\":")
+        buf.push_str(if r.battery_enabled != 0 { "true" } else { "false" })
+        buf.push_str(",\"batteryPaused\":")
+        buf.push_str(if r.battery_paused != 0 { "true" } else { "false" })
+        if r.notice_state == 1 {
+            buf.push_str(",\"calibrationNoticeShown\":false")
+        } else if r.notice_state == 2 {
+            buf.push_str(",\"calibrationNoticeShown\":true")
+        }
+        buf.push_str(",\"createdAt\":")
+        if !push_iso8601_utc_ref(mut buf, r.created_ref) {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, 0, 0)
+        }
+        buf.push_str(",\"historyEnabled\":")
+        buf.push_str(if r.history_enabled != 0 { "true" } else { "false" })
+        buf.push_str(",\"historyPaused\":")
+        buf.push_str(if r.history_paused != 0 { "true" } else { "false" })
+        buf.push_str(",\"id\":")
+        std.json.push_str(mut buf, id_valid)
+        buf.push_str(",\"lastSeenAt\":")
+        if !push_iso8601_utc_ref(mut buf, r.last_seen_ref) {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, 0, 0)
+        }
+        buf.push_byte(125)
+    }
+    buf.push_str("],\"nextAliasNumber\":")
+    buf.push_i64(next_alias_number.to_i64())
+    buf.push_str(",\"schemaVersion\":")
+    buf.push_i64(schema_version.to_i64())
+    buf.push_byte(125)
+    write_bytes_result(buf.view_of(), mut out_json)
+}
+
+// MARK: - C-ABI Exports
+
+@export("muffle_metrics_decode_history_json")
+pub fn muffle_metrics_decode_history_json(
+    json: [u8],
+    supported_version: i32,
+    mut out_buckets: [CHourBucket]
+) -> JsonCodecResult {
+    decode_history_json(json, supported_version, mut out_buckets)
+}
+
+@export("muffle_metrics_encode_history_json")
+pub fn muffle_metrics_encode_history_json(
+    schema_version: i32,
+    buckets: [CHourBucket],
+    mut out_json: [u8]
+) -> muffle_core.wire.WireResult {
+    encode_history_json(schema_version, buckets, mut out_json)
+}
+
+@export("muffle_metrics_decode_battery_json")
+pub fn muffle_metrics_decode_battery_json(
+    json: [u8],
+    supported_version: i32,
+    mut out_segments: [CDischargeSegment]
+) -> JsonCodecResult {
+    decode_battery_json(json, supported_version, mut out_segments)
+}
+
+@export("muffle_metrics_encode_battery_json")
+pub fn muffle_metrics_encode_battery_json(
+    schema_version: i32,
+    segments: [CDischargeSegment],
+    has_last: u8,
+    last_percent: i32,
+    last_charging: u8,
+    last_epoch: f64,
+    mut out_json: [u8]
+) -> muffle_core.wire.WireResult {
+    encode_battery_json(schema_version, segments, has_last, last_percent, last_charging, last_epoch, mut out_json)
+}
+
+@export("muffle_metrics_decode_index_json")
+pub fn muffle_metrics_decode_index_json(
+    json: [u8],
+    supported_version: i32,
+    mut out_records: [CDeviceRecordMeta],
+    mut out_strings: [u8]
+) -> JsonCodecResult {
+    decode_index_json(json, supported_version, mut out_records, mut out_strings)
+}
+
+@export("muffle_metrics_encode_index_json")
+pub fn muffle_metrics_encode_index_json(
+    schema_version: i32,
+    next_alias_number: i32,
+    records: [CDeviceRecordMeta],
+    strings: [u8],
+    mut out_json: [u8]
+) -> muffle_core.wire.WireResult {
+    encode_index_json(schema_version, next_alias_number, records, strings, mut out_json)
+}

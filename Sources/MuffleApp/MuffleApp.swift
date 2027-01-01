@@ -2,11 +2,85 @@ import AppKit
 import Sparkle
 import MuffleLink
 import Observation
+import os
 
-@main
+/// Strictly ordered thread-safe FIFO for workspace, screen-lock, and session notifications so
+/// mixed-thread sleep/wake and session transitions can never overtake an earlier off-main
+/// notification and leave controls in the wrong lock state (A-S5-71).
+package final class OrderedNotificationRelay<Event: Sendable>: @unchecked Sendable {
+    package typealias MainScheduler = @Sendable (@escaping @MainActor @Sendable () -> Void) -> Void
+
+    private struct State {
+        var events: [Event] = []
+        var drainScheduled = false
+        var handler: (@MainActor @Sendable (Event) -> Void)?
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+    private let scheduleOffMain: MainScheduler
+
+    nonisolated package static func defaultScheduleOffMain(_ work: @escaping @MainActor @Sendable () -> Void) {
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated(work)
+        }
+    }
+
+    package init(scheduleOffMain: @escaping MainScheduler = OrderedNotificationRelay.defaultScheduleOffMain) {
+        self.scheduleOffMain = scheduleOffMain
+    }
+
+    package func attachHandler(_ handler: @escaping @MainActor @Sendable (Event) -> Void) {
+        lock.withLock { $0.handler = handler }
+    }
+
+    nonisolated package func enqueue(_ event: Event) {
+        if Thread.isMainThread {
+            lock.withLock { $0.events.append(event) }
+            MainActor.assumeIsolated {
+                self.drainOnMain(fromScheduledDrain: false)
+            }
+            return
+        }
+        let shouldSchedule = lock.withLock { state -> Bool in
+            state.events.append(event)
+            if state.drainScheduled { return false }
+            state.drainScheduled = true
+            return true
+        }
+        if shouldSchedule {
+            scheduleOffMain {
+                self.drainOnMain(fromScheduledDrain: true)
+            }
+        }
+    }
+
+    @MainActor
+    private func drainOnMain(fromScheduledDrain: Bool) {
+        var clearScheduled = fromScheduledDrain
+        while true {
+            let shouldClear = clearScheduled
+            clearScheduled = false
+            let (batch, handler) = lock.withLock { state -> ([Event], (@MainActor @Sendable (Event) -> Void)?) in
+                if shouldClear {
+                    state.drainScheduled = false
+                }
+                if state.events.isEmpty { return ([], nil) }
+                let copy = state.events
+                state.events.removeAll(keepingCapacity: true)
+                return (copy, state.handler)
+            }
+            if batch.isEmpty { return }
+            guard let handler else { continue }
+            for event in batch {
+                handler(event)
+            }
+        }
+    }
+}
+
 @MainActor
-enum MuffleMain {
-    static func main() {
+package enum MuffleMain {
+    package static func run() {
         let app = NSApplication.shared
         // The bundle sets LSUIElement; this also keeps a bare `swift run` out of the Dock.
         app.setActivationPolicy(.accessory)
@@ -64,15 +138,86 @@ final class PanelWindow: NSWindow {
     }
 }
 
+/// Shared login-launch detection and hidden-status-item fallback reused by both Variant A and Variant B (A-S5-44).
+@MainActor
+package enum LaunchBehavior {
+    /// Detects macOS Login Item launch while the initial kAEOpenApplication AppleEvent is current.
+    package static func isLaunchedAtLogin(
+        event: NSAppleEventDescriptor? = NSAppleEventManager.shared().currentAppleEvent
+    ) -> Bool {
+        event?.eventID == AEEventID(kAEOpenApplication)
+            && event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+    }
+
+    package static func isOnScreen(_ frame: NSRect, screen: NSRect) -> Bool {
+        frame.width > 0 && frame.height > 0 && screen.intersects(frame)
+    }
+
+    /// On-screen frame and display of a menu bar status item when not hidden under the notch.
+    package static func statusItemOnScreen(_ statusItem: NSStatusItem?) -> (frame: NSRect, screen: NSScreen)? {
+        guard let buttonWindow = statusItem?.button?.window else { return nil }
+        let frame = buttonWindow.frame
+        // Before WindowServer lays out a newly created status item, its frame can sit at (0, 0, 0, 0).
+        guard let screen = buttonWindow.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(frame) }) else { return nil }
+        guard isOnScreen(frame, screen: screen.frame) else { return nil }
+        guard let right = screen.auxiliaryTopRightArea, let left = screen.auxiliaryTopLeftArea else {
+            return (frame, screen)  // no notch
+        }
+        let notch = NSRect(x: left.maxX, y: left.minY, width: right.minX - left.maxX, height: left.height)
+        guard !frame.intersects(notch), frame.minX >= screen.frame.minX else { return nil }
+        return (frame, screen)
+    }
+
+    /// False when the status item sits under the notch (outside the areas beside it) or off screen.
+    package static func statusItemIsVisible(_ statusItem: NSStatusItem?) -> Bool {
+        statusItemOnScreen(statusItem) != nil
+    }
+
+    /// Polls status-item visibility during quiet login launch and invokes `onStillHidden` only if
+    /// the menu bar icon stays hidden under the notch across all checks.
+    @discardableResult
+    package static func startHiddenStatusItemFallback(
+        checks: Int = 15,
+        interval: Duration = .milliseconds(100),
+        isVisible: @escaping @MainActor () -> Bool,
+        onStillHidden: @escaping @MainActor () -> Void
+    ) -> Task<Void, Never> {
+        Task { @MainActor in
+            for _ in 0..<checks {
+                if Task.isCancelled { return }
+                if isVisible() { return }
+                try? await Task.sleep(for: interval)
+            }
+            if !Task.isCancelled && !isVisible() {
+                onStillHidden()
+            }
+        }
+    }
+}
+
 /// Owns the menu bar status item and Muffle's single draggable panel window.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    private lazy var controls = SceneController(model: Self.model)
+    private var injectedControls: SceneController?
+    private lazy var controls: SceneController = injectedControls ?? SceneController(model: Self.model)
+    private let workspaceRelay: OrderedNotificationRelay<Notification.Name>
     private var sleeping = false
     private var screenLocked = false
     private var inactiveSession = false
     private var terminating = false
     private let panelSize = PanelSize()
+
+    init(
+        controls: SceneController? = nil,
+        workspaceScheduler: @escaping OrderedNotificationRelay<Notification.Name>.MainScheduler = OrderedNotificationRelay<Notification.Name>.defaultScheduleOffMain
+    ) {
+        self.injectedControls = controls
+        self.workspaceRelay = OrderedNotificationRelay(scheduleOffMain: workspaceScheduler)
+        super.init()
+        self.workspaceRelay.attachHandler { [weak self] name in
+            self?.handleWorkspaceChanged(name)
+        }
+    }
 
     static let model = HeadsetModel()
     static let loginItem = LoginItem()
@@ -89,9 +234,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var launchedAtLogin = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
-        let event = NSAppleEventManager.shared().currentAppleEvent
-        launchedAtLogin = event?.eventID == AEEventID(kAEOpenApplication)
-            && event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
+        launchedAtLogin = LaunchBehavior.isLaunchedAtLogin()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -111,13 +254,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             showWindow(resetPosition: true)
         } else {
             // At login, stay quietly in the menu bar unless the notch hides the icon.
-            Task { @MainActor in
-                for _ in 0..<15 {
-                    if self.statusItemIsVisible() { return }
-                    try? await Task.sleep(for: .milliseconds(100))
-                }
-                if !self.statusItemIsVisible() { self.showWindow(resetPosition: true) }
-            }
+            LaunchBehavior.startHiddenStatusItemFallback(
+                isVisible: { self.statusItemIsVisible() },
+                onStillHidden: { self.showWindow(resetPosition: true) }
+            )
         }
 
         // Start Sparkle just after launch settles so updater setup never delays first paint.
@@ -145,8 +285,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func workspaceChanged(_ note: Notification) {
-        switch note.name {
+    @objc nonisolated func workspaceChanged(_ note: Notification) {
+        workspaceRelay.enqueue(note.name)
+    }
+
+    private func handleWorkspaceChanged(_ name: Notification.Name) {
+        guard !terminating else { return }
+        switch name {
         case NSWorkspace.willSleepNotification: sleeping = true
         case NSWorkspace.didWakeNotification: sleeping = false
         case NSWorkspace.sessionDidResignActiveNotification: inactiveSession = true
@@ -171,6 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        Self.watcher.stop()
         controls.stop()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         DistributedNotificationCenter.default().removeObserver(self)
@@ -323,27 +469,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     static func isOnScreen(_ frame: NSRect, screen: NSRect) -> Bool {
-        frame.width > 0 && frame.height > 0 && screen.intersects(frame)
+        LaunchBehavior.isOnScreen(frame, screen: screen)
     }
 
     /// On-screen frame and display of the status item when not hidden under the notch.
     private func statusItemOnScreen() -> (frame: NSRect, screen: NSScreen)? {
-        guard let buttonWindow = statusItem?.button?.window else { return nil }
-        let frame = buttonWindow.frame
-        // Before WindowServer lays out a newly created status item, its frame can sit at (0, 0, 0, 0).
-        guard let screen = buttonWindow.screen ?? NSScreen.screens.first(where: { $0.frame.intersects(frame) }) else { return nil }
-        guard Self.isOnScreen(frame, screen: screen.frame) else { return nil }
-        guard let right = screen.auxiliaryTopRightArea, let left = screen.auxiliaryTopLeftArea else {
-            return (frame, screen)  // no notch
-        }
-        let notch = NSRect(x: left.maxX, y: left.minY, width: right.minX - left.maxX, height: left.height)
-        guard !frame.intersects(notch), frame.minX >= screen.frame.minX else { return nil }
-        return (frame, screen)
+        LaunchBehavior.statusItemOnScreen(statusItem)
     }
 
     /// False when the status item sits under the notch (outside the areas beside it) or off screen.
     private func statusItemIsVisible() -> Bool {
-        statusItemOnScreen() != nil
+        LaunchBehavior.statusItemIsVisible(statusItem)
     }
 }
 

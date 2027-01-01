@@ -69,25 +69,38 @@ struct CremaPanel: View {
         .fixedSize(horizontal: false, vertical: true)
         .background(p.ground)
         .overlay {
-            if theme == .bloodMoon && controls.animatePanel && controls.supported && model.state.noise != nil && !controls.showHistory {
+            if theme == .bloodMoon && controls.animatePanel && controls.supported && model.liveNoise != nil && !controls.showHistory {
                 BloodMoonDrips().allowsHitTesting(false).accessibilityHidden(true)
             }
         }
         .environment(\.panelTheme, theme)
         .environment(\.colorScheme, .dark)
+        .onChange(of: controls.showHistory) { _, showing in
+            if showing && controls.quickSource == .panel { controls.release() }
+        }
     }
 
     @ViewBuilder private var connected: some View {
         HStack(spacing: ConsoleLayout.railGap) {
-            if let value = model.state.noise {
+            if let value = model.liveNoise {
                 noiseRail(value)
             }
             UniversalEqualizer(controls: controls)
                 .frame(maxWidth: .infinity)
-            if controls.supported { scenes }
+            if controls.supported {
+                SceneStrip(
+                    pinned: controls.library.pinnedScenes,
+                    selected: controls.selected,
+                    disabled: disabled,
+                    palette: p,
+                    onApply: { controls.apply($0) },
+                    onManage: { controls.manage(.scenes) }
+                )
+                .equatable()
+            }
         }.frame(height: ConsoleLayout.railHeight)
 
-        if let earbuds = model.state.earbuds {
+        if let earbuds = model.liveEarbuds {
             HStack(spacing: 12) {
                 charge("L", earbuds.left)
                 charge("R", earbuds.right)
@@ -95,10 +108,10 @@ struct CremaPanel: View {
             }.font(.caption.monospacedDigit()).frame(maxWidth: .infinity).groupSurface(padding: 6)
         }
         if model.profile.status == .untested { supportLink }
-        if let noise = model.state.noise, noise.mode == .ambient {
+        if let noise = model.liveNoise, noise.mode == .ambient {
             AmbientControls(model: model, controls: controls, noise: noise, disabled: disabled)
         }
-        if model.profile.hasDSEE, let enabled = model.state.dsee {
+        if model.profile.hasDSEE, let enabled = model.liveDSEE {
             SwitchRow(title: "DSEE Extreme", value: enabled, toggle: {
                 if !disabled { model.setDSEE(!enabled) }
             }, compact: true)
@@ -116,7 +129,7 @@ struct CremaPanel: View {
             if let battery {
                 Text("\(battery.percent)%")
                     .foregroundStyle(battery.percent <= 30 && !battery.charging
-                        ? Color(nsColor: NativeUI.batteryColor(battery)) : p.text)
+                        ? Color(nsColor: BatteryPresentation.color(battery)) : p.text)
                 if battery.charging { Image(systemName: "bolt.fill").accessibilityLabel("Charging") }
             } else { Text("N/A") }
         }.accessibilityElement(children: .combine)
@@ -128,10 +141,10 @@ struct CremaPanel: View {
                 let style = XM6Mode(mode)
                 let chosen = mode == current.mode
                 Button {
-                    guard !disabled, var target = model.state.noise, target.mode != mode else { return }
+                    guard !disabled, var target = model.liveNoise, target.mode != mode else { return }
                     target.mode = mode
                     if mode == .ambient { target.focusOnVoice = model.lastFocusOnVoice }
-                    model.setNoise(target)
+                    model.setNoise(target, inheritsLevel: true)
                 } label: {
                     VStack(spacing: 2) {
                         Image(systemName: style.symbol).font(.system(size: 11))
@@ -146,26 +159,6 @@ struct CremaPanel: View {
         }
         .padding(3).frame(width: ConsoleLayout.noiseWidth)
         .background(p.bayWell, in: RoundedRectangle(cornerRadius: 9))
-    }
-
-    private var scenes: some View {
-        let pinned = controls.library.scenes.filter(\.pinned)
-        return VStack(spacing: 4) {
-            ForEach(pinned.prefix(3)) { scene in
-                let chosen = scene.id == controls.selected
-                Button { controls.apply(scene) } label: {
-                    HStack(spacing: 4) {
-                        SceneIcon(glyph: scene.glyph, size: 13)
-                        Text(scene.name).consoleFont(10, weight: .medium).lineLimit(1).minimumScaleFactor(0.8)
-                    }
-                }
-                .buttonStyle(ScenePillButton(selected: chosen)).disabled(disabled)
-                .accessibilityAddTraits(chosen ? .isSelected : []).help(scene.name)
-            }
-            if pinned.isEmpty {
-                Button("Scenes") { controls.manage(.scenes) }.buttonStyle(PanelButton())
-            }
-        }.frame(width: ConsoleLayout.sceneWidth)
     }
 
     private var supportLink: some View {
@@ -189,11 +182,18 @@ struct CremaPanel: View {
     }
 
     @ViewBuilder private var messages: some View {
-        if let issue = controls.issue ?? controls.library.storageError {
+        if let current = controls.displayedIssue {
             HStack {
-                Text(issue).fixedSize(horizontal: false, vertical: true)
-                if controls.issue != nil { Button("Dismiss", action: controls.dismissIssue) }
+                Text(current.text).fixedSize(horizontal: false, vertical: true)
+                // Bind button identity and action strictly to the displayed issue generation token
+                // so a press on an older error can never dismiss a replacement Quick Listen warning (A-S5-35).
+                Button("Dismiss") {
+                    controls.dismissIssue(expected: current.token)
+                }
+                .id(current.token)
             }.font(.caption).foregroundStyle(Ink.amber)
+        } else if let storageError = controls.library.storageError {
+            Text(storageError).font(.caption).foregroundStyle(Ink.amber).fixedSize(horizontal: false, vertical: true)
         }
         if let error = model.message ?? login.error {
             Text(error).font(.caption).foregroundStyle(Ink.amber).fixedSize(horizontal: false, vertical: true)
@@ -224,5 +224,42 @@ struct CremaPanel: View {
             Button { NSApp.terminate(nil) } label: { Image(systemName: "power") }
                 .buttonStyle(IconFooterButton()).accessibilityLabel("Quit Muffle").help("Quit Muffle")
         }.font(.caption).frame(minHeight: 26)
+    }
+}
+
+/// Equatable pinned scene strip (#35): skips SwiftUI re-evaluation whenever
+/// pinned scenes, active selection, disabled state, and palette are unchanged.
+struct SceneStrip: View, Equatable {
+    let pinned: [ListeningScene]
+    let selected: UUID?
+    let disabled: Bool
+    let palette: PanelPalette
+    let onApply: (ListeningScene) -> Void
+    let onManage: () -> Void
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.pinned == rhs.pinned
+            && lhs.selected == rhs.selected
+            && lhs.disabled == rhs.disabled
+            && lhs.palette == rhs.palette
+    }
+
+    var body: some View {
+        VStack(spacing: 4) {
+            ForEach(pinned) { scene in
+                let chosen = scene.id == selected
+                Button { onApply(scene) } label: {
+                    HStack(spacing: 4) {
+                        SceneIcon(glyph: scene.glyph, size: 13)
+                        Text(scene.name).consoleFont(10, weight: .medium).lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                }
+                .buttonStyle(ScenePillButton(selected: chosen)).disabled(disabled)
+                .accessibilityAddTraits(chosen ? .isSelected : []).help(scene.name)
+            }
+            if pinned.isEmpty {
+                Button("Scenes", action: onManage).buttonStyle(PanelButton())
+            }
+        }.frame(width: ConsoleLayout.sceneWidth)
     }
 }

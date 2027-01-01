@@ -6,10 +6,10 @@ struct LaunchSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.rowGap) {
-            Toggle("Open at login", isOn: Binding(get: { login.isEnabled }, set: login.set))
+            Toggle("Open at login", isOn: Binding(get: { login.isEnabled }, set: { login.set($0) }))
                 .toggleStyle(.switch)
             if login.needsApproval {
-                Button("Allow in System Settings", action: login.openSettings)
+                Button("Allow in System Settings") { login.openSettings() }
             }
             if let error = login.error {
                 Text(error).foregroundStyle(Theme.warning).fixedSize(horizontal: false, vertical: true)
@@ -21,7 +21,7 @@ struct LaunchSettings: View {
         HStack {
             Text("Muffle \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
             Spacer()
-            Button(updates.updateAvailable ? "Update available" : "Check for updates", action: updates.check)
+            Button(updates.updateAvailable ? "Update available" : "Check for updates") { updates.check() }
         }.field()
     }
 }

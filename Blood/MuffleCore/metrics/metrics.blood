@@ -1,0 +1,1213 @@
+namespace muffle_core.metrics
+
+// Pure stateless Listening History, Duration Formatting, and Battery Calibration logic (Stage 3).
+// Zero global mutable state, zero Blood crypto; safe to call from @MainActor or StoreIO's serial queue.
+
+pub const SUPPRESS_NONE: u8 = 0
+pub const SUPPRESS_OPTED_OUT: u8 = 1
+pub const SUPPRESS_PAUSED: u8 = 2
+pub const SUPPRESS_DISCONNECTED: u8 = 3
+pub const SUPPRESS_WAITING: u8 = 4
+pub const SUPPRESS_STALE: u8 = 5
+pub const SUPPRESS_CHARGING: u8 = 6
+pub const SUPPRESS_LOW_BATTERY: u8 = 7
+pub const SUPPRESS_LEARNING: u8 = 8
+pub const SUPPRESS_NON_POSITIVE_RATE: u8 = 9
+pub const SUPPRESS_HIGH_VARIATION: u8 = 10
+pub const SUPPRESS_EXCESSIVE_UNCERTAINTY: u8 = 11
+pub const SUPPRESS_CALIBRATION_PENDING: u8 = 12
+
+pub const PHASE_NONE: u8 = 0
+pub const PHASE_CALIBRATING: u8 = 1
+pub const PHASE_RECHECKING: u8 = 2
+pub const PHASE_COMPLETE: u8 = 3
+
+pub const REQUIRED_CALIBRATION_RUNS: i32 = 5
+pub const MAX_SECONDS_PER_HOUR: f64 = 3600.0
+// Exact offset between Unix epoch (1970-01-01T00:00:00Z) and Foundation ReferenceDate (2001-01-01T00:00:00Z).
+pub const APPLE_REF_EPOCH_OFFSET: i64 = 978307200
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct EpochResult {
+    pub valid: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub pad3: u8,
+    pub pad4: u8,
+    pub pad5: u8,
+    pub pad6: u8,
+    pub epoch_seconds: i64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct CHourBucket {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub utc_offset: i64,
+    pub seconds: f64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct RollupResult {
+    pub status: u32,
+    pub count: u32,
+    pub total_seconds: f64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct CDischargeSegment {
+    pub recorded_at_ref: f64, // Foundation timeIntervalSinceReferenceDate (2001-01-01T00:00:00Z)
+    pub duration_seconds: f64,
+    pub drop_percent: i32,
+    pub has_check: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub check_low_hours: i32,
+    pub check_high_hours: i32,
+    pub check_actual_hours: f64,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CBatteryStepResult {
+    pub accepted: u8,
+    pub clear_anchor: u8,
+    pub clear_pending_check: u8,
+    pub emit_segment: u8,
+    pub completed_check: u8,
+    pub set_anchor: u8,
+    pub check_eligible_for_prediction: u8,
+    pub pad0: u8,
+    pub seg_drop_percent: i32,
+    pub pad1: i32,
+    pub seg_duration_seconds: f64,
+    pub check_actual_hours: f64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct CBatteryEvalConfig {
+    pub target_endpoint: i32,
+    pub required_groups: i32,
+    pub min_drop_per_group: i32,
+    pub sample_retention_days: i32,
+    pub display_freshness_limit: f64,
+    pub max_rate_variation_ratio: f64,
+    pub max_width_to_midpoint_ratio: f64,
+    pub external_calibrated: u8,
+    pub has_pending_check: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub pad3: u8,
+    pub pad4: u8,
+    pub pad5: u8,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CBatteryEvalResult {
+    pub suppression_kind: u8,
+    pub phase_kind: u8,
+    pub phase_has_count: u8,
+    pub phase_checking: u8,
+    pub has_range: u8,
+    pub is_calibrated: u8,
+    pub is_fresh: u8,
+    pub pad0: u8,
+    pub phase_count: i32,
+    pub completed_groups: i32,
+    pub required_groups: i32,
+    pub range_low: i32,
+    pub range_high: i32,
+    pub pad1: i32,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct CBatteryPredResult {
+    pub has_range: u8,
+    pub suppression_kind: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub completed_groups: i32,
+    pub range_low: i32,
+    pub range_high: i32,
+}
+
+// MARK: - Proleptic Gregorian Date Math
+
+pub fn days_in_month_gregorian(year: i32, month: i32) -> i32 {
+    if month == 2 {
+        let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+        return if leap { 29 } else { 28 }
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30
+    }
+    if month >= 1 && month <= 12 {
+        return 31
+    }
+    0
+}
+
+pub fn civil_to_days(year: i32, month: i32, day: i32) -> i64 {
+    let y: i64 = (if month <= 2 { year - 1 } else { year }).to_i64()
+    let era: i64 = y / 400
+    let yoe: i64 = y - era * 400
+    let m_adj: i64 = (month + (if month > 2 { -3 } else { 9 })).to_i64()
+    let doy: i64 = (153 * m_adj + 2) / 5 + day.to_i64() - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn hour_bucket_utc_start(year: i64, month: i64, day: i64, hour: i64, utc_offset: i64) -> EpochResult {
+    let bad = EpochResult {
+        valid: 0, pad0: 0, pad1: 0, pad2: 0, pad3: 0, pad4: 0, pad5: 0, pad6: 0,
+        epoch_seconds: 0,
+    }
+    if year < 1 || year > 9999 { return bad }
+    if utc_offset < -64800 || utc_offset > 64800 { return bad }
+    if month < 1 || month > 12 { return bad }
+    if hour < 0 || hour > 23 { return bad }
+    let max_d = days_in_month_gregorian(year.to_i32(), month.to_i32()).to_i64()
+    if day < 1 || day > max_d { return bad }
+    let days = civil_to_days(year.to_i32(), month.to_i32(), day.to_i32())
+    let epoch = days * 86400 + hour * 3600 - utc_offset
+    EpochResult {
+        valid: 1, pad0: 0, pad1: 0, pad2: 0, pad3: 0, pad4: 0, pad5: 0, pad6: 0,
+        epoch_seconds: epoch,
+    }
+}
+
+pub fn accumulate_bucket_seconds(existing: f64, delta: f64) -> f64 {
+    let base = if std.f64.is_finite(existing) && existing > 0.0 { existing } else { 0.0 }
+    let add = if std.f64.is_finite(delta) && delta > 0.0 { delta } else { 0.0 }
+    let sum = base + add
+    if !std.f64.is_finite(sum) || sum > MAX_SECONDS_PER_HOUR {
+        return MAX_SECONDS_PER_HOUR
+    }
+    sum
+}
+
+// MARK: - History Merging, Pruning, and Rollups
+
+fn bucket_key_eq(a: CHourBucket, b: CHourBucket) -> bool {
+    a.year == b.year && a.month == b.month && a.day == b.day
+        && a.hour == b.hour && a.utc_offset == b.utc_offset
+}
+
+fn bucket_cmp(a: CHourBucket, a_epoch: i64, b: CHourBucket, b_epoch: i64) -> i32 {
+    if a_epoch < b_epoch { return -1 }
+    if a_epoch > b_epoch { return 1 }
+    if a.year != b.year { return if a.year < b.year { -1 } else { 1 } }
+    if a.month != b.month { return if a.month < b.month { -1 } else { 1 } }
+    if a.day != b.day { return if a.day < b.day { -1 } else { 1 } }
+    if a.hour != b.hour { return if a.hour < b.hour { -1 } else { 1 } }
+    if a.utc_offset != b.utc_offset { return if a.utc_offset < b.utc_offset { -1 } else { 1 } }
+    0
+}
+
+fn sort_buckets_with_epochs(mut items: Vec<CHourBucket>, mut epochs: Vec<i64>) {
+    let n = items.len()
+    if n <= 1 { return }
+    // Fast O(N) check: skip sort entirely if already ordered.
+    let sorted = for i in 1..n {
+        if bucket_cmp(items[i - 1], epochs[i - 1], items[i], epochs[i]) > 0 {
+            break false
+        }
+    } else {
+        true
+    }
+    if sorted { return }
+    // Zero-allocation insertion sort for small batches (e.g. Day rollups).
+    if n <= 32 {
+        for i in 1..n {
+            let key_item = items[i]
+            let key_ep = epochs[i]
+            let j = i
+            while j > 0 && bucket_cmp(items[j - 1], epochs[j - 1], key_item, key_ep) > 0 {
+                items[j] = items[j - 1]
+                epochs[j] = epochs[j - 1]
+                j -= 1
+            }
+            items[j] = key_item
+            epochs[j] = key_ep
+        }
+        return
+    }
+    // Iterative bottom-up merge sort: O(N log N), deterministic, no recursion stack limit.
+    let tmp_items = Vec.filled(n, items[0])
+    let tmp_epochs = Vec.filled(n, 0i64)
+    let width: u64 = 1
+    while width < n {
+        let left: u64 = 0
+        while left < n {
+            let mid = if left + width < n { left + width } else { n }
+            let right = if left + width * 2 < n { left + width * 2 } else { n }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if bucket_cmp(items[i], epochs[i], items[j], epochs[j]) <= 0 {
+                    tmp_items[k] = items[i]
+                    tmp_epochs[k] = epochs[i]
+                    i += 1
+                } else {
+                    tmp_items[k] = items[j]
+                    tmp_epochs[k] = epochs[j]
+                    j += 1
+                }
+                k += 1
+            }
+            while i < mid {
+                tmp_items[k] = items[i]
+                tmp_epochs[k] = epochs[i]
+                i += 1
+                k += 1
+            }
+            while j < right {
+                tmp_items[k] = items[j]
+                tmp_epochs[k] = epochs[j]
+                j += 1
+                k += 1
+            }
+            left += width * 2
+        }
+        for idx in 0..n {
+            items[idx] = tmp_items[idx]
+            epochs[idx] = tmp_epochs[idx]
+        }
+        width = width * 2
+    }
+}
+
+fn bucket_end_ref_seconds(epoch_seconds: i64) -> f64 {
+    // Exact i64 subtraction of APPLE_REF_EPOCH_OFFSET before .to_f64() preserves
+    // Foundation Date (timeIntervalSinceReferenceDate) ULP precision at retention boundaries.
+    (epoch_seconds + 3600 - APPLE_REF_EPOCH_OFFSET).to_f64()
+}
+
+pub fn filter_valid_history(
+    input: [CHourBucket],
+    has_cutoff: u8,
+    cutoff_ref: f64,
+    mut out: [CHourBucket]
+) -> muffle_core.wire.WireResult {
+    // Zero-allocation two-pass validity + retention filter preserving input order and duplicates.
+    let use_cutoff = has_cutoff != 0 && std.f64.is_finite(cutoff_ref)
+    let needed: u64 = 0
+    for i in 0..input.len() {
+        let b = input[i]
+        if !std.f64.is_finite(b.seconds) || b.seconds <= 0.0 { continue }
+        let ep = hour_bucket_utc_start(b.year, b.month, b.day, b.hour, b.utc_offset)
+        if ep.valid == 0 { continue }
+        if use_cutoff && bucket_end_ref_seconds(ep.epoch_seconds) < cutoff_ref {
+            continue
+        }
+        needed += 1
+    }
+    if out.len() < needed {
+        return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL, 0, needed)
+    }
+    let w: u64 = 0
+    for i in 0..input.len() {
+        let b = input[i]
+        if !std.f64.is_finite(b.seconds) || b.seconds <= 0.0 { continue }
+        let ep = hour_bucket_utc_start(b.year, b.month, b.day, b.hour, b.utc_offset)
+        if ep.valid == 0 { continue }
+        if use_cutoff && bucket_end_ref_seconds(ep.epoch_seconds) < cutoff_ref {
+            continue
+        }
+        out[w] = b
+        w += 1
+    }
+    muffle_core.wire.ok_result(needed, needed)
+}
+
+pub fn merge_prune_history(
+    input: [CHourBucket],
+    has_cutoff: u8,
+    cutoff_ref: f64,
+    mut out: [CHourBucket]
+) -> muffle_core.wire.WireResult {
+    if input.is_empty() {
+        return muffle_core.wire.ok_result(0, 0)
+    }
+    let valid_items: Vec<CHourBucket> = Vec.with_capacity(input.len())
+    let valid_epochs: Vec<i64> = Vec.with_capacity(input.len())
+    let use_cutoff = has_cutoff != 0 && std.f64.is_finite(cutoff_ref)
+
+    for i in 0..input.len() {
+        let b = input[i]
+        if !std.f64.is_finite(b.seconds) || b.seconds <= 0.0 {
+            continue
+        }
+        let ep = hour_bucket_utc_start(b.year, b.month, b.day, b.hour, b.utc_offset)
+        if ep.valid == 0 {
+            continue
+        }
+        if use_cutoff && bucket_end_ref_seconds(ep.epoch_seconds) < cutoff_ref {
+            continue
+        }
+        valid_items.push(b)
+        valid_epochs.push(ep.epoch_seconds)
+    }
+
+    sort_buckets_with_epochs(mut valid_items, mut valid_epochs)
+
+    // Merge adjacent identical keys clamping to 3600.0 seconds.
+    let merged: Vec<CHourBucket> = Vec.with_capacity(valid_items.len())
+    let idx: u64 = 0
+    while idx < valid_items.len() {
+        let cur = valid_items[idx]
+        let sum = if cur.seconds > MAX_SECONDS_PER_HOUR { MAX_SECONDS_PER_HOUR } else { cur.seconds }
+        let next_idx = idx + 1
+        while next_idx < valid_items.len()
+            && valid_epochs[next_idx] == valid_epochs[idx]
+            && bucket_key_eq(cur, valid_items[next_idx])
+        {
+            sum = accumulate_bucket_seconds(sum, valid_items[next_idx].seconds)
+            next_idx += 1
+        }
+        merged.push(CHourBucket { seconds: sum, ..cur })
+        idx = next_idx
+    }
+
+    let needed = merged.len()
+    if out.len() < needed {
+        return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL, 0, needed)
+    }
+    for i in 0..needed {
+        out[i] = merged[i]
+    }
+    muffle_core.wire.ok_result(needed, needed)
+}
+
+pub fn rollup_day(buckets: [CHourBucket], year: i64, month: i64, day: i64, mut out_groups: [f64]) -> RollupResult {
+    if out_groups.len() < 6 {
+        return RollupResult { status: muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL, count: 6, total_seconds: 0.0 }
+    }
+    for g in 0..6 {
+        out_groups[g] = 0.0
+    }
+    for i in 0..buckets.len() {
+        let b = buckets[i]
+        if b.year == year && b.month == month && b.day == day
+            && std.f64.is_finite(b.seconds) && b.seconds > 0.0
+        {
+            let raw_idx = b.hour / 4
+            let clamped: u64 = if raw_idx < 0 { 0 } else if raw_idx > 5 { 5 } else { raw_idx.to_u64() }
+            out_groups[clamped] = out_groups[clamped] + b.seconds
+        }
+    }
+    let total = out_groups[0] + out_groups[1] + out_groups[2] + out_groups[3] + out_groups[4] + out_groups[5]
+    RollupResult { status: muffle_core.wire.WIRE_OK, count: 6, total_seconds: total }
+}
+
+pub fn rollup_week(
+    buckets: [CHourBucket],
+    week_years: [i64],
+    week_months: [i64],
+    week_days: [i64],
+    mut out_days: [f64]
+) -> RollupResult {
+    if week_years.len() != 7 || week_months.len() != 7 || week_days.len() != 7 {
+        return RollupResult { status: muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, count: 7, total_seconds: 0.0 }
+    }
+    if out_days.len() < 7 {
+        return RollupResult { status: muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL, count: 7, total_seconds: 0.0 }
+    }
+    for d in 0..7 {
+        out_days[d] = 0.0
+    }
+    for i in 0..buckets.len() {
+        let b = buckets[i]
+        if !std.f64.is_finite(b.seconds) || b.seconds <= 0.0 {
+            continue
+        }
+        for d in 0..7 {
+            if b.year == week_years[d] && b.month == week_months[d] && b.day == week_days[d] {
+                out_days[d] = out_days[d] + b.seconds
+                break
+            }
+        }
+    }
+    let total = 0.0
+    for d in 0..7 {
+        total = total + out_days[d]
+    }
+    RollupResult { status: muffle_core.wire.WIRE_OK, count: 7, total_seconds: total }
+}
+
+pub fn rollup_month(
+    buckets: [CHourBucket],
+    year: i64,
+    month: i64,
+    days_in_month: i64,
+    mut out_bins: [f64]
+) -> RollupResult {
+    if days_in_month < 28 || days_in_month > 31 {
+        return RollupResult { status: muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, count: 0, total_seconds: 0.0 }
+    }
+    let bin_count: u64 = if days_in_month > 28 { 5 } else { 4 }
+    if out_bins.len() < bin_count {
+        return RollupResult { status: muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL, count: bin_count.to_u32(), total_seconds: 0.0 }
+    }
+    for k in 0..bin_count {
+        out_bins[k] = 0.0
+    }
+    for i in 0..buckets.len() {
+        let b = buckets[i]
+        if b.year == year && b.month == month && b.day >= 1 && b.day <= days_in_month
+            && std.f64.is_finite(b.seconds) && b.seconds > 0.0
+        {
+            let bin_idx: u64 = ((b.day - 1) / 7).to_u64()
+            if bin_idx < bin_count {
+                out_bins[bin_idx] = out_bins[bin_idx] + b.seconds
+            }
+        }
+    }
+    let total = 0.0
+    for k in 0..bin_count {
+        total = total + out_bins[k]
+    }
+    RollupResult { status: muffle_core.wire.WIRE_OK, count: bin_count.to_u32(), total_seconds: total }
+}
+
+// MARK: - Duration Formatting
+
+fn write_bytes_result(src: [u8], mut out: [u8]) -> muffle_core.wire.WireResult {
+    let needed = src.len()
+    if out.len() < needed {
+        return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL, 0, needed)
+    }
+    for i in 0..needed {
+        out[i] = src[i]
+    }
+    muffle_core.wire.ok_result(needed, needed)
+}
+
+fn clamp_floor_u64(val: f64) -> u64 {
+    if !std.f64.is_finite(val) || val <= 0.0 {
+        return 0
+    }
+    let fl = std.f64.floor(val)
+    if fl >= 9007199254740991.0 {
+        return 9007199254740991
+    }
+    fl.to_u64()
+}
+
+pub fn format_short_duration(seconds: f64, show_zero: u8, mut out: [u8]) -> muffle_core.wire.WireResult {
+    let clamped = if std.f64.is_finite(seconds) && seconds > 0.0 { seconds } else { 0.0 }
+    let total_minutes = clamp_floor_u64(clamped / 60.0)
+    let buf = std.bytes.Bytes.with_capacity(24)
+    if total_minutes == 0 {
+        if show_zero != 0 {
+            buf.push_str("0m")
+        }
+        return write_bytes_result(buf.view_of(), mut out)
+    }
+    let hours = total_minutes / 60
+    let mins = total_minutes % 60
+    if hours > 0 && mins > 0 {
+        buf.push_u64(hours)
+        buf.push_str("h ")
+        buf.push_u64(mins)
+        buf.push_str("m")
+    } else if hours > 0 {
+        buf.push_u64(hours)
+        buf.push_str("h")
+    } else {
+        buf.push_u64(mins)
+        buf.push_str("m")
+    }
+    write_bytes_result(buf.view_of(), mut out)
+}
+
+pub fn format_spoken_duration(seconds: f64, mut out: [u8]) -> muffle_core.wire.WireResult {
+    let clamped = if std.f64.is_finite(seconds) && seconds > 0.0 { seconds } else { 0.0 }
+    let total_minutes = clamp_floor_u64(clamped / 60.0)
+    let buf = std.bytes.Bytes.with_capacity(48)
+    if total_minutes == 0 {
+        if clamped >= 1.0 {
+            buf.push_str("less than a minute")
+        } else {
+            buf.push_str("0 minutes")
+        }
+        return write_bytes_result(buf.view_of(), mut out)
+    }
+    let hours = total_minutes / 60
+    let mins = total_minutes % 60
+    if hours > 0 {
+        if hours == 1 {
+            buf.push_str("1 hour")
+        } else {
+            buf.push_u64(hours)
+            buf.push_str(" hours")
+        }
+    }
+    if mins > 0 {
+        if hours > 0 {
+            buf.push_byte(32)
+        }
+        if mins == 1 {
+            buf.push_str("1 minute")
+        } else {
+            buf.push_u64(mins)
+            buf.push_str(" minutes")
+        }
+    }
+    write_bytes_result(buf.view_of(), mut out)
+}
+
+pub fn format_relative_freshness(age_seconds: f64, mut out: [u8]) -> muffle_core.wire.WireResult {
+    let clamped = if std.f64.is_finite(age_seconds) && age_seconds > 0.0 { age_seconds } else { 0.0 }
+    let buf = std.bytes.Bytes.with_capacity(32)
+    if clamped < 60.0 {
+        buf.push_str("Updated just now")
+        return write_bytes_result(buf.view_of(), mut out)
+    }
+    let minutes = clamp_floor_u64(clamped / 60.0)
+    if minutes < 60 {
+        buf.push_str("Updated ")
+        buf.push_u64(minutes)
+        buf.push_str("m ago")
+        return write_bytes_result(buf.view_of(), mut out)
+    }
+    let hours = minutes / 60
+    if hours < 24 {
+        buf.push_str("Updated ")
+        buf.push_u64(hours)
+        buf.push_str("h ago")
+        return write_bytes_result(buf.view_of(), mut out)
+    }
+    let days = hours / 24
+    buf.push_str("Updated ")
+    buf.push_u64(days)
+    buf.push_str("d ago")
+    write_bytes_result(buf.view_of(), mut out)
+}
+
+// MARK: - Battery Retention, Grouping, Calibration, and Forecasting
+
+fn segment_is_retained(seg: CDischargeSegment, cutoff_ref: f64) -> bool {
+    std.f64.is_finite(seg.recorded_at_ref)
+        && seg.recorded_at_ref >= cutoff_ref
+        && std.f64.is_finite(seg.duration_seconds)
+        && seg.duration_seconds > 0.0
+        && seg.drop_percent >= 0
+        && seg.drop_percent <= 100
+}
+
+pub fn step_battery_sample(
+    valid_flags: u8,
+    percent: i32,
+    charging: u8,
+    uptime: f64,
+    has_anchor: u8,
+    anchor_percent: i32,
+    anchor_uptime: f64,
+    has_pending_check: u8,
+    pending_start_uptime: f64,
+    max_unobserved: f64,
+    target_endpoint: i32
+) -> CBatteryStepResult {
+    let base = CBatteryStepResult {
+        accepted: 0, clear_anchor: 0, clear_pending_check: 0, emit_segment: 0,
+        completed_check: 0, set_anchor: 0, check_eligible_for_prediction: 0, pad0: 0,
+        seg_drop_percent: 0, pad1: 0, seg_duration_seconds: 0.0, check_actual_hours: 0.0,
+    }
+    if valid_flags == 0 || percent < 0 || percent > 100 || !std.f64.is_finite(uptime) {
+        return CBatteryStepResult { clear_anchor: 1, clear_pending_check: 1, ..base }
+    }
+    if charging != 0 {
+        return CBatteryStepResult { accepted: 1, clear_anchor: 1, clear_pending_check: 1, ..base }
+    }
+    let emit_seg: u8 = 0
+    let drop_pct: i32 = 0
+    let dur_sec: f64 = 0.0
+    let done_chk: u8 = 0
+    let actual_h: f64 = 0.0
+    let clr_chk: u8 = 0
+    let still_pending: u8 = has_pending_check
+
+    if has_anchor != 0
+        && std.f64.is_finite(anchor_uptime)
+        && std.f64.is_finite(max_unobserved)
+        && uptime > anchor_uptime
+        && (uptime - anchor_uptime) <= max_unobserved
+        && percent <= anchor_percent
+    {
+        emit_seg = 1
+        drop_pct = anchor_percent - percent
+        dur_sec = uptime - anchor_uptime
+        if has_pending_check != 0 && percent <= target_endpoint && std.f64.is_finite(pending_start_uptime) {
+            done_chk = 1
+            actual_h = (uptime - pending_start_uptime) / 3600.0
+            clr_chk = 1
+            still_pending = 0
+        }
+    } else {
+        clr_chk = 1
+        still_pending = 0
+    }
+
+    let check_lo = target_endpoint + 10
+    let check_hi = target_endpoint + 20
+    let eligible: u8 = if still_pending == 0 && percent >= check_lo && percent <= check_hi { 1 } else { 0 }
+
+    CBatteryStepResult {
+        accepted: 1,
+        clear_anchor: 0,
+        clear_pending_check: clr_chk,
+        emit_segment: emit_seg,
+        completed_check: done_chk,
+        set_anchor: 1,
+        check_eligible_for_prediction: eligible,
+        pad0: 0,
+        seg_drop_percent: drop_pct,
+        pad1: 0,
+        seg_duration_seconds: dur_sec,
+        check_actual_hours: actual_h,
+    }
+}
+
+pub fn prune_battery_segments(
+    input: [CDischargeSegment],
+    retention_days: i32,
+    now_ref: f64,
+    mut out: [CDischargeSegment]
+) -> muffle_core.wire.WireResult {
+    if !std.f64.is_finite(now_ref) || retention_days < 0 {
+        return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, 0, 0)
+    }
+    let cutoff = now_ref - retention_days.to_f64() * 86400.0
+    let needed: u64 = 0
+    for i in 0..input.len() {
+        if segment_is_retained(input[i], cutoff) {
+            needed += 1
+        }
+    }
+    if out.len() < needed {
+        return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL, 0, needed)
+    }
+    let w: u64 = 0
+    for i in 0..input.len() {
+        if segment_is_retained(input[i], cutoff) {
+            out[w] = input[i]
+            w += 1
+        }
+    }
+    muffle_core.wire.ok_result(needed, needed)
+}
+
+fn collect_group_rates(
+    segments: [CDischargeSegment],
+    cutoff: f64,
+    min_drop: i32,
+    cumulative: bool
+) -> Vec<f64> {
+    let rates: Vec<f64> = []
+    if min_drop <= 0 { return rates }
+    let total_drop: i64 = 0
+    let acc_drop: i64 = 0
+    let acc_dur: f64 = 0.0
+    let groups_done: i64 = 0
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        if !segment_is_retained(seg, cutoff) {
+            continue
+        }
+        acc_drop += seg.drop_percent.to_i64()
+        total_drop += seg.drop_percent.to_i64()
+        acc_dur = acc_dur + seg.duration_seconds
+        let threshold_met = if cumulative {
+            total_drop >= (groups_done + 1) * min_drop.to_i64()
+        } else {
+            acc_drop >= min_drop.to_i64()
+        }
+        if threshold_met && acc_drop > 0 && acc_dur > 0.0 {
+            let hours = acc_dur / 3600.0
+            if hours > 0.0 {
+                let rate = acc_drop.to_f64() / hours
+                if std.f64.is_finite(rate) && rate > 0.0 {
+                    rates.push(rate)
+                }
+            }
+            groups_done += 1
+            acc_drop = 0
+            acc_dur = 0.0
+        }
+    }
+    rates
+}
+
+pub fn predict_battery(
+    segments: [CDischargeSegment],
+    now_epoch: f64,
+    percent: i32,
+    allow_early: u8,
+    cfg: CBatteryEvalConfig
+) -> CBatteryPredResult {
+    let empty = CBatteryPredResult {
+        has_range: 0, suppression_kind: SUPPRESS_NON_POSITIVE_RATE,
+        pad0: 0, pad1: 0, completed_groups: 0, range_low: 0, range_high: 0,
+    }
+    if !std.f64.is_finite(now_epoch) || cfg.sample_retention_days < 0 || cfg.required_groups <= 0 {
+        return empty
+    }
+    let cutoff = now_epoch - cfg.sample_retention_days.to_f64() * 86400.0
+    let rates = collect_group_rates(segments, cutoff, cfg.min_drop_per_group, false)
+    if allow_early != 0 && rates.len().to_i32() < cfg.required_groups {
+        rates = collect_group_rates(segments, cutoff, cfg.min_drop_per_group, true)
+    }
+    let count = rates.len().to_i32()
+    if count < cfg.required_groups {
+        return CBatteryPredResult {
+            has_range: 0,
+            suppression_kind: SUPPRESS_LEARNING,
+            pad0: 0, pad1: 0,
+            completed_groups: count,
+            range_low: 0, range_high: 0,
+        }
+    }
+    let slowest = rates[0]
+    let fastest = rates[0]
+    for i in 1..rates.len() {
+        let r = rates[i]
+        if r < slowest { slowest = r }
+        if r > fastest { fastest = r }
+    }
+    if slowest <= 0.0 || !std.f64.is_finite(slowest) || !std.f64.is_finite(fastest) {
+        return CBatteryPredResult {
+            has_range: 0, suppression_kind: SUPPRESS_NON_POSITIVE_RATE,
+            pad0: 0, pad1: 0, completed_groups: count, range_low: 0, range_high: 0,
+        }
+    }
+    if fastest / slowest > cfg.max_rate_variation_ratio {
+        return CBatteryPredResult {
+            has_range: 0, suppression_kind: SUPPRESS_HIGH_VARIATION,
+            pad0: 0, pad1: 0, completed_groups: count, range_low: 0, range_high: 0,
+        }
+    }
+    let remaining = (percent - cfg.target_endpoint).to_f64()
+    if remaining <= 0.0 {
+        return CBatteryPredResult {
+            has_range: 0, suppression_kind: SUPPRESS_EXCESSIVE_UNCERTAINTY,
+            pad0: 0, pad1: 0, completed_groups: count, range_low: 0, range_high: 0,
+        }
+    }
+    let low_f = std.f64.floor(remaining / fastest)
+    let high_f = std.f64.ceil(remaining / slowest)
+    if !std.f64.is_finite(low_f) || !std.f64.is_finite(high_f)
+        || low_f < 1.0 || high_f < low_f
+        || low_f > 2147483647.0 || high_f > 2147483647.0
+    {
+        return CBatteryPredResult {
+            has_range: 0, suppression_kind: SUPPRESS_EXCESSIVE_UNCERTAINTY,
+            pad0: 0, pad1: 0, completed_groups: count, range_low: 0, range_high: 0,
+        }
+    }
+    let low = low_f.to_i32()
+    let high = high_f.to_i32()
+    let midpoint = (low.to_f64() + high.to_f64()) / 2.0
+    let width = (high - low).to_f64()
+    if width > midpoint * cfg.max_width_to_midpoint_ratio {
+        return CBatteryPredResult {
+            has_range: 0, suppression_kind: SUPPRESS_EXCESSIVE_UNCERTAINTY,
+            pad0: 0, pad1: 0, completed_groups: count, range_low: 0, range_high: 0,
+        }
+    }
+    CBatteryPredResult {
+        has_range: 1,
+        suppression_kind: SUPPRESS_NONE,
+        pad0: 0, pad1: 0,
+        completed_groups: count,
+        range_low: low,
+        range_high: high,
+    }
+}
+
+pub fn evaluate_battery(
+    segments: [CDischargeSegment],
+    now_epoch: f64,
+    enabled: u8,
+    paused: u8,
+    connected: u8,
+    has_reading: u8,
+    reading_percent: i32,
+    reading_charging: u8,
+    reading_epoch: f64,
+    has_live_uptime: u8,
+    live_age_seconds: f64,
+    cfg: CBatteryEvalConfig
+) -> CBatteryEvalResult {
+    let base = CBatteryEvalResult {
+        suppression_kind: SUPPRESS_OPTED_OUT,
+        phase_kind: PHASE_NONE,
+        phase_has_count: 0,
+        phase_checking: 0,
+        has_range: 0,
+        is_calibrated: 0,
+        is_fresh: 0,
+        pad0: 0,
+        phase_count: 0,
+        completed_groups: 0,
+        required_groups: cfg.required_groups,
+        range_low: 0,
+        range_high: 0,
+        pad1: 0,
+    }
+    let cutoff = now_epoch - cfg.sample_retention_days.to_f64() * 86400.0
+    let reading_valid = has_reading != 0
+        && reading_percent >= 0 && reading_percent <= 100
+        && std.f64.is_finite(reading_epoch)
+        && std.f64.is_finite(now_epoch)
+        && reading_epoch >= cutoff
+
+    let fresh = connected != 0
+        && has_live_uptime != 0
+        && reading_valid
+        && std.f64.is_finite(live_age_seconds)
+        && live_age_seconds >= 0.0
+        && live_age_seconds <= cfg.display_freshness_limit
+    let fresh_u8: u8 = if fresh { 1 } else { 0 }
+
+    if enabled == 0 {
+        return CBatteryEvalResult { suppression_kind: SUPPRESS_OPTED_OUT, is_fresh: fresh_u8, ..base }
+    }
+    if paused != 0 {
+        return CBatteryEvalResult { suppression_kind: SUPPRESS_PAUSED, is_fresh: fresh_u8, ..base }
+    }
+    if connected == 0 {
+        return CBatteryEvalResult { suppression_kind: SUPPRESS_DISCONNECTED, is_fresh: 0, ..base }
+    }
+    if !reading_valid {
+        return CBatteryEvalResult { suppression_kind: SUPPRESS_WAITING, is_fresh: 0, ..base }
+    }
+    if !fresh {
+        return CBatteryEvalResult { suppression_kind: SUPPRESS_STALE, is_fresh: 0, ..base }
+    }
+
+    // Evaluate last 5 held-out calibration checks in reverse chronological order.
+    let run_count: i32 = 0
+    let within_count: i32 = 0
+    let widths_ok = true
+    let rev_i = segments.len()
+    while rev_i > 0 && run_count < REQUIRED_CALIBRATION_RUNS {
+        rev_i -= 1
+        let seg = segments[rev_i]
+        if seg.has_check == 0 { continue }
+        if !std.f64.is_finite(seg.recorded_at_ref)
+            || seg.recorded_at_ref < cutoff
+            || seg.recorded_at_ref > now_epoch
+        {
+            continue
+        }
+        run_count += 1
+        let lo = seg.check_low_hours
+        let hi = seg.check_high_hours
+        let actual = seg.check_actual_hours
+        if lo <= 0 || hi < lo || !std.f64.is_finite(actual) || actual <= 0.0 {
+            widths_ok = false
+        } else {
+            let mid = (lo.to_f64() + hi.to_f64()) / 2.0
+            let w = (hi - lo).to_f64()
+            if mid <= 0.0 || w > mid * cfg.max_width_to_midpoint_ratio {
+                widths_ok = false
+            }
+            if lo.to_f64() <= actual && actual <= hi.to_f64() {
+                within_count += 1
+            }
+        }
+    }
+
+    let report_passes = run_count >= REQUIRED_CALIBRATION_RUNS
+        && widths_ok
+        && (within_count * 5 >= run_count * 4)
+    let calibrated = cfg.external_calibrated != 0 || report_passes
+    let cal_u8: u8 = if calibrated { 1 } else { 0 }
+    let chk_u8: u8 = if cfg.has_pending_check != 0 { 1 } else { 0 }
+
+    let phase_kind: u8 = PHASE_CALIBRATING
+    let phase_has_count: u8 = 1
+    let phase_count: i32 = run_count
+    if calibrated {
+        phase_kind = PHASE_COMPLETE
+        phase_has_count = 0
+        phase_count = 0
+    } else if !widths_ok {
+        phase_kind = PHASE_RECHECKING
+        phase_has_count = 0
+        phase_count = 0
+    } else if run_count >= REQUIRED_CALIBRATION_RUNS {
+        phase_kind = PHASE_RECHECKING
+        phase_has_count = 1
+        phase_count = within_count
+    }
+
+    if reading_charging != 0 {
+        return CBatteryEvalResult {
+            suppression_kind: SUPPRESS_CHARGING,
+            phase_kind: phase_kind,
+            phase_has_count: phase_has_count,
+            phase_checking: chk_u8,
+            is_calibrated: cal_u8,
+            is_fresh: 1,
+            phase_count: phase_count,
+            ..base
+        }
+    }
+    if reading_percent <= cfg.target_endpoint {
+        return CBatteryEvalResult {
+            suppression_kind: SUPPRESS_LOW_BATTERY,
+            phase_kind: phase_kind,
+            phase_has_count: phase_has_count,
+            phase_checking: chk_u8,
+            is_calibrated: cal_u8,
+            is_fresh: 1,
+            phase_count: phase_count,
+            ..base
+        }
+    }
+    if phase_kind == PHASE_RECHECKING {
+        return CBatteryEvalResult {
+            suppression_kind: SUPPRESS_CALIBRATION_PENDING,
+            phase_kind: phase_kind,
+            phase_has_count: phase_has_count,
+            phase_checking: chk_u8,
+            is_calibrated: cal_u8,
+            is_fresh: 1,
+            phase_count: phase_count,
+            ..base
+        }
+    }
+
+    let allow_early: u8 = if calibrated { 0 } else { 1 }
+    let pred = predict_battery(segments, now_epoch, reading_percent, allow_early, cfg)
+    if pred.has_range == 0 {
+        if !calibrated && cfg.has_pending_check != 0 {
+            return CBatteryEvalResult {
+                suppression_kind: SUPPRESS_CALIBRATION_PENDING,
+                phase_kind: phase_kind,
+                phase_has_count: phase_has_count,
+                phase_checking: chk_u8,
+                is_calibrated: cal_u8,
+                is_fresh: 1,
+                phase_count: phase_count,
+                completed_groups: pred.completed_groups,
+                ..base
+            }
+        }
+        return CBatteryEvalResult {
+            suppression_kind: pred.suppression_kind,
+            phase_kind: phase_kind,
+            phase_has_count: phase_has_count,
+            phase_checking: chk_u8,
+            is_calibrated: cal_u8,
+            is_fresh: 1,
+            phase_count: phase_count,
+            completed_groups: pred.completed_groups,
+            ..base
+        }
+    }
+
+    CBatteryEvalResult {
+        suppression_kind: SUPPRESS_NONE,
+        phase_kind: phase_kind,
+        phase_has_count: phase_has_count,
+        phase_checking: chk_u8,
+        has_range: 1,
+        is_calibrated: cal_u8,
+        is_fresh: 1,
+        pad0: 0,
+        phase_count: phase_count,
+        completed_groups: pred.completed_groups,
+        required_groups: cfg.required_groups,
+        range_low: pred.range_low,
+        range_high: pred.range_high,
+        pad1: 0,
+    }
+}
+
+pub fn can_claim_calibration_notice(
+    stopped: u8,
+    sample: u8,
+    sleeping: u8,
+    connected_match: u8,
+    already_shown: u8,
+    phase_kind: u8
+) -> u8 {
+    if stopped == 0 && sample == 0 && sleeping == 0 && connected_match != 0
+        && already_shown == 0 && phase_kind == PHASE_COMPLETE
+    {
+        return 1
+    }
+    0
+}
+
+// MARK: - C-ABI Exports
+
+@export("muffle_metrics_hour_utc_start")
+pub fn muffle_metrics_hour_utc_start(year: i64, month: i64, day: i64, hour: i64, utc_offset: i64) -> EpochResult {
+    hour_bucket_utc_start(year, month, day, hour, utc_offset)
+}
+
+@export("muffle_metrics_accumulate_seconds")
+pub fn muffle_metrics_accumulate_seconds(existing: f64, delta: f64) -> f64 {
+    accumulate_bucket_seconds(existing, delta)
+}
+
+@export("muffle_metrics_step_battery_sample")
+pub fn muffle_metrics_step_battery_sample(
+    valid_flags: u8,
+    percent: i32,
+    charging: u8,
+    uptime: f64,
+    has_anchor: u8,
+    anchor_percent: i32,
+    anchor_uptime: f64,
+    has_pending_check: u8,
+    pending_start_uptime: f64,
+    max_unobserved: f64,
+    target_endpoint: i32
+) -> CBatteryStepResult {
+    step_battery_sample(
+        valid_flags, percent, charging, uptime,
+        has_anchor, anchor_percent, anchor_uptime,
+        has_pending_check, pending_start_uptime, max_unobserved, target_endpoint
+    )
+}
+
+@export("muffle_metrics_filter_valid_history")
+pub fn muffle_metrics_filter_valid_history(
+    input: [CHourBucket],
+    has_cutoff: u8,
+    cutoff_ref: f64,
+    mut out: [CHourBucket]
+) -> muffle_core.wire.WireResult {
+    filter_valid_history(input, has_cutoff, cutoff_ref, mut out)
+}
+
+@export("muffle_metrics_merge_prune_history")
+pub fn muffle_metrics_merge_prune_history(
+    input: [CHourBucket],
+    has_cutoff: u8,
+    cutoff_ref: f64,
+    mut out: [CHourBucket]
+) -> muffle_core.wire.WireResult {
+    merge_prune_history(input, has_cutoff, cutoff_ref, mut out)
+}
+
+@export("muffle_metrics_rollup_day")
+pub fn muffle_metrics_rollup_day(
+    buckets: [CHourBucket],
+    year: i64,
+    month: i64,
+    day: i64,
+    mut out_groups: [f64]
+) -> RollupResult {
+    rollup_day(buckets, year, month, day, mut out_groups)
+}
+
+@export("muffle_metrics_rollup_week")
+pub fn muffle_metrics_rollup_week(
+    buckets: [CHourBucket],
+    week_years: [i64],
+    week_months: [i64],
+    week_days: [i64],
+    mut out_days: [f64]
+) -> RollupResult {
+    rollup_week(buckets, week_years, week_months, week_days, mut out_days)
+}
+
+@export("muffle_metrics_rollup_month")
+pub fn muffle_metrics_rollup_month(
+    buckets: [CHourBucket],
+    year: i64,
+    month: i64,
+    days_in_month: i64,
+    mut out_bins: [f64]
+) -> RollupResult {
+    rollup_month(buckets, year, month, days_in_month, mut out_bins)
+}
+
+@export("muffle_metrics_format_short_duration")
+pub fn muffle_metrics_format_short_duration(seconds: f64, show_zero: u8, mut out: [u8]) -> muffle_core.wire.WireResult {
+    format_short_duration(seconds, show_zero, mut out)
+}
+
+@export("muffle_metrics_format_spoken_duration")
+pub fn muffle_metrics_format_spoken_duration(seconds: f64, mut out: [u8]) -> muffle_core.wire.WireResult {
+    format_spoken_duration(seconds, mut out)
+}
+
+@export("muffle_metrics_format_relative_freshness")
+pub fn muffle_metrics_format_relative_freshness(age_seconds: f64, mut out: [u8]) -> muffle_core.wire.WireResult {
+    format_relative_freshness(age_seconds, mut out)
+}
+
+@export("muffle_metrics_prune_battery_segments")
+pub fn muffle_metrics_prune_battery_segments(
+    input: [CDischargeSegment],
+    retention_days: i32,
+    now_epoch: f64,
+    mut out: [CDischargeSegment]
+) -> muffle_core.wire.WireResult {
+    prune_battery_segments(input, retention_days, now_epoch, mut out)
+}
+
+@export("muffle_metrics_battery_predict")
+pub fn muffle_metrics_battery_predict(
+    segments: [CDischargeSegment],
+    now_epoch: f64,
+    percent: i32,
+    allow_early: u8,
+    cfg: CBatteryEvalConfig
+) -> CBatteryPredResult {
+    predict_battery(segments, now_epoch, percent, allow_early, cfg)
+}
+
+@export("muffle_metrics_battery_evaluate")
+pub fn muffle_metrics_battery_evaluate(
+    segments: [CDischargeSegment],
+    now_epoch: f64,
+    enabled: u8,
+    paused: u8,
+    connected: u8,
+    has_reading: u8,
+    reading_percent: i32,
+    reading_charging: u8,
+    reading_epoch: f64,
+    has_live_uptime: u8,
+    live_age_seconds: f64,
+    cfg: CBatteryEvalConfig
+) -> CBatteryEvalResult {
+    evaluate_battery(
+        segments, now_epoch, enabled, paused, connected,
+        has_reading, reading_percent, reading_charging, reading_epoch,
+        has_live_uptime, live_age_seconds, cfg
+    )
+}
+
+@export("muffle_metrics_can_claim_notice")
+pub fn muffle_metrics_can_claim_notice(
+    stopped: u8,
+    sample: u8,
+    sleeping: u8,
+    connected_match: u8,
+    already_shown: u8,
+    phase_kind: u8
+) -> u8 {
+    can_claim_calibration_notice(stopped, sample, sleeping, connected_match, already_shown, phase_kind)
+}

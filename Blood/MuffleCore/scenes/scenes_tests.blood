@@ -1,0 +1,130 @@
+namespace muffle_core.scenes
+
+test "scene_validation_and_library_uniqueness" {
+    let ok_name = std.bytes.of_str("  Coding  ")
+    assert validate_scene(ok_name.view_of(), 1, 1, 12, 1, 0x31, 0) == 1
+    // Empty/whitespace-only, newline inside name, >48 chars, no setting, bad level, bad preset
+    assert validate_scene(std.bytes.of_str("   \t\n ").view_of(), 1, 1, 12, 0, 0, 0) == 0
+    assert validate_scene(std.bytes.of_str("Line1\nLine2").view_of(), 1, 1, 12, 0, 0, 0) == 0
+    assert validate_scene(std.bytes.of_str("NoAction").view_of(), 0, 0, 12, 0, 0, 0) == 0
+    assert validate_scene(std.bytes.of_str("BadLevel").view_of(), 1, 2, 0, 0, 0, 0) == 0
+    assert validate_scene(std.bytes.of_str("BadPreset").view_of(), 0, 0, 12, 1, 0xFF, 0) == 0
+
+    // Library validation: unique IDs, case-insensitive trimmed names, <= 3 pins
+    let pool = std.bytes.of_str("CodingMusicWalking coding ")
+    let s1 = CSceneMeta { id_hi: 1, id_lo: 10, name_offset: 0, name_len: 6, pinned: 1, has_mode: 1, mode: 1, voice: 0, level: 12, has_preset: 1, preset: 0x31, has_dsee: 0, dsee: 0 }
+    let s2 = CSceneMeta { id_hi: 2, id_lo: 20, name_offset: 6, name_len: 5, pinned: 1, has_mode: 1, mode: 1, voice: 0, level: 12, has_preset: 1, preset: 0x30, has_dsee: 0, dsee: 0 }
+    let s3 = CSceneMeta { id_hi: 3, id_lo: 30, name_offset: 11, name_len: 7, pinned: 1, has_mode: 1, mode: 2, voice: 1, level: 12, has_preset: 1, preset: 0x00, has_dsee: 0, dsee: 0 }
+    let s4_dup_name = CSceneMeta { id_hi: 4, id_lo: 40, name_offset: 18, name_len: 8, pinned: 0, has_mode: 0, mode: 0, voice: 0, level: 12, has_preset: 0, preset: 0, has_dsee: 1, dsee: 1 }
+
+    let good_lib: [CSceneMeta; 3] = [s1, s2, s3]
+    assert validate_scene_library(good_lib, pool.view_of()) == 1
+
+    let dup_name_lib: [CSceneMeta; 2] = [s1, s4_dup_name]
+    assert validate_scene_library(dup_name_lib, pool.view_of()) == 0
+
+    let dup_id_lib: [CSceneMeta; 2] = [s1, CSceneMeta { name_offset: 6, name_len: 5, ..s1 }]
+    assert validate_scene_library(dup_id_lib, pool.view_of()) == 0
+
+    let four_pins: [CSceneMeta; 4] = [
+        s1, s2, s3,
+        CSceneMeta { id_hi: 4, id_lo: 40, name_offset: 6, name_len: 4, pinned: 1, has_mode: 0, mode: 0, voice: 0, level: 12, has_preset: 0, preset: 0, has_dsee: 1, dsee: 1 },
+    ]
+    assert validate_scene_library(four_pins, pool.view_of()) == 0
+}
+
+test "scene_target_match_diff_and_shortcut_routing" {
+    // Non-ambient target preserves current ambient level
+    let t_nc = plan_scene_target(1, 1, 1, 12, 1, 7)
+    assert t_nc.has_noise == 1 && t_nc.mode == 1 && t_nc.voice == 0 && t_nc.level == 7
+    // Ambient target uses scene's level & voice
+    let t_amb = plan_scene_target(1, 2, 1, 12, 1, 7)
+    assert t_amb.has_noise == 1 && t_amb.mode == 2 && t_amb.voice == 1 && t_amb.level == 12
+
+    let sc = CSceneMeta {
+        id_hi: 1, id_lo: 1, name_offset: 0, name_len: 5,
+        pinned: 1, has_mode: 1, mode: 1, voice: 0, level: 12,
+        has_preset: 1, preset: 0x31, has_dsee: 1, dsee: 0,
+    }
+    let name = std.bytes.of_str("Focus")
+    assert scene_matches(sc, name.view_of(), 1, 1, 0, 14, 1, 0x31, 1, 0) == 1
+    assert scene_matches(sc, name.view_of(), 1, 1, 0, 14, 1, 0x30, 1, 0) == 0
+
+    // Diff planner skips unchanged noise and preset, sends only DSEE
+    let diff = plan_scene_diff(sc, 1, 1, 0, 14, 1, 0x31, 1, 1)
+    assert diff.send_noise == 0 && diff.send_preset == 0 && diff.send_dsee == 1 && diff.dsee == 0
+
+    // Shortcut routing
+    assert route_shortcut(std.bytes.of_str("listen").view_of()).kind == ROUTE_LISTEN
+    assert route_shortcut(std.bytes.of_str("noise.off").view_of()).kind == ROUTE_NOISE_OFF
+    assert route_shortcut(std.bytes.of_str("noise.cancel").view_of()).kind == ROUTE_NOISE_CANCEL
+    assert route_shortcut(std.bytes.of_str("noise.ambient").view_of()).kind == ROUTE_NOISE_AMBIENT
+    assert route_shortcut(std.bytes.of_str("scene.495B2D61").view_of()).kind == ROUTE_SCENE
+    assert route_shortcut(std.bytes.of_str("scene.").view_of()).kind == ROUTE_UNKNOWN
+
+    // Pinned indices, can_pin, reorder, theme switch, startup recovery policy (A-S3-11)
+    let p_scenes: [CSceneMeta; 4] = [
+        CSceneMeta { id_hi: 1, id_lo: 1, name_offset: 0, name_len: 1, pinned: 0, has_mode: 1, mode: 1, voice: 0, level: 12, has_preset: 0, preset: 0, has_dsee: 0, dsee: 0 },
+        CSceneMeta { id_hi: 2, id_lo: 2, name_offset: 0, name_len: 1, pinned: 1, has_mode: 1, mode: 1, voice: 0, level: 12, has_preset: 0, preset: 0, has_dsee: 0, dsee: 0 },
+        CSceneMeta { id_hi: 3, id_lo: 3, name_offset: 0, name_len: 1, pinned: 1, has_mode: 1, mode: 1, voice: 0, level: 12, has_preset: 0, preset: 0, has_dsee: 0, dsee: 0 },
+        CSceneMeta { id_hi: 4, id_lo: 4, name_offset: 0, name_len: 1, pinned: 1, has_mode: 1, mode: 1, voice: 0, level: 12, has_preset: 0, preset: 0, has_dsee: 0, dsee: 0 },
+    ]
+    let pin_out: [u32; 3] = [0; 3]
+    let pr = plan_pinned_indices(p_scenes, mut pin_out[0..3])
+    assert pr.status == muffle_core.wire.WIRE_OK && pr.written == 3
+    assert pin_out[0] == 1 && pin_out[1] == 2 && pin_out[2] == 3
+    assert can_pin_scene(p_scenes, 0, 0) == 0
+    assert can_pin_scene(p_scenes, 1, 1) == 1
+    let ro_ok = plan_reorder_scene(4, 1, 1)
+    assert ro_ok.valid == 1 && ro_ok.target_index == 2
+    assert plan_reorder_scene(4, 0, -1).valid == 0
+    assert plan_reorder_scene(4, 3, 1).valid == 0
+
+    assert plan_theme_switch(THEME_CREMA, 0) == THEME_CREMA_DARK
+    assert plan_theme_switch(THEME_CREMA_DARK, 0) == THEME_CREMA
+    assert plan_theme_switch(THEME_CREMA, 1) == THEME_BLOOD_MOON
+    assert plan_theme_switch(THEME_BLOOD_MOON, 1) == THEME_CREMA
+
+    assert plan_startup_recovery(0, 0, 0, 0) == STARTUP_POLICY_FAIL_CLOSED
+    assert plan_startup_recovery(1, 0, 0, 0) == STARTUP_POLICY_CLEAN
+    assert plan_startup_recovery(1, 1, 0, 0) == STARTUP_POLICY_CONFIRM_RECOVERY
+    assert plan_startup_recovery(1, 0, 1, 0) == STARTUP_POLICY_CONFIRM_RECOVERY
+    assert plan_startup_recovery(1, 0, 0, 1) == STARTUP_POLICY_CONFIRM_RECOVERY
+
+    // Scene CRUD upsert/delete planner (A-S3-33)
+    let up_create = plan_upsert_scene(p_scenes, 99, 99)
+    assert up_create.action == CRUD_CREATE && up_create.target_index == 4
+    let up_update = plan_upsert_scene(p_scenes, 3, 3)
+    assert up_update.action == CRUD_UPDATE && up_update.target_index == 2
+    let del_ok = plan_delete_scene(p_scenes, 2, 2)
+    assert del_ok.action == CRUD_DELETE && del_ok.target_index == 1
+    let del_missing = plan_delete_scene(p_scenes, 77, 77)
+    assert del_missing.action == CRUD_NOOP
+    let dup_ids: [CSceneMeta; 2] = [p_scenes[0], p_scenes[0]]
+    assert plan_upsert_scene(dup_ids, 1, 1).action == CRUD_NOOP
+    assert plan_delete_scene(dup_ids, 1, 1).action == CRUD_NOOP
+}
+
+test "scene_library_hash_collision_and_wraparound" {
+    // Deterministically force 3 distinct UUIDs to hash to slot 15 (cap=16, mask=15) so probing wraps 15 -> 0 -> 1.
+    let mask: u64 = 15
+    let ids_hi: [u64; 3] = [0; 3]
+    let found: u64 = 0
+    let cand: u64 = 1
+    while found < 3 {
+        if (hash_uuid_pair(cand, 42) & mask) == 15 {
+            ids_hi[found] = cand
+            found += 1
+        }
+        cand += 1
+    }
+    let pool = std.bytes.of_str("AlphaBetaGamma")
+    let a = CSceneMeta { id_hi: ids_hi[0], id_lo: 42, name_offset: 0, name_len: 5, pinned: 1, has_mode: 1, mode: 1, voice: 0, level: 12, has_preset: 0, preset: 0, has_dsee: 0, dsee: 0 }
+    let b = CSceneMeta { id_hi: ids_hi[1], id_lo: 42, name_offset: 5, name_len: 4, pinned: 1, has_mode: 1, mode: 1, voice: 0, level: 12, has_preset: 0, preset: 0, has_dsee: 0, dsee: 0 }
+    let c = CSceneMeta { id_hi: ids_hi[2], id_lo: 42, name_offset: 9, name_len: 5, pinned: 1, has_mode: 1, mode: 1, voice: 0, level: 12, has_preset: 0, preset: 0, has_dsee: 0, dsee: 0 }
+    let unique_wrap: [CSceneMeta; 3] = [a, b, c]
+    assert validate_scene_library(unique_wrap, pool.view_of()) == 1
+    // Duplicate of the wrapped entry at slot 1 must be detected
+    let dup_wrap: [CSceneMeta; 3] = [a, b, CSceneMeta { id_hi: ids_hi[1], ..c }]
+    assert validate_scene_library(dup_wrap, pool.view_of()) == 0
+}

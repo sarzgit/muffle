@@ -1,0 +1,117 @@
+namespace muffle_core.wire
+
+pub const EQ_MANUAL_PRESET: u8 = 0xA0
+
+/// Layer 1: Permanent deny list. Checked first before anything else.
+/// F8 system setters (factory reset), 98 reboot, 24 power off, 2D firmware transfer,
+/// C4 JSON dump, and 34, 38, 3E firmware update status, parameters and transfer.
+pub fn is_forbidden_opcode(op: u8) -> bool {
+    op == 0xF8 || op == 0x98 || op == 0x24 || op == 0x2D
+        || op == 0xC4 || op == 0x34 || op == 0x38 || op == 0x3E
+}
+
+/// Layer 2: Fixed opcode allow list.
+pub fn is_allowed_opcode(op: u8) -> bool {
+    op == 0x00 || op == 0x04 || op == 0x12 || op == 0x22
+        || op == 0x50 || op == 0x56 || op == 0x58 || op == 0x5A
+        || op == 0x66 || op == 0x68 || op == 0xE6 || op == 0xE8 || op == 0xF6
+}
+
+pub fn is_setter_opcode(op: u8) -> bool {
+    op == 0x58 || op == 0x68 || op == 0xE8
+}
+
+pub fn check_opcode(op: u8) -> WireResult {
+    if is_forbidden_opcode(op) {
+        return err_result(WIRE_ERR_FORBIDDEN_OPCODE, op, 0)
+    }
+    if !is_allowed_opcode(op) {
+        return err_result(WIRE_ERR_OPCODE_NOT_ALLOWED, op, 0)
+    }
+    ok_result(0, 0)
+}
+
+/// Layer 3: Exact per-profile command shape validation.
+pub fn has_valid_shape(body: [u8], spec: ProfileSpec) -> bool {
+    let n = body.len()
+    if n == 0 { return false }
+    let op = body[0]
+
+    if op == 0x68 {
+        // Noise control: 68 <sub-type> 01 <on> <ambient> <focusOnVoice> <level 1..=20> [00 00 on 0x19]
+        let sub = spec.noise_sub_type
+        let expected_len: u64 = if sub == 0x19 { 9 } else if sub == 0x17 { 7 } else { return false }
+        if n != expected_len || body[1] != sub || body[2] != 0x01 { return false }
+        let on = body[3]
+        let ambient = body[4]
+        let voice = body[5]
+        let level = body[6]
+        if on > 1 || ambient > 1 || voice > 1 || level < 1 || level > 20 { return false }
+        if expected_len == 9 && (body[7] != 0x00 || body[8] != 0x00) { return false }
+        if on == 0 { return ambient == 0 && voice == 0 }
+        if ambient == 0 { return voice == 0 }
+        return true
+    }
+
+    if op == 0x58 {
+        let layout = spec.eq_layout
+        if layout == EQ_LAYOUT_NONE || n < 4 { return false }
+        let count_index: u64 = if layout == EQ_LAYOUT_ULT_SIX {
+            if n < 5 || body[1] != 0x03 || body[3] > 2 { return false }
+            4
+        } else {
+            if body[1] != 0x00 { return false }
+            3
+        }
+        let levels_len = n - (count_index + 1)
+        if levels_len == 0 {
+            return body[count_index] == 0 && spec_has_preset(spec, body[2])
+        }
+        let expected_bands = eq_band_count(layout)
+        let max_lvl = eq_max_level(layout)
+        if body[2] != EQ_MANUAL_PRESET || body[count_index].to_u64() != expected_bands || levels_len != expected_bands {
+            return false
+        }
+        for i in 0..expected_bands {
+            if body[count_index + 1 + i] > max_lvl { return false }
+        }
+        return true
+    }
+
+    if op == 0xE8 {
+        return spec.has_dsee != 0 && n == 3 && body[1] == 0x01 && body[2] <= 1
+    }
+
+    is_allowed_read(body, spec)
+}
+
+/// Full 3-layer OpcodeGate validation.
+pub fn validate_command(body: [u8], spec: ProfileSpec) -> WireResult {
+    if body.len() == 0 {
+        return err_result(WIRE_ERR_EMPTY_COMMAND, 0, 0)
+    }
+    let op = body[0]
+    let c = check_opcode(op)
+    if c.status != WIRE_OK {
+        return c
+    }
+    if !has_valid_shape(body, spec) {
+        return err_result(WIRE_ERR_MALFORMED_COMMAND, op, 0)
+    }
+    ok_result(0, 0)
+}
+
+/// Encodes a command through 3-layer OpcodeGate (table 1 0x0C only, seq 0 or 1).
+pub fn encode_command_into(body: [u8], seq: u8, data_type: u8, spec: ProfileSpec, mut out: [u8]) -> WireResult {
+    if data_type != KIND_COMMAND {
+        return err_result(WIRE_ERR_UNSUPPORTED_DATA_TYPE, data_type, 0)
+    }
+    if seq > 1 {
+        return err_result(WIRE_ERR_INVALID_SEQUENCE, seq, 0)
+    }
+    let v = validate_command(body, spec)
+    if v.status != WIRE_OK {
+        return v
+    }
+    frame_into(data_type, seq, body, mut out)
+}

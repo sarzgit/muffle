@@ -2,6 +2,52 @@ import Foundation
 import MuffleWire
 import Observation
 
+/// Snapshot of transport integrity and noise-observation validity captured when an edit is accepted,
+/// carried across `HeadsetModel` coalescing and `SessionEngine` setter queues so intervening wire
+/// corruption or noise invalidation before submission always rejects stale edits (A10-S2-01, A10-S2-02, A10-S2-05).
+public struct ControlAdmissionToken: Sendable, Equatable {
+    let integrityEpoch: UInt64
+    let droppedFrames: Int
+    let malformedEpoch: UInt64
+    let noiseInvalidationEpoch: UInt64
+
+    package init(
+        integrityEpoch: UInt64,
+        droppedFrames: Int,
+        malformedEpoch: UInt64,
+        noiseInvalidationEpoch: UInt64
+    ) {
+        self.integrityEpoch = integrityEpoch
+        self.droppedFrames = droppedFrames
+        self.malformedEpoch = malformedEpoch
+        self.noiseInvalidationEpoch = noiseInvalidationEpoch
+    }
+}
+
+/// Snapshot of verified live EQ capability, revocation generations, and transport integrity captured
+/// at the moment a user edit is accepted by `HeadsetModel`, carried across coalescing so intervening
+/// revocation/regrant or transport corruption can never be forgotten before admission (A9-S2-01, A10-S2-01).
+public struct EQAdmissionToken: Sendable, Equatable {
+    public let preset: UInt8
+    let allEpoch: UInt64
+    let presetEpoch: UInt64
+    let integrity: ControlAdmissionToken
+
+    package init(
+        preset: UInt8,
+        allEpoch: UInt64,
+        presetEpoch: UInt64,
+        integrity: ControlAdmissionToken = ControlAdmissionToken(
+            integrityEpoch: 0, droppedFrames: 0, malformedEpoch: 0, noiseInvalidationEpoch: 0
+        )
+    ) {
+        self.preset = preset
+        self.allEpoch = allEpoch
+        self.presetEpoch = presetEpoch
+        self.integrity = integrity
+    }
+}
+
 /// What the model needs from an open session. `HeadsetSession` is the real one; tests use a fake.
 @MainActor
 public protocol HeadsetControl: AnyObject {
@@ -17,9 +63,16 @@ public protocol HeadsetControl: AnyObject {
     var isClosed: Bool { get }
     func refreshLive() async throws
     func setNoise(_ target: NoiseControl) async throws
+    func captureNoiseAdmission(target: NoiseControl, inheritsLevel: Bool) -> ControlAdmissionToken?
+    func setNoise(_ target: NoiseControl, inheritsLevel: Bool, admission: ControlAdmissionToken) async throws
     func selectPreset(_ code: UInt8) async throws
     func setManualCurve(_ decibels: [Int]) async throws
+    func captureEQAdmission(for preset: UInt8, manualCurve: [Int]?) -> EQAdmissionToken?
+    func selectPreset(_ code: UInt8, admission: EQAdmissionToken) async throws
+    func setManualCurve(_ decibels: [Int], admission: EQAdmissionToken) async throws
     func setDSEE(_ enabled: Bool) async throws
+    func captureDSEEAdmission() -> ControlAdmissionToken?
+    func setDSEE(_ enabled: Bool, admission: ControlAdmissionToken) async throws
     func close()
 }
 
@@ -27,6 +80,30 @@ public extension HeadsetControl {
     var address: String { "" }
     var coordinator: HeadsetCoordinator? { nil }
     func refreshBattery() async throws { try await refreshLive() }
+    func captureNoiseAdmission(target: NoiseControl, inheritsLevel: Bool) -> ControlAdmissionToken? {
+        ControlAdmissionToken(integrityEpoch: 0, droppedFrames: 0, malformedEpoch: 0, noiseInvalidationEpoch: 0)
+    }
+    func setNoise(_ target: NoiseControl, inheritsLevel: Bool, admission: ControlAdmissionToken) async throws {
+        try await setNoise(target)
+    }
+    func captureEQAdmission(for preset: UInt8, manualCurve: [Int]?) -> EQAdmissionToken? {
+        EQAdmissionToken(preset: preset, allEpoch: 0, presetEpoch: 0)
+    }
+    func captureEQAdmission(for preset: UInt8) -> EQAdmissionToken? {
+        captureEQAdmission(for: preset, manualCurve: nil)
+    }
+    func selectPreset(_ code: UInt8, admission: EQAdmissionToken) async throws {
+        try await selectPreset(code)
+    }
+    func setManualCurve(_ decibels: [Int], admission: EQAdmissionToken) async throws {
+        try await setManualCurve(decibels)
+    }
+    func captureDSEEAdmission() -> ControlAdmissionToken? {
+        ControlAdmissionToken(integrityEpoch: 0, droppedFrames: 0, malformedEpoch: 0, noiseInvalidationEpoch: 0)
+    }
+    func setDSEE(_ enabled: Bool, admission: ControlAdmissionToken) async throws {
+        try await setDSEE(enabled)
+    }
 }
 
 extension HeadsetSession: HeadsetControl {}
@@ -47,6 +124,17 @@ public final class HeadsetModel {
 
     public private(set) var connection: Connection = .idle
     public private(set) var state = HeadsetState()
+    // Fine-grained live state sub-properties (#32): each only mutates when its own value changes so
+    // battery ticks never invalidate EQ, Scenes, Noise, or layout views.
+    public private(set) var liveNoise: NoiseControl?
+    public private(set) var liveEqualizer: EqualizerSetting?
+    public private(set) var liveEqualizerCapability: EqualizerCapability?
+    public private(set) var liveBandFrequencies: [Int]?
+    public private(set) var liveDSEE: Bool?
+    public private(set) var liveBattery: Battery?
+    public private(set) var liveEarbuds: EarbudBattery?
+    public private(set) var liveCodec: Codec?
+    public private(set) var liveFirmware: String?
     public private(set) var deviceAddress: String?
     @ObservationIgnored public var onDeviceChange: ((String?) -> Void)?
     @ObservationIgnored public var onBatterySample: ((Battery) -> Void)?
@@ -55,6 +143,10 @@ public final class HeadsetModel {
     public private(set) var quickListening = false
     public private(set) var controlRevision = 0
     public private(set) var quickListenNeedsRecovery = false
+    /// Session generation and coordinator where Quick Listen was last interrupted after a write,
+    /// ensuring recovery requires BOTH explicit acknowledgement AND a newly verified session (A9-S2-05).
+    @ObservationIgnored private var quickListenFailedGeneration: Int?
+    @ObservationIgnored private weak var quickListenFailedCoordinator: HeadsetCoordinator?
     @ObservationIgnored private var coordinator = HeadsetCoordinator()
     @ObservationIgnored private var action: HeadsetAction?
     @ObservationIgnored private var holdFailure: ActionFailure?
@@ -94,6 +186,29 @@ public final class HeadsetModel {
     }
 
     public var isConnected: Bool { connection == .connected }
+
+    /// Projection of control-only fields (noise, equalizer, DSEE) without reading battery, codec,
+    /// or firmware so scene-match observation never re-runs on battery ticks (#32, #35).
+    public var liveControlState: HeadsetState {
+        var s = HeadsetState()
+        s.noise = liveNoise
+        s.equalizer = liveEqualizer
+        s.dsee = liveDSEE
+        return s
+    }
+
+    private func applyState(_ next: HeadsetState) {
+        if state != next { state = next }
+        if liveNoise != next.noise { liveNoise = next.noise }
+        if liveEqualizer != next.equalizer { liveEqualizer = next.equalizer }
+        if liveEqualizerCapability != next.equalizerCapability { liveEqualizerCapability = next.equalizerCapability }
+        if liveBandFrequencies != next.bandFrequencies { liveBandFrequencies = next.bandFrequencies }
+        if liveDSEE != next.dsee { liveDSEE = next.dsee }
+        if liveBattery != next.battery { liveBattery = next.battery }
+        if liveEarbuds != next.earbuds { liveEarbuds = next.earbuds }
+        if liveCodec != next.codec { liveCodec = next.codec }
+        if liveFirmware != next.firmware { liveFirmware = next.firmware }
+    }
 
     private var isNotSupported: Bool {
         if case .notSupported = connection { return true }
@@ -179,7 +294,7 @@ public final class HeadsetModel {
         deviceName = opened.deviceName
         profile = opened.profile
         lastFocusOnVoice = false
-        state = opened.state
+        applyState(opened.state)
         rememberFocus(state.noise)
         lastRefreshed = .now
         bluetoothDenied = false
@@ -203,7 +318,7 @@ public final class HeadsetModel {
         opened.onStateChange = { [weak self] newState in
             guard let self, generation == owner else { return }
             if session?.coordinator == nil || profile != .wh1000xm6 { rememberFocus(newState.noise) }
-            state = keepingUnsent(newState)
+            applyState(keepingUnsent(newState))
         }
         opened.onClose = { [weak self] reason in
             guard let self, generation == owner else { return }
@@ -232,7 +347,11 @@ public final class HeadsetModel {
         if let action {
             let error = ActionFailure.disconnected
             if action.hold {
-                quickListenNeedsRecovery = action.changed
+                if action.changed {
+                    quickListenNeedsRecovery = true
+                    quickListenFailedGeneration = generation
+                    quickListenFailedCoordinator = action.coordinator
+                }
                 holdFailure = error
             }
             action.resolve(.failure(error))
@@ -244,7 +363,7 @@ public final class HeadsetModel {
         session = nil
         pending.removeAll()
         running.removeAll()
-        state = HeadsetState()
+        applyState(HeadsetState())
         lastRefreshed = nil
         bluetoothDenied = reason == .bluetoothDenied
         connection = .unavailable(Self.describe(reason))
@@ -263,38 +382,62 @@ public final class HeadsetModel {
 
     // MARK: - Changes
 
-    public func setNoise(_ target: NoiseControl) {
-        guard !actionBusy, session != nil else { return }
+    public func setNoise(_ target: NoiseControl, inheritsLevel: Bool = false) {
+        guard !actionBusy, let session else { return }
+        guard let admission = session.captureNoiseAdmission(target: target, inheritsLevel: inheritsLevel) else {
+            message = Self.describe(HeadsetError.notConfirmed)
+            return
+        }
         if target.mode == .ambient { suppressTemporaryEcho = false }
         rememberFocus(target)
-        state.noise = target
-        submit(.noise) { try await $0.setNoise(target) }
+        var next = state
+        next.noise = target
+        applyState(next)
+        submit(.noise) { try await $0.setNoise(target, inheritsLevel: inheritsLevel, admission: admission) }
     }
 
     /// Counts preset picks, including re-picking the current one, so pending curve edits can be dropped.
     public private(set) var presetSelections = 0
 
     public func selectPreset(_ code: UInt8) {
-        guard !actionBusy, session != nil else { return }
+        guard !actionBusy, let session else { return }
+        guard let admission = session.captureEQAdmission(for: code, manualCurve: nil) else {
+            message = Self.describe(HeadsetError.refused(.malformedCommand(0x58)))
+            return
+        }
         presetSelections += 1
         if var eq = state.equalizer {
             eq.preset = code
-            state.equalizer = eq
+            var next = state
+            next.equalizer = eq
+            applyState(next)
         }
-        submit(.equalizer) { try await $0.selectPreset(code) }
+        submit(.equalizer) { try await $0.selectPreset(code, admission: admission) }
     }
 
     /// A manual curve in dB, 31 Hz first.
     public func setCurve(_ decibels: [Int]) {
-        guard !actionBusy, session != nil else { return }
-        state.equalizer = EqualizerSetting(preset: Equalizer.manualPreset, bands: decibels)
-        submit(.equalizer) { try await $0.setManualCurve(decibels) }
+        guard !actionBusy, let session else { return }
+        guard let admission = session.captureEQAdmission(for: Equalizer.manualPreset, manualCurve: decibels) else {
+            message = Self.describe(HeadsetError.refused(.malformedCommand(0x58)))
+            return
+        }
+        var next = state
+        next.equalizer = EqualizerSetting(preset: Equalizer.manualPreset, bands: decibels)
+        applyState(next)
+        submit(.equalizer) { try await $0.setManualCurve(decibels, admission: admission) }
     }
 
     public func setDSEE(_ enabled: Bool) {
-        guard !actionBusy, session != nil else { return }
-        state.dsee = enabled
-        submit(.dsee) { try await $0.setDSEE(enabled) }
+        guard !actionBusy, let session else { return }
+        guard let admission = session.captureDSEEAdmission() else {
+            message = Self.describe(HeadsetError.refused(.malformedCommand(0xE8)))
+            return
+        }
+        var next = state
+        next.dsee = enabled
+        applyState(next)
+        submit(.dsee) { try await $0.setDSEE(enabled, admission: admission) }
     }
 
     private func submit(_ control: Control, _ change: @escaping @MainActor (any HeadsetControl) async throws -> Void) {
@@ -313,7 +456,17 @@ public final class HeadsetModel {
                 try await change(session)
                 if generation == owner { message = nil }
             } catch {
-                if generation == owner { message = Self.describe(error) }
+                if generation == owner {
+                    message = Self.describe(error)
+                    // Invalidate pending coalesced edits AND any coordinator action waiting for
+                    // manual writes to settle on confirmation/integrity failure (A2-S2-04, A3-S2-05).
+                    pending.removeAll()
+                    let actionError: ActionFailure = switch error as? HeadsetError {
+                    case .disconnected, .timedOut: .disconnected
+                    default: .malformed
+                    }
+                    coordinator.failWaiting(with: actionError)
+                }
             }
         }
         // The session changed underneath: its state was already reset, so leave everything alone.
@@ -321,7 +474,7 @@ public final class HeadsetModel {
         running.remove(control)
         // Settle this control on what the headphones report; others still sending keep their values.
         if let session {
-            state = keepingUnsent(session.state)
+            applyState(keepingUnsent(session.state))
             if control == .noise { rememberFocus(session.state.noise) }
         }
         coordinator.endManual()
@@ -370,11 +523,48 @@ extension HeadsetModel {
         return operation
     }
 
+    /// True when a newly verified WH-1000XM6 session distinct from the interrupted session is active
+    /// and no hold is running, allowing explicit user acknowledgement to clear recovery (A9-S2-05).
+    public var canAcknowledgeQuickListenRecovery: Bool {
+        guard quickListenNeedsRecovery else { return true }
+        guard isConnected,
+              let session, !session.isClosed,
+              profile == .wh1000xm6,
+              action == nil, !quickListening,
+              let failedGen = quickListenFailedGeneration,
+              generation != failedGen else {
+            return false
+        }
+        if let failedCoordinator = quickListenFailedCoordinator,
+           session.coordinator === failedCoordinator {
+            return false
+        }
+        return true
+    }
+
+    /// Deliberate recovery transition after an interrupted Quick Listen hold (A9-S2-05).
+    /// Succeeds ONLY after explicit acknowledgement on a newly verified WH-1000XM6 session; never
+    /// clears the failed session's `disableRestoration()` prohibition.
+    @discardableResult
+    public func acknowledgeQuickListenRecovery() -> Bool {
+        guard quickListenNeedsRecovery else { return true }
+        guard canAcknowledgeQuickListenRecovery else { return false }
+        quickListenNeedsRecovery = false
+        quickListenFailedGeneration = nil
+        quickListenFailedCoordinator = nil
+        holdFailure = nil
+        return true
+    }
+
     private func finish(_ operation: HeadsetAction, failure: ActionFailure? = nil) {
         guard action === operation else { return }
         if operation.hold {
             quickListening = false
-            quickListenNeedsRecovery = operation.changed && failure != nil
+            if operation.changed && failure != nil {
+                quickListenNeedsRecovery = true
+                quickListenFailedGeneration = generation
+                quickListenFailedCoordinator = operation.coordinator
+            }
             holdFailure = operation.changed ? failure : nil
             if operation.changed { suppressTemporaryEcho = true }
         }
@@ -390,7 +580,7 @@ extension HeadsetModel {
         do {
             try await operation.start()
             try coordinator.check(operation)
-            if let session { state = session.state }
+            if let session { applyState(session.state) }
             if noise?.mode == .ambient { rememberFocus(state.noise) }
             finish(operation)
         } catch {
@@ -401,6 +591,7 @@ extension HeadsetModel {
     }
 
     public func beginQuickListen() async throws {
+        guard !quickListenNeedsRecovery else { throw ActionFailure.restore }
         let operation = try claim(noise: HeadsetAction.temporary, preset: nil, dsee: nil, hold: true)
         holdFailure = nil
         do {

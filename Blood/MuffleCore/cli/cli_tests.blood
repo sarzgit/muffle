@@ -1,0 +1,214 @@
+namespace muffle_core.cli
+
+fn join_nul(parts: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        b.push_str(parts[i])
+        b.push_byte(0)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn pack_names(parts: [str]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        let len = parts[i].len()
+        b.push_byte(((len >> 8) & 0xFF).to_u8())
+        b.push_byte((len & 0xFF).to_u8())
+        b.push_str(parts[i])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn eq_bytes_str(buf: [u8], n: u64, expected: str) -> bool {
+    if n != expected.len() { return false }
+    for i in 0..n {
+        if buf[i] != expected.byte(i) { return false }
+    }
+    true
+}
+
+test "cli parser enforces strict v0.3.0 commands and read-only flags" {
+    let st = parse_nul_args(join_nul(["status"]))
+    assert st.kind == CLI_STATUS && st.is_read_only == 1
+
+    let pr = parse_nul_args(join_nul(["probe"]))
+    assert pr.kind == CLI_PROBE && pr.is_read_only == 1
+
+    let json_flag = parse_nul_args(join_nul(["status", "--json"]))
+    assert json_flag.kind == CLI_INVALID
+
+    let amb = parse_nul_args(join_nul(["noise", "ambient", "15", "voice"]))
+    assert amb.kind == CLI_NOISE && amb.is_read_only == 0
+        && amb.noise_mode == 2 && amb.has_level == 1 && amb.level == 15 && amb.focus_on_voice == 1
+
+    let amb_zero = parse_nul_args(join_nul(["noise", "ambient", "0"]))
+    assert amb_zero.kind == CLI_INVALID
+
+    let bands = parse_nul_args(join_nul(["eq", "bands", "6", "4", "2", "0", "-2", "-4"]))
+    assert bands.kind == CLI_EQ_BANDS && bands.is_read_only == 0
+        && bands.band_count == 6 && bands.b0 == 6 && bands.b5 == -4
+
+    let bad_bands = parse_nul_args(join_nul(["eq", "bands", "11", "0", "0", "0", "0", "0"]))
+    assert bad_bands.kind == CLI_INVALID
+
+    let dsee_on = parse_nul_args(join_nul(["dsee", "on"]))
+    assert dsee_on.kind == CLI_DSEE && dsee_on.is_read_only == 0 && dsee_on.dsee_enabled == 1
+
+    let plus_amb = parse_nul_args(join_nul(["noise", "ambient", "+5"]))
+    assert plus_amb.kind == CLI_NOISE && plus_amb.has_level == 1 && plus_amb.level == 5
+    let plus_bands = parse_nul_args(join_nul(["eq", "bands", "+5", "-2", "0", "+1", "0", "+10"]))
+    assert plus_bands.kind == CLI_EQ_BANDS && plus_bands.band_count == 6 && plus_bands.b0 == 5 && plus_bands.b5 == 10
+    assert parse_nul_args(join_nul(["noise", "ambient", "+"])).kind == CLI_INVALID
+    assert parse_nul_args(join_nul(["noise", "ambient", "+-5"])).kind == CLI_INVALID
+
+    let padded_amb = parse_nul_args(join_nul(["noise", "ambient", "0000000000000005"]))
+    assert padded_amb.kind == CLI_NOISE && padded_amb.has_level == 1 && padded_amb.level == 5
+    let padded_neg = parse_nul_args(join_nul(["eq", "bands", "-0000000000000006", "0", "0", "0", "0", "0"]))
+    assert padded_neg.kind == CLI_EQ_BANDS && padded_neg.b0 == -6
+    assert parse_nul_args(join_nul(["noise", "ambient", "99999999999999999999"])).kind == CLI_INVALID
+}
+
+test "cli formatters match v0.3.0 describe output byte for byte" {
+    let buf: [u8; 256] = [0; 256]
+
+    let name = std.bytes.of_str("WH-1000XM6")
+    let rh1 = format_header(name, 1, mut buf[0..256])
+    assert rh1.status == 0 && eq_bytes_str(buf[0..256], rh1.written, "WH-1000XM6")
+    let rh2 = format_header(name, 0, mut buf[0..256])
+    assert rh2.status == 0 && eq_bytes_str(buf[0..256], rh2.written, "WH-1000XM6 (untested with Muffle)")
+
+    let rb1 = format_battery_line(1, 85, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, mut buf[0..256])
+    assert rb1.status == 0 && eq_bytes_str(buf[0..256], rb1.written, "  battery        85% (charging)")
+    let rb2 = format_battery_line(0, 0, 0, 1, 90, 0, 1, 85, 0, 1, 50, 1, mut buf[0..256])
+    assert rb2.status == 0 && eq_bytes_str(buf[0..256], rb2.written, "  battery        L 90%, R 85%, case 50% (charging)")
+
+    let rc = format_labeled_line(0, std.bytes.of_str("AAC"), mut buf[0..256])
+    assert rc.status == 0 && eq_bytes_str(buf[0..256], rc.written, "  codec          AAC")
+    let rf = format_labeled_line(1, std.bytes.of_str("3.1.5"), mut buf[0..256])
+    assert rf.status == 0 && eq_bytes_str(buf[0..256], rf.written, "  firmware       3.1.5")
+
+    let freqs: [i32; 3] = [31, 500, 16000]
+    let vals: [i32; 3] = [2, 0, -3]
+    let req = format_eq_line(std.bytes.of_str("Heavy"), 0, freqs, vals, mut buf[0..256])
+    assert req.status == 0 && eq_bytes_str(buf[0..256], req.written, "  equalizer      Heavy  31:+2 500:0 16k:-3")
+
+    let empty_f: [i32; 0] = []
+    let cb_vals: [i32; 6] = [4, 0, -1, 2, 0, -2]
+    let req2 = format_eq_line(std.bytes.of_str("Manual"), 1, empty_f, cb_vals, mut buf[0..256])
+    assert req2.status == 0 && eq_bytes_str(buf[0..256], req2.written, "  equalizer      Manual  Bass:+4 400:0 1k:-1 2.5k:+2 6.3k:0 16k:-2")
+
+    let hx = format_hex([0x0A, 0x3E, 0xFF], mut buf[0..256])
+    assert hx.status == 0 && eq_bytes_str(buf[0..256], hx.written, "0A 3E FF")
+
+    let r = format_noise_desc(2, 15, 1, mut buf[0..256])
+    assert r.status == 0 && eq_bytes_str(buf[0..256], r.written, "ambient sound, level 15, focus on voice")
+    let rd = format_dsee_line(1, mut buf[0..256])
+    assert rd.status == 0 && eq_bytes_str(buf[0..256], rd.written, "  DSEE Extreme   on")
+    let rs = format_speak_line(0, mut buf[0..256])
+    assert rs.status == 0 && eq_bytes_str(buf[0..256], rs.written, "  Speak-to-Chat  off (read-only)")
+
+    // Int32.min widening safety in EQ formatter (N4-S2-03)
+    let min_freqs: [i32; 1] = [-2147483648]
+    let min_bands: [i32; 1] = [-2147483648]
+    let rmin = format_eq_line(std.bytes.of_str("X"), 0, min_freqs, min_bands, mut buf[0..256])
+    assert rmin.status == 0 && eq_bytes_str(buf[0..256], rmin.written, "  equalizer      X  -2147483648:-2147483648")
+}
+
+test "cli preset resolver and model-specific execution planner match v0.3.0 parity" {
+    let codes: [u8; 3] = [0x00, 0x30, 0xA1]
+    let names = pack_names(["Off", "Heavy", "Custom 1"])
+    assert resolve_preset(std.bytes.of_str("heavy"), codes, names) == 0x30
+    assert resolve_preset(std.bytes.of_str("Custom 1"), codes, names) == 0xA1
+    assert resolve_preset(std.bytes.of_str("0xA1"), codes, names) == 0xA1
+    assert resolve_preset(std.bytes.of_str("30"), codes, names) == 0x30
+    assert resolve_preset(std.bytes.of_str("0x0030"), codes, names) == 0x30
+    assert resolve_preset(std.bytes.of_str("000000A1"), codes, names) == 0xA1
+    assert resolve_preset(std.bytes.of_str("0x100"), codes, names) == -1
+    assert resolve_preset(std.bytes.of_str("0x1000000000000000"), codes, names) == -1
+    assert resolve_preset(std.bytes.of_str("FF"), codes, names) == -1
+
+    // Embedded NUL in preset name preserves exact 1-to-1 slots for following presets (A12-S2-03)
+    let nul_codes: [u8; 2] = [0x00, 0x10]
+    let nul_packed: [u8; 12] = [0, 2, 0x58, 0x00, 0, 6, 0x42, 0x72, 0x69, 0x67, 0x68, 0x74] // "X\0", "Bright"
+    let nul_q_x: [u8; 2] = [0x78, 0x00]
+    assert resolve_preset(std.bytes.of_str("Bright"), nul_codes, nul_packed) == 0x10
+    assert resolve_preset(nul_q_x, nul_codes, nul_packed) == 0x00
+
+    // Signed hex parity matching Swift UInt8(digits, radix: 16) (A6-S2-06)
+    assert resolve_preset(std.bytes.of_str("+30"), codes, names) == 0x30
+    assert resolve_preset(std.bytes.of_str("0x+30"), codes, names) == 0x30
+    assert resolve_preset(std.bytes.of_str("-0"), codes, names) == 0x00
+    assert resolve_preset(std.bytes.of_str("0x-00"), codes, names) == 0x00
+    assert resolve_preset(std.bytes.of_str("-1"), codes, names) == -1
+    assert resolve_preset(std.bytes.of_str("-30"), codes, names) == -1
+    assert resolve_preset(std.bytes.of_str("+0x30"), codes, names) == -1
+    assert resolve_preset(std.bytes.of_str("0x+"), codes, names) == -1
+
+    // Unicode case-folding + NFC/NFD canonical equivalence parity (A5-S2-08, A6-S2-06)
+    let uni_codes: [u8; 2] = [0x30, 0x31]
+    let uni_names = pack_names(["Café", "ÉQ"])
+    assert resolve_preset(std.bytes.of_str("CAFÉ"), uni_codes, uni_names) == 0x30
+    assert resolve_preset(std.bytes.of_str("éq"), uni_codes, uni_names) == 0x31
+    let nfd_cafe: [u8; 6] = [67, 97, 102, 101, 0xCC, 0x81] // "Cafe\u{0301}"
+    assert resolve_preset(nfd_cafe, uni_codes, uni_names) == 0x30
+
+    let xm6 = muffle_core.wire.profile_spec(muffle_core.wire.PROFILE_WH1000XM6)
+    let ult = muffle_core.wire.profile_spec(muffle_core.wire.PROFILE_ULT_WEAR)
+
+    // Noise merges existing stored ambient level when CLI omits level
+    let amb_no_lvl = parse_nul_args(join_nul(["noise", "ambient", "voice"]))
+    let p_amb = plan_cli_execution(amb_no_lvl, xm6, 1, 14, -1)
+    assert p_amb.action_kind == CLI_PLAN_SET_NOISE && p_amb.noise_mode == 2 && p_amb.noise_voice == 1 && p_amb.noise_level == 14
+
+    // XM6 rejects 6-band or out-of-range (+/-7) bands; ULT accepts 6-band +/-10
+    let b6 = parse_nul_args(join_nul(["eq", "bands", "10", "0", "0", "0", "0", "-10"]))
+    assert plan_cli_execution(b6, xm6, 0, 10, -1).action_kind == CLI_PLAN_ERR_INVALID_BANDS
+    assert plan_cli_execution(b6, ult, 0, 10, -1).action_kind == CLI_PLAN_SET_BANDS
+
+    // ULT rejects DSEE
+    let dsee = parse_nul_args(join_nul(["dsee", "on"]))
+    assert plan_cli_execution(dsee, ult, 0, 10, -1).action_kind == CLI_PLAN_ERR_UNSUPPORTED
+    assert plan_cli_execution(dsee, xm6, 0, 10, -1).action_kind == CLI_PLAN_SET_DSEE
+
+    // Ring-above (Å <-> A + U+030A) and caron (ǰ <-> J + U+030C) canonical parity in BOTH directions (A7-S2-10)
+    let ring_codes: [u8; 1] = [0x31]
+    let ring_nfc_name: [u8; 4] = [0, 2, 0xC3, 0x85]        // len=2 "Å"
+    let ring_nfd_name: [u8; 5] = [0, 3, 0x41, 0xCC, 0x8A]  // len=3 "A\u{030A}"
+    let ring_nfd_q: [u8; 3] = [0x41, 0xCC, 0x8A]        // "A\u{030A}"
+    let ring_nfc_q: [u8; 2] = [0xC3, 0x85]              // "Å"
+    assert resolve_preset(ring_nfd_q, ring_codes, ring_nfc_name) == 0x31
+    assert resolve_preset(ring_nfc_q, ring_codes, ring_nfd_name) == 0x31
+
+    let caron_codes: [u8; 1] = [0x32]
+    let caron_nfc_name: [u8; 4] = [0, 2, 0xC7, 0xB0]       // len=2 "ǰ" (U+01F0)
+    let caron_nfd_name: [u8; 5] = [0, 3, 0x4A, 0xCC, 0x8C] // len=3 "J\u{030C}"
+    let caron_nfd_q: [u8; 3] = [0x4A, 0xCC, 0x8C]       // "J\u{030C}"
+    let caron_nfc_q: [u8; 2] = [0xC7, 0xB0]             // "ǰ"
+    assert resolve_preset(caron_nfd_q, caron_codes, caron_nfc_name) == 0x32
+    assert resolve_preset(caron_nfc_q, caron_codes, caron_nfd_name) == 0x32
+
+    // Inheriting CLI noise commands MUST fail closed without verified noise (never invent level 10) (A8-S2-02)
+    let amb_no_lvl = parse_nul_args(join_nul(["noise", "ambient"]))
+    assert plan_cli_execution(amb_no_lvl, xm6, 0, 10, -1).action_kind == CLI_PLAN_ERR_UNVERIFIED_NOISE
+    assert plan_cli_execution(amb_no_lvl, xm6, 1, 0, -1).action_kind == CLI_PLAN_ERR_UNVERIFIED_NOISE
+    let amb_ok = plan_cli_execution(amb_no_lvl, xm6, 1, 15, -1)
+    assert amb_ok.action_kind == CLI_PLAN_SET_NOISE && amb_ok.noise_level == 15
+    // Explicit level still works without prior noise metadata
+    let amb_exp = parse_nul_args(join_nul(["noise", "ambient", "15"]))
+    let amb_exp_plan = plan_cli_execution(amb_exp, xm6, 0, 0, -1)
+    assert amb_exp_plan.action_kind == CLI_PLAN_SET_NOISE && amb_exp_plan.noise_level == 15
+
+    // Advertised but profile-disallowed preset (0xA3 on XM6) distinguishes refused from unknown (A8-S2-09)
+    let p_cmd = parse_nul_args(join_nul(["eq", "preset", "Custom 3"]))
+    assert plan_cli_execution(p_cmd, xm6, 0, 10, 0xA3).action_kind == CLI_PLAN_ERR_PRESET_REFUSED
+    assert plan_cli_execution(p_cmd, xm6, 0, 10, -1).action_kind == CLI_PLAN_ERR_UNKNOWN_PRESET
+
+    // CLI exit-code classifier parity (A8-S2-08)
+    assert cli_exit_code(CLI_OUTCOME_OK) == 0
+    assert cli_exit_code(CLI_OUTCOME_HELP) == 0
+    assert cli_exit_code(CLI_OUTCOME_RUNTIME_ERROR) == 1
+    assert cli_exit_code(CLI_OUTCOME_REFUSED) == 1
+    assert cli_exit_code(CLI_OUTCOME_USAGE_ERROR) == 2
+    assert cli_exit_code(255) == 1
+}

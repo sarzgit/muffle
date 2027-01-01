@@ -1,0 +1,1432 @@
+namespace muffle_uikit
+
+// Full native Blood `pkg/ui` Metal Crema / Crema Dark / Blood Moon view tree (Variant B).
+// Shares exact palettes, EQ projection, battery presentation, Blood Moon kinematics, and
+// history chart layout with Variant A via `muffle_core.ui_state`.
+
+fn font_body(size: f32, face: u8 = ui.FACE_MEDIUM, align: ui.TextAlign = ui.TextAlign.Left) -> ui.Font {
+    ui.Font {
+        size_pt: size,
+        face: face,
+        align: align,
+        explicit_face: true,
+        tabular_digits: face == ui.FACE_TABULAR_MONO || face == ui.FACE_MONO,
+    }
+}
+
+fn dome_battery_color(pal: muffle_core.ui_state.CPanelPalette, dome_color_code: u8) -> ui.Color {
+    match dome_color_code {
+        1u8 => rgb(0xF0A45Cu32)
+        2u8 => rgb(0xF25F5Cu32)
+        3u8 => rgb(0x804000u32)
+        4u8 => rgb(0xA31911u32)
+        _ => rgb(pal.dome_ink)
+    }
+}
+
+fn panel_battery_color(pal: muffle_core.ui_state.CPanelPalette, panel_color_code: u8) -> ui.Color {
+    match panel_color_code {
+        2u8 => rgb(0xF25F5Cu32)
+        1u8 => rgb(0xF0A45Cu32)
+        _ => rgb(pal.text)
+    }
+}
+
+pub fn draw_panel(s: AppState, mut v: ui.View<Msg>) {
+    let pal = muffle_core.ui_state.panel_palette(s.header.theme_code)
+    let root_st = v.style(ui.Style {
+        bg: .Some(rgb(pal.ground)),
+        color: .Some(rgb(pal.text)),
+        clip_children: true,
+    })
+
+    v.stack("root", ui.Box { w: .Fixed { pt: 398.0 }, h: .Fill, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 119u32 }, ui.Mods { cmd: true }, Msg.ClosePanel)
+        v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods { cmd: true }, Msg.QuitApp)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.ClosePanel)
+
+        v.col("shell", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            draw_dome_header(s, pal, mut v)
+
+            let body_pad = ui.Insets { left: 9.0, top: 8.0, right: 9.0, bottom: 9.0, specified: true }
+            v.scroll("body-scroll", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 6.0, pad: body_pad }) { mut v =>
+                    if s.show_history {
+                        draw_history(s, pal, mut v)
+                    } else if s.header.connection_state == 2u8 {
+                        draw_connected(s, pal, mut v)
+                    } else {
+                        draw_offline(s, pal, mut v)
+                    }
+                    draw_messages(s, pal, mut v)
+                    draw_footer(s, pal, mut v)
+                }
+            }
+        }
+
+        // Blood Moon crimson drips overlay (mounted only when Blood Moon + XM6 + noise + controls visible).
+        if s.header.theme_code == muffle_core.ui_state.THEME_BLOOD_MOON
+            && s.header.supported != 0u8
+            && s.header.has_noise != 0u8
+            && !s.show_history {
+            let elapsed = if s.header.reduced_motion != 0u8 { 0.7 } else { s.blood_moon_elapsed }
+            let ph = panel_height(s)
+            v.canvas_static("blood-drips", ui.Size { w: 398.0, h: ph }) { mut c =>
+                paint_blood_moon_drips(mut c, 398.0, ph, elapsed)
+            }
+            v.decorative()
+        }
+    }
+}
+
+fn draw_dome_header(s: AppState, pal: muffle_core.ui_state.CPanelPalette, mut v: ui.View<Msg>) {
+    let connected = s.header.connection_state == 2u8
+    let theme_code = s.header.theme_code
+    let dome_h = muffle_core.ui_state.CONSOLE_DOME_HEIGHT.to_f32()
+    let dome_st = v.style(ui.Style {
+        bg: .Some(rgb(pal.dome_outer)),
+        gradient: .Some(ui.Gradient { from: rgb(pal.dome_inner), to: rgb(pal.dome_outer), vertical: true }),
+        clip_children: true,
+    })
+
+    v.stack("dome", ui.Box { w: .Fill, h: .Fixed { pt: dome_h }, style: dome_st }) { mut v =>
+        let div_st = v.style(ui.Style { bg: .Some(rgb(pal.dome_border)) })
+        v.col("dome-rule-wrap", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+            v.rect("dome-rule", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: div_st })
+        }
+        v.decorative()
+
+        // Native GPU circular Blood Moon disc behind the 3D headphones (zero triangle seams).
+        if connected && theme_code == muffle_core.ui_state.THEME_BLOOD_MOON {
+            let moon_st = v.style(ui.Style {
+                bg: .Some(rgb(pal.dome_fill, 0.65)),
+                corners: ui.CornerShape.Circle,
+            })
+            let moon_pad = ui.Insets { left: 174.0, top: 4.0, right: 0.0, bottom: 0.0, specified: true }
+            v.row("moon-wrap", ui.Box { w: .Fill, h: .Fill, pad: moon_pad, align: .Center }) { mut v =>
+                v.rect("moon-disc", ui.Box { w: .Fixed { pt: 86.0 }, h: .Fixed { pt: 86.0 }, style: moon_st })
+            }
+            v.decorative()
+        }
+
+        // 2. Centered interactive 3D SceneKit headphone render (`v.image` + trackball `on_drag`).
+        // Mount drag and reset routes ONLY when the hero is interactive (not locked, hidden, or in History, A-S5-53).
+        if connected && s.head_image.raw != 0u32 {
+            let head_interactive = s.header.locked == 0u8 && s.panel_visible && !s.show_history
+            let head_pad = ui.Insets { left: 151.0, top: 1.0, right: 0.0, bottom: 0.0, specified: true }
+            v.row("head-wrap", ui.Box { w: .Fill, h: .Fill, pad: head_pad, align: .Center }) { mut v =>
+                v.image("head-3d", ui.Size { w: 132.0, h: 92.0 }, s.head_image)
+                if head_interactive {
+                    v.describe_image("${s.model_title} 3D model, drag to rotate, double-click to reset")
+                    v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, Msg.Reset3D)
+                    v.on_drag { ev =>
+                        match ev.kind {
+                            ui.DragKind.Start => .Some(Msg.Drag3D { phase: 0u8, dx: ev.dx, dy: ev.dy })
+                            ui.DragKind.Move => .Some(Msg.Drag3D { phase: 1u8, dx: ev.dx, dy: ev.dy })
+                            ui.DragKind.End => .Some(Msg.Drag3D { phase: 2u8, dx: ev.dx, dy: ev.dy })
+                            ui.DragKind.Cancel => .Some(Msg.Drag3D { phase: 3u8, dx: 0.0, dy: 0.0 })
+                        }
+                    }
+                } else {
+                    v.describe_image("${s.model_title} 3D model")
+                }
+            }
+        }
+
+        // 3. Foreground typography (left) + circular controls (right).
+        let hdr_pad = ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 8.0, specified: true }
+        v.row("dome-fg", ui.Box { w: .Fill, h: .Fill, pad: hdr_pad, justify: .SpaceBetween, align: .Start }) { mut v =>
+            let left_w: f32 = if theme_code == muffle_core.ui_state.THEME_BLOOD_MOON { 116.0 } else { 138.0 }
+            v.col("dome-info", ui.Box { w: .Fixed { pt: left_w }, h: .Hug, gap: 4.0 }) { mut v =>
+                if connected {
+                    if !s.codec_firmware.is_empty() {
+                        let sub_st = v.style(ui.Style {
+                            color: .Some(rgb(pal.dome_muted)),
+                            font: font_body(9.0, ui.FACE_TABULAR_MONO),
+                        })
+                        v.text("codec-fw", s.codec_firmware, sub_st)
+                    }
+                    let title_st = v.style(ui.Style {
+                        color: .Some(rgb(pal.dome_ink)),
+                        font: font_body(13.5, ui.FACE_BOLD),
+                    })
+                    v.text("model-title", s.model_title, title_st)
+
+                    if s.header.untested != 0u8 {
+                        let unt_st = v.style(ui.Style {
+                            color: .Some(rgb(pal.dome_ink)),
+                            font: font_body(10.0, ui.FACE_SEMIBOLD),
+                        })
+                        v.text("untested", "Untested", unt_st)
+                    }
+
+                    if s.header.has_battery != 0u8 {
+                        let pres = muffle_core.ui_state.battery_presentation(
+                            s.header.battery_percent.to_i32(),
+                            s.header.battery_charging,
+                            pal.is_dark_dome,
+                        )
+                        let batt_ink = dome_battery_color(pal, pres.dome_color_code)
+                        let pct_st = v.style(ui.Style {
+                            color: .Some(rgb(pal.dome_ink)),
+                            font: font_body(11.0, ui.FACE_TABULAR_MONO),
+                        })
+                        let ind = muffle_core.ui_state.battery_indicator(
+                            s.header.cal_phase_kind,
+                            s.header.cal_completed_checks,
+                            s.header.cal_checking,
+                            s.header.cal_has_range,
+                            s.header.cal_suppression_kind,
+                            s.header.cal_learning_done,
+                            s.header.cal_learning_total,
+                        )
+
+                        v.row("batt-pill", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                            v.on_click(Msg.ToggleBatteryDetails)
+                            v.describe_label("Battery ${s.header.battery_percent} percent")
+                            v.canvas_static("batt-ic", ui.Size { w: 19.0, h: 12.0 }) { mut c =>
+                                paint_battery_icon(mut c, pres.symbol_code, batt_ink)
+                            }
+                            v.decorative()
+                            v.text("batt-pct", "${s.header.battery_percent}%", pct_st)
+                            if ind.indicator_kind != muffle_core.ui_state.IND_NONE {
+                                let badge_txt = match ind.indicator_kind {
+                                    3u8 => "✓"
+                                    2u8 => "${ind.completed_or_done}/5"
+                                    4u8 => "‖"
+                                    5u8 => "↻"
+                                    _ => "·"
+                                }
+                                let badge_st = v.style(ui.Style {
+                                    color: .Some(rgb(pal.dome_ink, 0.85)),
+                                    font: font_body(9.5, ui.FACE_TABULAR_MONO),
+                                })
+                                v.text("batt-ind", badge_txt, badge_st)
+                            }
+                        }
+                    }
+                } else {
+                    let t_st = v.style(ui.Style {
+                        color: .Some(rgb(pal.dome_ink)),
+                        font: font_body(17.0, ui.FACE_BOLD),
+                    })
+                    let sub_st = v.style(ui.Style {
+                        color: .Some(rgb(pal.dome_ink, 0.85)),
+                        font: font_body(11.0, ui.FACE_MEDIUM),
+                    })
+                    v.text("app-title", "Muffle", t_st)
+                    let conn_lbl = if s.header.connection_state == 1u8 { "Connecting…" } else { "Disconnected" }
+                    v.text("conn-lbl", conn_lbl, sub_st)
+                }
+            }
+
+            // Top-right circular buttons: Theme, Settings, Close.
+            v.row("dome-ctrls", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                let ctrl_bg = rgb(pal.dome_control_fill, pal.dome_control_opacity_pct.to_f32() / 100.0)
+                let ctrl_st = v.style(ui.Style {
+                    bg: .Some(ctrl_bg),
+                    hover_bg: .Some(rgb(pal.dome_control_fill, 0.95)),
+                    border: .Some(rgb(pal.dome_control_border)),
+                    border_w: 1.0,
+                    corners: ui.CornerShape.Circle,
+                })
+                let theme_icon_kind: u8 = if theme_code == muffle_core.ui_state.THEME_BLOOD_MOON {
+                    2u8
+                } else if pal.is_dark_dome != 0u8 {
+                    1u8
+                } else {
+                    0u8
+                }
+                dome_circle_button(mut v, "btn-theme", "Switch theme", theme_icon_kind, rgb(pal.dome_ink), ctrl_st, Msg.ToggleTheme { option_down: false })
+                dome_circle_button(mut v, "btn-settings", "Settings", 3u8, rgb(pal.dome_ink), ctrl_st, Msg.OpenSettings)
+                dome_circle_button(mut v, "btn-close", "Close", 4u8, rgb(pal.dome_ink), ctrl_st, Msg.ClosePanel)
+            }
+        }
+
+        // Calibration completion toast overlay when active.
+        if s.header.cal_notice_active != 0u8 {
+            let notice_bg = if pal.is_dark_dome != 0u8 { rgb(pal.slab) } else { rgb(pal.dome_fill) }
+            let notice_ink = if pal.is_dark_dome != 0u8 { rgb(pal.slab_ink) } else { rgb(pal.dome_inner) }
+            let notice_st = v.style(ui.Style {
+                bg: .Some(notice_bg),
+                radius: 12.0,
+                corners: ui.CornerShape.Squircle,
+                pad: ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true },
+            })
+            let txt_st = v.style(ui.Style {
+                color: .Some(notice_ink),
+                font: font_body(10.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center),
+            })
+            v.row("cal-notice-wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.col("cal-notice", ui.Box { w: .Fixed { pt: 132.0 }, h: .Hug, align: .Center, style: notice_st }) { mut v =>
+                    v.text("cal-nt", "Battery calibration complete", txt_st)
+                }
+            }
+        }
+    }
+}
+
+fn dome_circle_button(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    icon_kind: u8,
+    ink: ui.Color,
+    st: ui.StyleId,
+    move msg: Msg,
+) {
+    v.row(key, ui.Box { w: .Fixed { pt: 23.0 }, h: .Fixed { pt: 23.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        v.canvas_static("${key}-ic", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+            paint_control_icon(mut c, icon_kind, ink)
+        }
+        v.decorative()
+    }
+}
+
+fn draw_connected(s: AppState, pal: muffle_core.ui_state.CPanelPalette, mut v: ui.View<Msg>) {
+    let editable = can_edit(s)
+    let bay_st = v.style(ui.Style {
+        bg: .Some(rgb(pal.bay)),
+        border: .Some(rgb(pal.bay_border)),
+        border_w: 1.0,
+        radius: 9.0,
+        corners: ui.CornerShape.Squircle,
+    })
+
+    // Expandable Battery Details card (when user clicks the dome battery pill).
+    if s.show_battery_details && s.header.has_battery != 0u8 {
+        let det_pad = ui.Insets { left: 10.0, top: 8.0, right: 10.0, bottom: 8.0, specified: true }
+        let title_st = v.style(ui.Style { color: .Some(rgb(pal.text)), font: font_body(11.5, ui.FACE_BOLD) })
+        let acc_st = v.style(ui.Style { color: .Some(rgb(pal.accent)), font: font_body(10.5, ui.FACE_SEMIBOLD) })
+        let quiet_st = v.style(ui.Style { color: .Some(rgb(pal.quiet)), font: font_body(10.0, ui.FACE_REGULAR) })
+        v.col("batt-details", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: det_pad, style: bay_st }) { mut v =>
+            v.row("bd-top", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+                v.text("bd-h", "Battery ${s.header.battery_percent}%", title_st)
+                if s.header.battery_charging != 0u8 {
+                    v.text("bd-ch", "Charging", acc_st)
+                }
+            }
+            if !s.battery_detail.is_empty() {
+                v.text("bd-det", s.battery_detail, acc_st)
+            }
+            if !s.battery_explanation.is_empty() {
+                v.text("bd-exp", s.battery_explanation, quiet_st)
+            }
+        }
+    }
+
+    // Main 128pt Console Rail: Noise Rail (left) + 3D Equalizer (center) + Pinned Scenes (right).
+    let ep = s.header.control_epoch
+    v.row("main-rail", ui.Box { w: .Fill, h: .Fixed { pt: 128.0 }, gap: 6.0 }) { mut v =>
+        if s.header.has_noise != 0u8 {
+            draw_noise_rail(s, pal, editable, mut v)
+        }
+        draw_equalizer_card(s, pal, editable, bay_st, mut v)
+        if s.header.supported != 0u8 {
+            draw_scenes_strip(s, pal, editable, mut v)
+        }
+    }
+
+    // Optional inline EQ preset picker (all validated presets wrapped cleanly in rows of 3, A-S5-07, A-S5-33).
+    if s.show_preset_picker && s.header.eq_preset_count > 0u8 {
+        let pick_pad = ui.Insets { left: 6.0, top: 5.0, right: 6.0, bottom: 5.0, specified: true }
+        let total = s.header.eq_preset_count.to_u64()
+        let row_count = (total + 2u64) / 3u64
+        v.col("preset-picker", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: pick_pad, style: bay_st }) { mut v =>
+            for r in 0u64..row_count {
+                let start = r * 3u64
+                let end_ix = if start + 3u64 < total { start + 3u64 } else { total }
+                v.row_ix(r, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    for i in start..end_ix {
+                        let code = s.eq_presets[i]
+                        let chosen = code == s.header.eq_preset_code
+                        let name = if i < s.preset_names.len() { s.preset_names[i].clone() } else { "Preset" }
+                        if editable {
+                            let pst = v.style(ui.Style {
+                                bg: .Some(if chosen { rgb(pal.slab) } else { rgb(pal.bay_well) }),
+                                hover_bg: .Some(if chosen { rgb(pal.slab) } else { rgb(pal.bay_raised) }),
+                                color: .Some(if chosen { rgb(pal.slab_ink) } else { rgb(pal.text) }),
+                                radius: 6.0,
+                                corners: ui.CornerShape.Squircle,
+                                font: font_body(9.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center),
+                                pad: ui.Insets { left: 5.0, top: 4.0, right: 5.0, bottom: 4.0, specified: true },
+                            })
+                            v.button_box("pr-${i}-e${ep}", name, .Fill, .Fixed { pt: 22.0 }, pst, Msg.SelectPreset { code: code })
+                            v.describe_radio(chosen)
+                        } else {
+                            let pst_dis = v.style(ui.Style {
+                                bg: .Some(if chosen { rgb(pal.slab) } else { rgb(pal.bay_well) }),
+                                radius: 6.0,
+                                corners: ui.CornerShape.Squircle,
+                                pad: ui.Insets { left: 5.0, top: 4.0, right: 5.0, bottom: 4.0, specified: true },
+                                opacity: 0.55,
+                            })
+                            let ptxt_st = v.style(ui.Style {
+                                color: .Some(if chosen { rgb(pal.slab_ink) } else { rgb(pal.text) }),
+                                font: font_body(9.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center),
+                            })
+                            v.row("pr-${i}-disabled", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: pst_dis }) { mut v =>
+                                v.describe_label(name.clone())
+                                v.describe_radio(chosen)
+                                v.describe(ui.DISABLED, "")
+                                v.text("pr-${i}-t", name, ptxt_st)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional inline paginated All-Scenes picker exposing every saved scene (9 per page, bounded height, A-S5-07, A-S5-33).
+    if s.show_all_scenes_menu && !s.all_scene_names.is_empty() {
+        let pick_pad = ui.Insets { left: 6.0, top: 5.0, right: 6.0, bottom: 5.0, specified: true }
+        let total = s.all_scene_names.len()
+        let page_count = (total + 8u64) / 9u64
+        let clamped_page = muffle_core.ui_state.clamp_i32(s.all_scenes_page, 0, page_count.to_i32() - 1).to_u64()
+        let page_start = clamped_page * 9u64
+        let page_end = if page_start + 9u64 < total { page_start + 9u64 } else { total }
+        let page_len = page_end - page_start
+        let row_count = (page_len + 2u64) / 3u64
+        v.col("all-scenes-picker", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: pick_pad, style: bay_st }) { mut v =>
+            for r in 0u64..row_count {
+                let start = page_start + r * 3u64
+                let end_ix = if start + 3u64 < page_end { start + 3u64 } else { page_end }
+                v.row_ix(r, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    for i in start..end_ix {
+                        let name = s.all_scene_names[i].clone()
+                        let sid = if i < s.all_scene_ids.len() { s.all_scene_ids[i].clone() } else { "" }
+                        if editable {
+                            let sst = v.style(ui.Style {
+                                bg: .Some(rgb(pal.bay_well)),
+                                hover_bg: .Some(rgb(pal.bay_raised)),
+                                color: .Some(rgb(pal.text)),
+                                radius: 6.0,
+                                corners: ui.CornerShape.Squircle,
+                                font: font_body(9.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center),
+                                pad: ui.Insets { left: 5.0, top: 4.0, right: 5.0, bottom: 4.0, specified: true },
+                            })
+                            v.button_box("allsc-${i}-e${ep}", name, .Fill, .Fixed { pt: 22.0 }, sst, Msg.ApplySceneById { id: sid })
+                        } else {
+                            let sst_dis = v.style(ui.Style {
+                                bg: .Some(rgb(pal.bay_well)),
+                                radius: 6.0,
+                                corners: ui.CornerShape.Squircle,
+                                pad: ui.Insets { left: 5.0, top: 4.0, right: 5.0, bottom: 4.0, specified: true },
+                                opacity: 0.55,
+                            })
+                            let stxt_st = v.style(ui.Style {
+                                color: .Some(rgb(pal.text)),
+                                font: font_body(9.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center),
+                            })
+                            v.row("allsc-${i}-disabled", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: sst_dis }) { mut v =>
+                                v.describe_label(name.clone())
+                                v.describe(ui.DISABLED, "")
+                                v.text("allsc-${i}-t", name, stxt_st)
+                            }
+                        }
+                    }
+                }
+            }
+            if page_count > 1u64 {
+                let pg_lbl_st = v.style(ui.Style {
+                    color: .Some(rgb(pal.quiet)),
+                    font: font_body(9.5, ui.FACE_TABULAR_MONO, ui.TextAlign.Center),
+                })
+                let nav_st = v.style(ui.Style {
+                    bg: .Some(rgb(pal.bay_well)),
+                    hover_bg: .Some(rgb(pal.bay_raised)),
+                    color: .Some(rgb(pal.text)),
+                    radius: 6.0,
+                    corners: ui.CornerShape.Squircle,
+                    font: font_body(9.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center),
+                })
+                let cur_p = clamped_page + 1u64
+                v.row("allsc-pager", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                    v.button_box("allsc-prev", "Prev", .Fixed { pt: 52.0 }, .Fixed { pt: 20.0 }, nav_st, Msg.AllScenesPage { delta: -1 })
+                    v.text("allsc-pg", "Page ${cur_p}/${page_count}", pg_lbl_st)
+                    v.button_box("allsc-next", "Next", .Fixed { pt: 52.0 }, .Fixed { pt: 20.0 }, nav_st, Msg.AllScenesPage { delta: 1 })
+                }
+            }
+        }
+    }
+
+    // Earbuds L / R / Case charge strip (WF-1000XM5).
+    if s.header.has_earbuds != 0u8 {
+        let eb_pad = ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0, specified: true }
+        v.row("earbuds", ui.Box { w: .Fill, h: .Hug, gap: 14.0, pad: eb_pad, justify: .Center, align: .Center, style: bay_st }) { mut v =>
+            draw_earbud_item(mut v, "eb-l", "L", s.header.earbud_left_pct, s.header.earbud_left_charging, pal)
+            draw_earbud_item(mut v, "eb-r", "R", s.header.earbud_right_pct, s.header.earbud_right_charging, pal)
+            draw_earbud_item(mut v, "eb-c", "Case", s.header.earbud_case_pct, s.header.earbud_case_charging, pal)
+        }
+    }
+
+    // Untested device notice.
+    if s.header.untested != 0u8 {
+        let link_st = v.style(ui.Style {
+            color: .Some(rgb(pal.accent)),
+            font: font_body(10.5, ui.FACE_MEDIUM, ui.TextAlign.Center),
+        })
+        v.row("untested-row", ui.Box { w: .Fill, h: .Hug, justify: .Center }) { mut v =>
+            v.text("help-test", "Untested model · Help test on GitHub", link_st)
+        }
+    }
+
+    // Ambient Sound slider + Focus on Voice toggle (when Ambient mode is active).
+    if s.header.has_noise != 0u8 && s.header.noise_mode == 2u8 {
+        draw_ambient_controls(s, pal, editable, bay_st, mut v)
+    }
+
+    // DSEE Extreme toggle row.
+    if s.header.has_dsee != 0u8 {
+        draw_switch_row(
+            mut v,
+            "dsee-row",
+            "DSEE Extreme",
+            s.header.dsee_enabled != 0u8,
+            editable,
+            ep,
+            pal,
+            bay_st,
+            Msg.ToggleDSEE,
+        )
+    }
+
+    // Quick Listen Hold + 10 sec row (XM6 only).
+    if s.header.supported != 0u8 {
+        draw_quick_listen(s, pal, mut v)
+    }
+}
+
+fn draw_earbud_item(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    pct: i8,
+    charging: u8,
+    pal: muffle_core.ui_state.CPanelPalette,
+) {
+    let q_st = v.style(ui.Style { color: .Some(rgb(pal.quiet)), font: font_body(10.5, ui.FACE_TABULAR_MONO) })
+    let val_ink = if pct >= 0i8 {
+        let pres = muffle_core.ui_state.battery_presentation(pct.to_i32(), charging, pal.is_dark_dome)
+        panel_battery_color(pal, pres.panel_color_code)
+    } else {
+        rgb(pal.text)
+    }
+    let v_st = v.style(ui.Style { color: .Some(val_ink), font: font_body(10.5, ui.FACE_TABULAR_MONO) })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        v.text("${key}-l", label, q_st)
+        let txt = if pct >= 0i8 {
+            if charging != 0u8 { "${pct}% ⚡" } else { "${pct}%" }
+        } else {
+            "N/A"
+        }
+        v.text("${key}-v", txt, v_st)
+    }
+}
+
+fn draw_noise_rail(s: AppState, pal: muffle_core.ui_state.CPanelPalette, editable: bool, mut v: ui.View<Msg>) {
+    let ep = s.header.control_epoch
+    let well_st = v.style(ui.Style {
+        bg: .Some(rgb(pal.bay_well)),
+        radius: 9.0,
+        corners: ui.CornerShape.Squircle,
+        pad: ui.Insets { left: 3.0, top: 3.0, right: 3.0, bottom: 3.0, specified: true },
+    })
+    v.col("noise-rail", ui.Box { w: .Fixed { pt: 66.0 }, h: .Fill, gap: 3.0, style: well_st }) { mut v =>
+        draw_noise_btn(mut v, "nm-off", "Off", "Noise control off", 0u8, s.header.noise_mode == 0u8, editable, ep, pal)
+        draw_noise_btn(mut v, "nm-anc", "ANC", "Noise cancelling", 1u8, s.header.noise_mode == 1u8, editable, ep, pal)
+        draw_noise_btn(mut v, "nm-amb", "Ambient", "Ambient Sound", 2u8, s.header.noise_mode == 2u8, editable, ep, pal)
+    }
+}
+
+priv fn draw_noise_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    a11y: str,
+    mode: u8,
+    selected: bool,
+    editable: bool,
+    epoch: u32,
+    pal: muffle_core.ui_state.CPanelPalette,
+) {
+    let ink = if selected { rgb(pal.slab_ink) } else { rgb(pal.quiet) }
+    let btn_st = v.style(ui.Style {
+        bg: .Some(if selected { rgb(pal.slab) } else { ui.Color.clear() }),
+        hover_bg: if editable {
+            .Some(if selected { rgb(pal.slab) } else { rgb(pal.bay_raised) })
+        } else {
+            .None
+        },
+        radius: 6.0,
+        corners: ui.CornerShape.Squircle,
+        opacity: if editable { 1.0 } else { 0.6 },
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(ink),
+        font: font_body(9.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center),
+    })
+    let node_key = if editable { "${key}-e${epoch}" } else { "${key}-disabled" }
+    v.col(node_key, ui.Box { w: .Fill, h: .Fill, gap: 2.0, align: .Center, justify: .Center, style: btn_st }) { mut v =>
+        if editable {
+            v.on_click(Msg.SetNoiseMode { mode: mode })
+        } else {
+            v.describe(ui.DISABLED, "")
+        }
+        v.describe_label(a11y)
+        v.describe_radio(selected)
+        v.canvas_static("${key}-ic", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+            paint_noise_icon(mut c, mode, ink)
+        }
+        v.decorative()
+        v.text("${key}-t", title, lbl_st)
+    }
+}
+
+fn draw_equalizer_card(
+    s: AppState,
+    pal: muffle_core.ui_state.CPanelPalette,
+    editable: bool,
+    bay_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    let card_pad = ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 8.0, specified: true }
+    let eq_w: f32 = if s.header.supported != 0u8 { 208.0 } else { 292.0 }
+
+    v.col("eq-card", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: card_pad, style: bay_st }) { mut v =>
+        // Header: "Equalizer" on left, live drag dB readout or preset selector on right.
+        let hdr_st = v.style(ui.Style { color: .Some(rgb(pal.text)), font: font_body(11.0, ui.FACE_SEMIBOLD) })
+        v.row("eq-hdr", ui.Box { w: .Fill, h: .Fixed { pt: 16.0 }, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("eq-title", "Equalizer", hdr_st)
+            if s.eq_dragging_band >= 0 {
+                let b_idx = s.eq_dragging_band.to_u64()
+                let lbl = eq_band_label(s, b_idx)
+                let g = s.eq_preview_gain.round().to_i32_sat()
+                let sign = if g > 0 { "+" } else { "" }
+                let read_ink = if pal.has_hot_accent != 0u8 { rgb(pal.hot_accent) } else { rgb(pal.accent) }
+                let read_st = v.style(ui.Style {
+                    color: .Some(read_ink),
+                    font: font_body(10.0, ui.FACE_TABULAR_MONO, ui.TextAlign.Right),
+                })
+                v.text("eq-live", "${lbl} ${sign}${g} dB", read_st)
+            } else {
+                let lbl = "⌄ ${s.preset_name}"
+                let preset_enabled = editable && s.header.eq_preset_count > 0u8
+                if preset_enabled {
+                    let preset_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.clear()),
+                        hover_bg: .Some(rgb(pal.bay_raised, 0.6)),
+                        color: .Some(rgb(pal.accent)),
+                        hover_color: .Some(rgb(pal.text)),
+                        radius: 5.0,
+                        font: font_body(10.0, ui.FACE_SEMIBOLD, ui.TextAlign.Right),
+                    })
+                    v.button_box("eq-preset-e${s.header.control_epoch}", lbl, .Hug, .Fixed { pt: 16.0 }, preset_st, Msg.TogglePresetMenu)
+                    v.describe_label("Equalizer preset, ${s.preset_name}")
+                } else {
+                    let preset_dis_st = v.style(ui.Style {
+                        radius: 5.0,
+                        opacity: 0.55,
+                    })
+                    let preset_txt_st = v.style(ui.Style {
+                        color: .Some(rgb(pal.accent)),
+                        font: font_body(10.0, ui.FACE_SEMIBOLD, ui.TextAlign.Right),
+                    })
+                    v.row("eq-preset-disabled", ui.Box { w: .Hug, h: .Fixed { pt: 16.0 }, align: .Center, style: preset_dis_st }) { mut v =>
+                        v.describe_label("Equalizer preset, ${s.preset_name}")
+                        v.describe(ui.DISABLED, "")
+                        v.text("eq-preset-t", lbl, preset_txt_st)
+                    }
+                }
+            }
+        }
+
+        if s.header.eq_has_graph != 0u8 && s.header.eq_band_count >= 2u8 {
+            let count = s.header.eq_band_count.to_u64()
+            let gains = Vec.filled<f64>(count, 0.0)
+            for i in 0u64..count {
+                if s.eq_dragging_band >= 0 && i == s.eq_dragging_band.to_u64() {
+                    gains[i] = s.eq_preview_gain
+                } else {
+                    gains[i] = s.eq_bands[i].to_f64()
+                }
+            }
+            let focus = muffle_core.ui_state.eq_band_focus(gains.view_of(), s.eq_dragging_band, pal.has_hot_accent)
+            let terrain_h = muffle_core.ui_state.EQ_TERRAIN_HEIGHT.to_f32()
+            let active_band = s.eq_dragging_band
+            let limit_f = s.header.eq_limit.to_f64()
+
+            v.stack("eq-body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                // Layer 1: 3D perspective EQ mesh wireframe + shaded under-ribbon.
+                v.canvas_static("eq-mesh", ui.Size { w: eq_w, h: terrain_h }) { mut c =>
+                    paint_eq_terrain_mesh(mut c, eq_w, terrain_h, gains.view_of(), limit_f, pal)
+                }
+                v.decorative()
+
+                // Layer 2: vertical stems, glowing front spline, and all circular band nodes.
+                v.canvas_static("eq-nodes", ui.Size { w: eq_w, h: terrain_h }) { mut c =>
+                    paint_eq_terrain_nodes(mut c, eq_w, terrain_h, gains.view_of(), limit_f, active_band, pal)
+                }
+                v.decorative()
+
+                // Interactive per-band drag columns + frequency labels.
+                let col_pad = ui.Insets { left: 0.0, top: 0.0, right: 13.0, bottom: 0.0, specified: true }
+                v.row("eq-bands", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: col_pad }) { mut v =>
+                    for i in 0u64..count {
+                        let band_u8 = i.to_u8()
+                        let lbl = eq_band_label(s, i)
+                        let gain_i = gains[i].round().to_i32_sat()
+                        let is_hot = focus.hot_index >= 0 && i == focus.hot_index.to_u64()
+                        let is_act = active_band >= 0 && i == active_band.to_u64()
+                        let lbl_ink = if is_hot && pal.has_hot_accent != 0u8 {
+                            rgb(pal.hot_accent)
+                        } else if is_act {
+                            rgb(pal.text)
+                        } else {
+                            rgb(pal.quiet)
+                        }
+                        let lbl_st = v.style(ui.Style {
+                            color: .Some(lbl_ink),
+                            font: font_body(8.5, if is_hot || is_act { ui.FACE_SEMIBOLD } else { ui.FACE_TABULAR_MONO }, ui.TextAlign.Center),
+                        })
+
+                        let hit_st = v.style(ui.Style {
+                            bg: .Some(ui.Color.clear()),
+                            hover_bg: .Some(ui.Color.clear()),
+                            pad: ui.Insets.zero(),
+                        })
+
+                        v.col_ix(i, ui.Box { w: .Fill, h: .Fill, gap: 2.0, align: .Center }) { mut v =>
+                            // Keep focusable button_box mounted across transient local pre-sync pending-edit frames so
+                            // consecutive arrow key steps never drop focus, while disabling routes when host busy/locked
+                            // or preset is non-editable (A-S5-21, A-S5-33).
+                            if host_can_edit(s) && s.header.eq_editable != 0u8 {
+                                v.button_box("action", "", .Fill, .Fixed { pt: terrain_h }, hit_st, Msg.Noop)
+                                v.describe_label("${lbl} equalizer band")
+                                v.describe_range(gain_i.to_f32(), -s.header.eq_limit.to_f32(), s.header.eq_limit.to_f32(), editable, true)
+                                v.on_key(ui.KeyIn.Up, ui.Mods {}, Msg.EqStepBand { band: band_u8, delta: 1 })
+                                v.on_key(ui.KeyIn.Down, ui.Mods {}, Msg.EqStepBand { band: band_u8, delta: -1 })
+                                v.on_drag { ev =>
+                                    let local_y = ev.y - ev.rect.y
+                                    match ev.kind {
+                                        ui.DragKind.Start => .Some(Msg.EqDragStart { band: band_u8, y: local_y })
+                                        ui.DragKind.Move => .Some(Msg.EqDragMove { band: band_u8, y: local_y })
+                                        ui.DragKind.End => .Some(Msg.EqDragEnd { band: band_u8, y: local_y })
+                                        ui.DragKind.Cancel => .Some(Msg.EqDragCancel)
+                                    }
+                                }
+                            } else {
+                                v.col("action-disabled", ui.Box { w: .Fill, h: .Fixed { pt: terrain_h }, style: hit_st }) { mut v =>
+                                    v.describe_label("${lbl} equalizer band")
+                                    v.describe_range(gain_i.to_f32(), -s.header.eq_limit.to_f32(), s.header.eq_limit.to_f32(), false, true)
+                                    v.describe(ui.DISABLED, "")
+                                }
+                            }
+                            v.text("eq-lbl-${i}", lbl, lbl_st)
+                        }
+                    }
+                }
+            }
+        } else {
+            let unav_st = v.style(ui.Style {
+                color: .Some(rgb(pal.quiet)),
+                font: font_body(11.0, ui.FACE_MEDIUM, ui.TextAlign.Center),
+            })
+            v.row("eq-unav", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("eq-u-t", "Unavailable", unav_st)
+            }
+        }
+    }
+}
+
+fn draw_scenes_strip(s: AppState, pal: muffle_core.ui_state.CPanelPalette, editable: bool, mut v: ui.View<Msg>) {
+    let ep = s.header.control_epoch
+    v.col("scenes", ui.Box { w: .Fixed { pt: 78.0 }, h: .Fill, gap: 4.0 }) { mut v =>
+        let count = s.header.pinned_scene_count.to_u64()
+        for i in 0u64..count {
+            let chosen = s.header.active_scene_index >= 0i8 && i == s.header.active_scene_index.to_u64()
+            let glyph = if i == 0u64 {
+                s.header.pinned_scene_glyph_0
+            } else if i == 1u64 {
+                s.header.pinned_scene_glyph_1
+            } else {
+                s.header.pinned_scene_glyph_2
+            }
+            let name = if i < s.scene_names.len() { s.scene_names[i].clone() } else { "Scene" }
+            let ink = if chosen { rgb(pal.slab_ink) } else { rgb(pal.text, 0.88) }
+            let pill_st = v.style(ui.Style {
+                bg: .Some(if chosen { rgb(pal.slab) } else { rgb(pal.bay_well) }),
+                hover_bg: if editable {
+                    .Some(if chosen { rgb(pal.slab) } else { rgb(pal.bay_raised) })
+                } else {
+                    .None
+                },
+                border: if chosen { .None } else { .Some(rgb(pal.bay_border)) },
+                border_w: if chosen { 0.0 } else { 1.0 },
+                radius: 7.0,
+                corners: ui.CornerShape.Squircle,
+                pad: ui.Insets { left: 7.0, top: 0.0, right: 6.0, bottom: 0.0, specified: true },
+                opacity: if editable { 1.0 } else { 0.55 },
+            })
+            let txt_st = v.style(ui.Style {
+                color: .Some(ink),
+                font: font_body(10.0, ui.FACE_MEDIUM),
+            })
+            let sc_key = if editable { "sc-${i}-e${ep}" } else { "sc-${i}-disabled" }
+            v.row(sc_key, ui.Box { w: .Fill, h: .Fill, gap: 5.0, align: .Center, style: pill_st }) { mut v =>
+                if editable {
+                    v.on_click(Msg.ApplyScene { index: i.to_u8() })
+                } else {
+                    v.describe(ui.DISABLED, "")
+                }
+                v.describe_label(name.clone())
+                v.describe_radio(chosen)
+                v.canvas_static("sc-ic-${i}", ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+                    paint_scene_icon(mut c, glyph, ink)
+                }
+                v.decorative()
+                v.text("sc-n-${i}", name, txt_st)
+            }
+        }
+        if s.all_scene_names.len() > count {
+            let all_lbl = "All (${s.all_scene_names.len()})"
+            if editable {
+                let more_st = v.style(ui.Style {
+                    bg: .Some(if s.show_all_scenes_menu { rgb(pal.slab) } else { rgb(pal.bay) }),
+                    hover_bg: .Some(if s.show_all_scenes_menu { rgb(pal.slab) } else { rgb(pal.bay_raised) }),
+                    border: .Some(rgb(pal.bay_border)),
+                    border_w: 1.0,
+                    radius: 7.0,
+                    corners: ui.CornerShape.Squircle,
+                    color: .Some(if s.show_all_scenes_menu { rgb(pal.slab_ink) } else { rgb(pal.quiet) }),
+                    font: font_body(9.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center),
+                })
+                v.button_box("all-scenes-btn-e${ep}", all_lbl, .Fill, .Fixed { pt: 22.0 }, more_st, Msg.ToggleAllScenes)
+            } else {
+                let more_dis_st = v.style(ui.Style {
+                    bg: .Some(if s.show_all_scenes_menu { rgb(pal.slab) } else { rgb(pal.bay) }),
+                    border: .Some(rgb(pal.bay_border)),
+                    border_w: 1.0,
+                    radius: 7.0,
+                    corners: ui.CornerShape.Squircle,
+                    opacity: 0.55,
+                })
+                let more_txt_st = v.style(ui.Style {
+                    color: .Some(if s.show_all_scenes_menu { rgb(pal.slab_ink) } else { rgb(pal.quiet) }),
+                    font: font_body(9.5, ui.FACE_SEMIBOLD, ui.TextAlign.Center),
+                })
+                v.row("all-scenes-btn-disabled", ui.Box { w: .Fill, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center, style: more_dis_st }) { mut v =>
+                    v.describe_label(all_lbl.clone())
+                    v.describe(ui.DISABLED, "")
+                    v.text("all-scenes-btn-t", all_lbl, more_txt_st)
+                }
+            }
+        } else if count == 0u64 {
+            let btn_st = v.style(ui.Style {
+                bg: .Some(rgb(pal.bay)),
+                border: .Some(rgb(pal.bay_border)),
+                border_w: 1.0,
+                radius: 7.0,
+                color: .Some(rgb(pal.text)),
+                font: font_body(10.5, ui.FACE_MEDIUM, ui.TextAlign.Center),
+            })
+            v.button_box("manage-scenes", "Scenes", .Fill, .Fill, btn_st, Msg.OpenSettings)
+        }
+    }
+}
+
+fn draw_ambient_controls(
+    s: AppState,
+    pal: muffle_core.ui_state.CPanelPalette,
+    editable: bool,
+    bay_st: ui.StyleId,
+    mut v: ui.View<Msg>,
+) {
+    let committed_level = s.header.ambient_level.to_i32()
+    let level = if s.ambient_drag_level > 0 { s.ambient_drag_level } else { committed_level }
+    let pad = ui.Insets { left: 9.0, top: 6.0, right: 9.0, bottom: 6.0, specified: true }
+    let lbl_st = v.style(ui.Style { color: .Some(rgb(pal.text)), font: font_body(11.0, ui.FACE_MEDIUM) })
+    let num_st = v.style(ui.Style { color: .Some(rgb(pal.text)), font: font_body(11.0, ui.FACE_TABULAR_MONO, ui.TextAlign.Right) })
+    let slider_w: f32 = 196.0
+
+    v.row("ambient-row", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, gap: 7.0, pad: pad, align: .Center, style: bay_st }) { mut v =>
+        v.text("amb-lbl", "Ambient", lbl_st)
+
+        // Custom Metal stepped tick slider (1..20) with focus-owned arrow keys and drag support (A-S5-21).
+        let amb_hit_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()),
+            hover_bg: .Some(ui.Color.clear()),
+            pad: ui.Insets.zero(),
+        })
+        v.stack("amb-slider", ui.Box { w: .Fixed { pt: slider_w }, h: .Fixed { pt: 20.0 } }) { mut v =>
+            v.canvas_static("amb-track", ui.Size { w: slider_w, h: 20.0 }) { mut c =>
+                let track_st = ui.canvas.StrokeStyle { width: 2.0, ink: rgb(pal.bay_border) }
+                c.line(ui.canvas.Pt.new(4.0, 10.0), ui.canvas.Pt.new(slider_w - 4.0, 10.0), track_st)
+                let tick_st = ui.canvas.StrokeStyle { width: 1.5, ink: rgb(pal.quiet, 0.7) }
+                for t in 0u64..20u64 {
+                    let tx = 4.0 + (t.to_f32() / 19.0) * (slider_w - 8.0)
+                    c.line(ui.canvas.Pt.new(tx, 6.5), ui.canvas.Pt.new(tx, 13.5), tick_st)
+                }
+                let thumb_x = 4.0 + ((level - 1).to_f32() / 19.0) * (slider_w - 8.0)
+                let active_st = ui.canvas.StrokeStyle { width: 2.4, ink: rgb(pal.accent) }
+                c.line(ui.canvas.Pt.new(4.0, 10.0), ui.canvas.Pt.new(thumb_x, 10.0), active_st)
+                fill_rect(mut c, thumb_x - 3.0, 3.0, 6.0, 14.0, rgb(pal.text))
+            }
+            v.decorative()
+            if host_can_edit(s) {
+                v.button_box("action", "", .Fill, .Fill, amb_hit_st, Msg.Noop)
+                v.describe_label("Ambient level")
+                v.describe_range(level.to_f32(), 1.0, 20.0, editable, true)
+                v.on_key(ui.KeyIn.Left, ui.Mods {}, Msg.SetAmbientLevel { level: committed_level - 1 })
+                v.on_key(ui.KeyIn.Right, ui.Mods {}, Msg.SetAmbientLevel { level: committed_level + 1 })
+                v.on_drag { ev =>
+                    let lx = ev.x - ev.rect.x
+                    match ev.kind {
+                        ui.DragKind.Start => .Some(Msg.AmbientDragStart { x: lx, width: ev.rect.w })
+                        ui.DragKind.Move => .Some(Msg.AmbientDragMove { x: lx, width: ev.rect.w })
+                        ui.DragKind.End => .Some(Msg.AmbientDragEnd { x: lx, width: ev.rect.w })
+                        ui.DragKind.Cancel => .Some(Msg.CancelAmbientDrag)
+                    }
+                }
+            } else {
+                v.col("action-disabled", ui.Box { w: .Fill, h: .Fill, style: amb_hit_st }) { mut v =>
+                    v.describe_label("Ambient level")
+                    v.describe_range(level.to_f32(), 1.0, 20.0, false, true)
+                    v.describe(ui.DISABLED, "")
+                }
+            }
+        }
+
+        v.text_box("amb-val", "$level", .Fixed { pt: 20.0 }, .Hug, num_st)
+        draw_mini_switch(mut v, "voice-sw", "Voice", s.header.focus_on_voice != 0u8, editable, s.header.control_epoch, pal, Msg.ToggleVoice)
+    }
+}
+
+priv fn draw_mini_switch(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    on: bool,
+    editable: bool,
+    epoch: u32,
+    pal: muffle_core.ui_state.CPanelPalette,
+    move msg: Msg,
+) {
+    let txt_st = v.style(ui.Style { color: .Some(rgb(pal.text, 0.92)), font: font_body(10.5, ui.FACE_MEDIUM) })
+    let track_st = v.style(ui.Style {
+        bg: .Some(if on { rgb(pal.accent) } else { rgb(pal.bay_raised) }),
+        corners: ui.CornerShape.Capsule,
+        pad: ui.Insets { left: 2.0, top: 2.0, right: 2.0, bottom: 2.0, specified: true },
+        opacity: if editable { 1.0 } else { 0.5 },
+    })
+    let knob_st = v.style(ui.Style {
+        bg: .Some(if on { rgb(pal.slab_ink) } else { rgb(pal.quiet) }),
+        corners: ui.CornerShape.Circle,
+    })
+    let node_key = if editable { "${key}-e${epoch}" } else { "${key}-disabled" }
+    v.row(node_key, ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        if editable {
+            v.on_click(move msg)
+        } else {
+            let _ = move msg
+            v.describe(ui.DISABLED, "")
+        }
+        v.describe_label(title)
+        v.describe_switch(on)
+        v.text("${key}-t", title, txt_st)
+        v.row("${key}-tr", ui.Box {
+            w: .Fixed { pt: 26.0 },
+            h: .Fixed { pt: 15.0 },
+            align: .Center,
+            justify: if on { ui.Justify.End } else { ui.Justify.Start },
+            style: track_st,
+        }) { mut v =>
+            v.rect("${key}-kn", ui.Box { w: .Fixed { pt: 11.0 }, h: .Fixed { pt: 11.0 }, style: knob_st })
+        }
+    }
+}
+
+priv fn draw_switch_row(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    on: bool,
+    editable: bool,
+    epoch: u32,
+    pal: muffle_core.ui_state.CPanelPalette,
+    bay_st: ui.StyleId,
+    move msg: Msg,
+) {
+    let pad = ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0, specified: true }
+    let txt_st = v.style(ui.Style { color: .Some(rgb(pal.text, 0.92)), font: font_body(11.0, ui.FACE_MEDIUM) })
+    let track_st = v.style(ui.Style {
+        bg: .Some(if on { rgb(pal.accent) } else { rgb(pal.bay_raised) }),
+        corners: ui.CornerShape.Capsule,
+        pad: ui.Insets { left: 2.0, top: 2.0, right: 2.0, bottom: 2.0, specified: true },
+        opacity: if editable { 1.0 } else { 0.5 },
+    })
+    let knob_st = v.style(ui.Style {
+        bg: .Some(if on { rgb(pal.slab_ink) } else { rgb(pal.quiet) }),
+        corners: ui.CornerShape.Circle,
+    })
+    let node_key = if editable { "${key}-e${epoch}" } else { "${key}-disabled" }
+    v.row(node_key, ui.Box { w: .Fill, h: .Fixed { pt: 29.0 }, pad: pad, justify: .SpaceBetween, align: .Center, style: bay_st }) { mut v =>
+        if editable {
+            v.on_click(move msg)
+        } else {
+            let _ = move msg
+            v.describe(ui.DISABLED, "")
+        }
+        v.describe_label(title)
+        v.describe_switch(on)
+        v.text("${key}-t", title, txt_st)
+        v.row("${key}-tr", ui.Box {
+            w: .Fixed { pt: 26.0 },
+            h: .Fixed { pt: 15.0 },
+            align: .Center,
+            justify: if on { ui.Justify.End } else { ui.Justify.Start },
+            style: track_st,
+        }) { mut v =>
+            v.rect("${key}-kn", ui.Box { w: .Fixed { pt: 11.0 }, h: .Fixed { pt: 11.0 }, style: knob_st })
+        }
+    }
+}
+
+/// Maps raw focused keyboard/blur input on `ql-hold` to Quick Listen hold replies (A-S5-41).
+pub fn map_ql_hold_input(move ev: ui.InputEvent) -> ui.Reply<Msg> {
+    match ev.kind {
+        ui.InputKind.Key { key: ui.KeyIn.Space, repeat } => {
+            if ev.mods.cmd || ev.mods.ctrl || ev.mods.opt || ev.mods.shift {
+                ui.Reply.Pass
+            } else if repeat {
+                ui.Reply.Take
+            } else {
+                ui.Reply.Send(Msg.QuickListenKeyDown { key: 1u8 })
+            }
+        }
+        ui.InputKind.Key { key: ui.KeyIn.Enter, repeat } => {
+            if ev.mods.cmd || ev.mods.ctrl || ev.mods.opt || ev.mods.shift {
+                ui.Reply.Pass
+            } else if repeat {
+                ui.Reply.Take
+            } else {
+                ui.Reply.Send(Msg.QuickListenKeyDown { key: 2u8 })
+            }
+        }
+        ui.InputKind.KeyUp { key: ui.KeyIn.Space } => {
+            ui.Reply.Send(Msg.QuickListenKeyUp { key: 1u8 })
+        }
+        ui.InputKind.KeyUp { key: ui.KeyIn.Enter } => {
+            ui.Reply.Send(Msg.QuickListenKeyUp { key: 2u8 })
+        }
+        ui.InputKind.Blur => {
+            ui.Reply.Send(Msg.QuickListenHoldBlur)
+        }
+        _ => ui.Reply.Pass
+    }
+}
+
+fn draw_quick_listen(s: AppState, pal: muffle_core.ui_state.CPanelPalette, mut v: ui.View<Msg>) {
+    let ep = s.header.control_epoch
+    let held = s.header.quick_source == 1u8
+    let timed = s.header.quick_source == 3u8
+    let can_start_ql = can_edit(s) && s.header.supported != 0u8 && s.header.panel_key_focused != 0u8 && s.header.quick_source == 0u8
+    let hold_enabled = held || can_start_ql
+    let stop_enabled = timed && s.header.locked == 0u8
+    let timer_enabled = if timed { stop_enabled } else { can_start_ql }
+    let hold_title = if held {
+        "Release to return"
+    } else if timed {
+        "Quick Listen"
+    } else {
+        "Hold for Quick Listen"
+    }
+
+    let hold_st = v.style(ui.Style {
+        bg: .Some(if held { rgb(pal.slab) } else { rgb(pal.bay) }),
+        hover_bg: if hold_enabled {
+            .Some(if held { rgb(pal.slab) } else { rgb(pal.bay_raised) })
+        } else {
+            .None
+        },
+        border: .Some(rgb(pal.bay_border)),
+        border_w: 1.0,
+        radius: 7.0,
+        corners: ui.CornerShape.Squircle,
+        opacity: if hold_enabled { 1.0 } else { 0.55 },
+    })
+    let hold_txt = v.style(ui.Style {
+        color: .Some(if held { rgb(pal.slab_ink) } else { rgb(pal.accent) }),
+        font: font_body(12.0, ui.FACE_MEDIUM, ui.TextAlign.Center),
+    })
+
+    let timer_st = v.style(ui.Style {
+        bg: .Some(if timed { rgb(pal.slab) } else { rgb(pal.bay) }),
+        hover_bg: if timer_enabled {
+            .Some(if timed { rgb(pal.slab) } else { rgb(pal.bay_raised) })
+        } else {
+            .None
+        },
+        border: .Some(rgb(pal.bay_border)),
+        border_w: 1.0,
+        radius: 7.0,
+        corners: ui.CornerShape.Squircle,
+        color: .Some(if timed { rgb(pal.slab_ink) } else { rgb(pal.accent) }),
+        font: font_body(12.0, ui.FACE_MEDIUM, ui.TextAlign.Center),
+        opacity: if timer_enabled { 1.0 } else { 0.55 },
+    })
+    let timer_dis_txt = v.style(ui.Style {
+        color: .Some(if timed { rgb(pal.slab_ink) } else { rgb(pal.accent) }),
+        font: font_body(12.0, ui.FACE_MEDIUM, ui.TextAlign.Center),
+    })
+
+    v.row("ql-row", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, gap: 6.0 }) { mut v =>
+        // Preserve stable `"ql-hold"` identity across Start -> held -> End so active panel holds
+        // always deliver Release; support pointer drag hold, focused Space/Enter press-and-hold,
+        // and accessibility activation (10s timed hold when idle, release when panel-held);
+        // remove routes and mark ui.DISABLED when disabled (A-S5-33, A-S5-40, A-S5-41).
+        if hold_enabled {
+            let ql_input_mask = ui.InputMask.of(.Key)
+                .union(ui.InputMask.of(.KeyUp))
+                .union(ui.InputMask.of(.Blur))
+            v.row("ql-hold", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: hold_st }) { mut v =>
+                v.describe_label(if held { "Release Quick Listen" } else { "Quick Listen" })
+                v.on_click(if held { Msg.QuickListenHoldEnd } else { Msg.QuickListenTimedStart })
+                v.on_drag { ev =>
+                    match ev.kind {
+                        ui.DragKind.Start => .Some(Msg.QuickListenPointerDown)
+                        ui.DragKind.End => .Some(Msg.QuickListenPointerUp)
+                        ui.DragKind.Cancel => .Some(Msg.QuickListenPointerUp)
+                        ui.DragKind.Move => .None
+                    }
+                }
+                v.text("ql-hold-t", hold_title, hold_txt)
+            }
+            v.on_input_masked(ql_input_mask, |move ev| map_ql_hold_input(move ev))
+        } else {
+            v.row("ql-hold-disabled", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: hold_st }) { mut v =>
+                v.describe_label("Quick Listen")
+                v.describe(ui.DISABLED, "")
+                v.text("ql-hold-t", hold_title, hold_txt)
+            }
+        }
+        // Separate Start/Stop identities, epoch-bound Start key, and unrouted ui.DISABLED containers
+        // ensure neither timer expiry nor disabled-to-enabled or epoch transitions can fire a stale hold (A-S5-26, A-S5-33).
+        if timed {
+            if stop_enabled {
+                v.button_box("ql-10s-stop", "Stop", .Fixed { pt: 60.0 }, .Fill, timer_st, Msg.QuickListenTimedStop)
+                v.describe_label("Stop Quick Listen")
+            } else {
+                v.row("ql-10s-stop-disabled", ui.Box { w: .Fixed { pt: 60.0 }, h: .Fill, align: .Center, justify: .Center, style: timer_st }) { mut v =>
+                    v.describe_label("Stop Quick Listen")
+                    v.describe(ui.DISABLED, "")
+                    v.text("ql-10s-stop-t", "Stop", timer_dis_txt)
+                }
+            }
+        } else if can_start_ql {
+            v.button_box("ql-10s-start-e${ep}", "10 sec", .Fixed { pt: 60.0 }, .Fill, timer_st, Msg.QuickListenTimedStart)
+            v.describe_label("Quick Listen for ten seconds")
+        } else {
+            v.row("ql-10s-start-disabled", ui.Box { w: .Fixed { pt: 60.0 }, h: .Fill, align: .Center, justify: .Center, style: timer_st }) { mut v =>
+                v.describe_label("Quick Listen for ten seconds")
+                v.describe(ui.DISABLED, "")
+                v.text("ql-10s-start-t", "10 sec", timer_dis_txt)
+            }
+        }
+    }
+}
+
+fn draw_history(s: AppState, pal: muffle_core.ui_state.CPanelPalette, mut v: ui.View<Msg>) {
+    let bay_st = v.style(ui.Style {
+        bg: .Some(rgb(pal.bay)),
+        border: .Some(rgb(pal.bay_border)),
+        border_w: 1.0,
+        radius: 10.0,
+        corners: ui.CornerShape.Squircle,
+        pad: ui.Insets { left: 10.0, top: 10.0, right: 10.0, bottom: 10.0, specified: true },
+    })
+    let back_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(rgb(pal.bay_raised, 0.6)),
+        color: .Some(rgb(pal.accent)),
+        radius: 5.0,
+        font: font_body(12.0, ui.FACE_MEDIUM),
+    })
+    let title_st = v.style(ui.Style { color: .Some(rgb(pal.text)), font: font_body(13.0, ui.FACE_SEMIBOLD) })
+    let cap_st = v.style(ui.Style { color: .Some(rgb(pal.quiet)), font: font_body(10.0, ui.FACE_TABULAR_MONO) })
+    let hero_st = v.style(ui.Style { color: .Some(rgb(pal.text)), font: font_body(24.0, ui.FACE_TABULAR_MONO) })
+    let quiet_st = v.style(ui.Style { color: .Some(rgb(pal.quiet)), font: font_body(11.0, ui.FACE_REGULAR) })
+    let warn_st = v.style(ui.Style { color: .Some(rgb(0xF0A45Cu32)), font: font_body(10.5, ui.FACE_MEDIUM) })
+
+    v.col("hist-card", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: bay_st }) { mut v =>
+        v.key(ui.KeyIn.Left, ui.Mods {}, Msg.StepHistoryBar { delta: -1 })
+        v.key(ui.KeyIn.Right, ui.Mods {}, Msg.StepHistoryBar { delta: 1 })
+
+        // Header row: Back + Title/Device switcher + Paused badge.
+        v.row("hist-hdr", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.button_box("hist-back", "‹ Back", .Hug, .Fixed { pt: 20.0 }, back_st, Msg.CloseHistory)
+            if s.header.history_device_count > 1u32 && !s.history_device_title.is_empty() {
+                v.button_box("hist-dev", "${s.history_device_title} ⌄", .Hug, .Fixed { pt: 20.0 }, title_st, Msg.CycleHistoryDevice)
+            } else {
+                v.text("hist-title", "Listening History", title_st)
+            }
+            if s.header.history_paused != 0u8 {
+                v.text("hist-paused", "Paused", warn_st)
+            }
+        }
+
+        // Period selector (Day / Week / Month).
+        let seg_bg = v.style(ui.Style {
+            bg: .Some(rgb(pal.ground)),
+            radius: 7.0,
+            corners: ui.CornerShape.Squircle,
+            pad: ui.Insets { left: 2.0, top: 2.0, right: 2.0, bottom: 2.0, specified: true },
+        })
+        v.row("hist-seg", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, gap: 2.0, style: seg_bg }) { mut v =>
+            draw_period_tab(mut v, "hp-day", "Day", 0u8, s.header.history_period == 0u8, pal)
+            draw_period_tab(mut v, "hp-week", "Week", 1u8, s.header.history_period == 1u8, pal)
+            draw_period_tab(mut v, "hp-month", "Month", 2u8, s.header.history_period == 2u8, pal)
+        }
+
+        // Range / selected-bar caption + hero duration readout (host-synced via HistoryViewPresentation, A-S5-08).
+        let caption = if !s.history_range.is_empty() {
+            s.history_range.clone()
+        } else {
+            ""
+        }
+        v.col("hist-read", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            if !s.history_a11y.is_empty() {
+                v.describe_label(s.history_a11y.clone())
+            }
+            v.text("hist-cap", caption, cap_st)
+            v.text("hist-hero", s.history_primary, hero_st)
+        }
+
+        // Native GPU rounded-top bar chart driven directly by `muffle_core.ui_state.history_chart_layout`.
+        let bar_count = s.header.history_bar_count.to_u64()
+        if bar_count > 0u64 && s.header.history_total_seconds > 0u32 {
+            let bars_slice = s.history_bars.slice(0u64, bar_count)
+            let heights = Vec.filled<f64>(bar_count, 0.0)
+            let layout = muffle_core.ui_state.history_chart_layout(bars_slice.view_of(), s.selected_history_bar, -1, mut heights)
+            let active = layout.effective_active
+            let chart_h: f32 = 90.0
+            let rule_st = v.style(ui.Style { bg: .Some(rgb(pal.bay_border)) })
+
+            v.col("hist-chart-box", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+                v.row("hist-bars-row", ui.Box { w: .Fill, h: .Fixed { pt: chart_h }, gap: 6.0, align: .End }) { mut v =>
+                    for i in 0u64..bar_count {
+                        let secs = bars_slice[i]
+                        let norm = if i < heights.len() { heights[i] } else { 0.0 }
+                        let ratio = if secs > 0.0 {
+                            if norm < 0.04 { 0.04 } else { norm }
+                        } else {
+                            0.0
+                        }
+                        let bh_raw = ratio.to_f32() * (chart_h - 4.0)
+                        let bh: f32 = if secs > 0.0 {
+                            if bh_raw < 3.0 { 3.0 } else { bh_raw }
+                        } else {
+                            0.0
+                        }
+                        let hl = active >= 0 && i == active.to_u64()
+                        let bar_ink = if secs <= 0.0 {
+                            ui.Color.clear()
+                        } else if hl {
+                            rgb(pal.text)
+                        } else if active >= 0 {
+                            rgb(pal.accent, 0.38)
+                        } else {
+                            rgb(pal.accent)
+                        }
+                        let bar_st = v.style(ui.Style {
+                            bg: .Some(bar_ink),
+                            radii: .Some(ui.CornerRadii { tl: 3.0, tr: 3.0, br: 0.0, bl: 0.0 }),
+                        })
+                        v.col_ix(i, ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+                            v.on_click(Msg.SelectHistoryBar { index: i.to_i32() })
+                            if i < s.history_details.len() {
+                                v.describe_label(s.history_details[i].clone())
+                            }
+                            if bh > 0.0 {
+                                v.rect("hb-bar-${i}", ui.Box { w: .Fill, h: .Fixed { pt: bh }, style: bar_st })
+                            }
+                        }
+                    }
+                }
+                v.rect("hist-baseline", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: rule_st })
+            }
+            v.row("hist-ticks", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                for i in 0u64..bar_count {
+                    let tick = if i < s.history_ticks.len() { s.history_ticks[i].clone() } else { "" }
+                    let hl = active >= 0 && i == active.to_u64()
+                    let t_st = v.style(ui.Style {
+                        color: .Some(if hl { rgb(pal.text) } else { rgb(pal.quiet) }),
+                        font: font_body(9.5, ui.FACE_TABULAR_MONO, ui.TextAlign.Center),
+                    })
+                    v.text_box("ht-${i}", tick, .Fill, .Hug, t_st)
+                }
+            }
+        }
+
+        if !s.history_status.is_empty() {
+            v.text("hist-status", s.history_status, if s.header.history_supported == 0u8 { warn_st } else { quiet_st })
+        }
+    }
+
+    // Battery forecast card below history chart.
+    v.col("hist-batt", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: bay_st }) { mut v =>
+        let val_st = v.style(ui.Style {
+            color: .Some(if s.header.batt_hist_active != 0u8 { rgb(pal.text) } else { rgb(pal.quiet) }),
+            font: font_body(12.0, ui.FACE_TABULAR_MONO),
+        })
+        v.row("hb-top", ui.Box { w: .Fill, h: .Hug, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("hb-lbl", "Battery", title_st)
+            let btxt = if s.header.batt_hist_bolt != 0u8 { "⚡ ${s.history_batt_val}" } else { s.history_batt_val.clone() }
+            v.text("hb-val", btxt, val_st)
+        }
+        v.text("hb-sub", s.history_batt_sub, quiet_st)
+    }
+
+    // Surface metrics persistence warning directly in History view (matching SwiftUI CremaHistory.swift:260, A-S5-24).
+    if !s.metrics_storage_error.is_empty() {
+        let err_pad = ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0, specified: true }
+        v.row("hist-err-row", ui.Box { w: .Fill, h: .Hug, pad: err_pad }) { mut v =>
+            v.text("hist-err", s.metrics_storage_error, warn_st)
+        }
+    }
+}
+
+fn draw_period_tab(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    code: u8,
+    selected: bool,
+    pal: muffle_core.ui_state.CPanelPalette,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(if selected { rgb(pal.bay_raised) } else { ui.Color.clear() }),
+        hover_bg: .Some(if selected { rgb(pal.bay_raised) } else { rgb(pal.bay, 0.5) }),
+        color: .Some(if selected { rgb(pal.text) } else { rgb(pal.quiet) }),
+        radius: 5.0,
+        corners: ui.CornerShape.Squircle,
+        font: font_body(11.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, ui.TextAlign.Center),
+    })
+    v.button_box(key, title, .Fill, .Fill, st, Msg.SetHistoryPeriod { period: code })
+    v.describe_radio(selected)
+}
+
+fn draw_offline(s: AppState, pal: muffle_core.ui_state.CPanelPalette, mut v: ui.View<Msg>) {
+    let msg_st = v.style(ui.Style { color: .Some(rgb(pal.text, 0.88)), font: font_body(11.5, ui.FACE_REGULAR) })
+    if !s.model_message.is_empty() {
+        v.text("off-reason", s.model_message, msg_st)
+    }
+    if s.header.connection_state != 1u8 {
+        let btn_st = v.style(ui.Style {
+            bg: .Some(rgb(pal.slab)),
+            hover_bg: .Some(rgb(pal.slab, 0.92)),
+            color: .Some(rgb(pal.slab_ink)),
+            radius: 7.0,
+            corners: ui.CornerShape.Squircle,
+            font: font_body(12.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center),
+        })
+        v.button_box("btn-connect", "Connect", .Fill, .Fixed { pt: 32.0 }, btn_st, Msg.Connect)
+    }
+}
+
+fn draw_messages(s: AppState, pal: muffle_core.ui_state.CPanelPalette, mut v: ui.View<Msg>) {
+    let warn_st = v.style(ui.Style { color: .Some(rgb(0xF0A45Cu32)), font: font_body(10.5, ui.FACE_MEDIUM) })
+    let dism_st = v.style(ui.Style {
+        bg: .Some(rgb(pal.bay_raised)),
+        color: .Some(rgb(pal.text)),
+        radius: 5.0,
+        font: font_body(10.0, ui.FACE_SEMIBOLD, ui.TextAlign.Center),
+        pad: ui.Insets { left: 7.0, top: 3.0, right: 7.0, bottom: 3.0, specified: true },
+    })
+    if s.header.has_issue != 0u8 && !s.issue_text.is_empty() {
+        v.row("issue-row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, justify: .SpaceBetween, align: .Center }) { mut v =>
+            v.text("issue-txt", s.issue_text, warn_st)
+            // Hide Dismiss for non-dismissable library-only storage errors and bind widget identity +
+            // message payload strictly to issue_generation so a press on an older error cannot dismiss
+            // a replacement Quick Listen warning (A-S5-25).
+            let gen = s.header.issue_generation
+            if s.header.issue_dismissable != 0u8 && gen != 0u32 {
+                v.button_box("issue-dismiss-${gen}", "Dismiss", .Hug, .Fixed { pt: 20.0 }, dism_st, Msg.DismissIssue { generation: gen })
+            }
+        }
+    }
+    if s.header.connection_state == 2u8 && s.header.has_model_message != 0u8 && !s.model_message.is_empty() {
+        v.text("model-msg", s.model_message, warn_st)
+    }
+}
+
+fn draw_footer(s: AppState, pal: muffle_core.ui_state.CPanelPalette, mut v: ui.View<Msg>) {
+    let foot_btn = v.style(ui.Style {
+        bg: .Some(rgb(pal.bay)),
+        hover_bg: .Some(rgb(pal.bay_raised)),
+        border: .Some(rgb(pal.bay_border)),
+        border_w: 1.0,
+        radius: 8.0,
+        corners: ui.CornerShape.Squircle,
+        color: .Some(rgb(pal.quiet)),
+        hover_color: .Some(rgb(pal.text)),
+        font: font_body(11.0, ui.FACE_MEDIUM, ui.TextAlign.Center),
+    })
+    let foot_dis_btn = v.style(ui.Style {
+        bg: .Some(rgb(pal.bay)),
+        border: .Some(rgb(pal.bay_border)),
+        border_w: 1.0,
+        radius: 8.0,
+        corners: ui.CornerShape.Squircle,
+        opacity: 0.55,
+    })
+    let foot_dis_txt = v.style(ui.Style {
+        color: .Some(rgb(pal.quiet)),
+        font: font_body(11.0, ui.FACE_MEDIUM, ui.TextAlign.Center),
+    })
+    let icon_btn = v.style(ui.Style {
+        bg: .Some(rgb(pal.bay)),
+        hover_bg: .Some(rgb(pal.bay_raised)),
+        border: .Some(rgb(pal.bay_border)),
+        border_w: 1.0,
+        radius: 8.0,
+        corners: ui.CornerShape.Squircle,
+    })
+
+    v.row("footer", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 5.0, align: .Center }) { mut v =>
+        if !s.show_history {
+            let hist_lbl = if s.today_label.is_empty() { "History" } else { "History · ${s.today_label}" }
+            // Disable History visually and strip interactive routes during every active Quick Listen hold
+            // (panel, shortcut, or timed) to match v0.3.0 and SwiftUI CremaPanel (A-S5-54).
+            if s.header.quick_source == 0u8 {
+                v.button_box("btn-history", hist_lbl, .Fill, .Fixed { pt: 27.0 }, foot_btn, Msg.OpenHistory)
+            } else {
+                v.row("btn-history-disabled", ui.Box { w: .Fill, h: .Fixed { pt: 27.0 }, align: .Center, justify: .Center, style: foot_dis_btn }) { mut v =>
+                    v.describe_label(hist_lbl.clone())
+                    v.describe(ui.DISABLED, "")
+                    v.text("btn-history-t", hist_lbl, foot_dis_txt)
+                }
+            }
+        } else {
+            v.rect("foot-spacer", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 } })
+        }
+        if s.header.update_available != 0u8 {
+            let upd_st = v.style(ui.Style {
+                color: .Some(rgb(pal.accent)),
+                font: font_body(10.5, ui.FACE_SEMIBOLD),
+            })
+            v.button_box("btn-upd", "Update", .Hug, .Fixed { pt: 27.0 }, upd_st, Msg.CheckUpdates)
+        }
+        v.row("btn-quit", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: icon_btn }) { mut v =>
+            v.on_click(Msg.QuitApp)
+            v.describe_label("Quit Muffle")
+            v.canvas_static("quit-ic", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+                paint_control_icon(mut c, 5u8, rgb(pal.quiet))
+            }
+            v.decorative()
+        }
+    }
+}

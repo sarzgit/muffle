@@ -3,7 +3,7 @@
 [![CI](https://github.com/sarzgit/muffle/actions/workflows/ci.yml/badge.svg)](https://github.com/sarzgit/muffle/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/sarzgit/muffle)](https://github.com/sarzgit/muffle/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/sarzgit/muffle/total)](https://github.com/sarzgit/muffle/releases)
-![macOS 14+](https://img.shields.io/badge/macOS-14%2B-blue)
+![macOS 15+ Apple Silicon](https://img.shields.io/badge/macOS-15%2B%20Apple%20Silicon-blue)
 [![License: MIT](https://img.shields.io/github/license/sarzgit/muffle)](LICENSE)
 
 Control your Sony headphones from the Mac menu bar. On the WH-1000XM6, **Quick Listen** lets voices through for 10 seconds, then restores your previous noise mode. Save noise control, EQ and DSEE settings together as **Scenes**.
@@ -62,7 +62,8 @@ If you have another Sony headset, [submit a model report](https://github.com/sar
 
 ## Requirements
 
-- macOS 14 Sonoma or later (Apple Silicon or Intel)
+- macOS 15 Sequoia or later on Apple Silicon (`arm64`) for Muffle 0.4.0+
+- Intel Macs (macOS 14+) and Apple Silicon Macs on macOS 14 Sonoma remain supported on [Muffle 0.3.0](https://github.com/sarzgit/muffle/releases/tag/v0.3.0) (Sparkle and Homebrew keep those machines on 0.3.0 automatically)
 - Supported Sony headphones paired with your Mac and connected for audio
 
 ## Install
@@ -107,11 +108,10 @@ Your terminal app needs Bluetooth permission (**System Settings > Privacy & Secu
 
 ## Safety
 
-Because a wrong Bluetooth command can disrupt or reset headphones, every outgoing command passes a three-layer gate in [OpcodeGate.swift](Sources/MuffleWire/OpcodeGate.swift) before any bytes are encoded:
+Because a wrong Bluetooth command can disrupt or reset headphones, every outgoing command passes a dual-layer safety architecture before any bytes reach Bluetooth:
 
-1. **Permanent deny list:** Always blocks factory reset (`F8`), reboot (`98`), power off (`24`), diagnostic dump (`C4`), and firmware update/transfer commands (`2D`, `34`, `38`, `3E`).
-2. **Allow list:** Only opcodes Muffle explicitly uses are permitted.
-3. **Exact per-model shape check:** Every read must match the connected model's profile byte-for-byte, and every setter is checked for exact length, sub-type, flags, and value ranges. Unknown models are refused rather than guessed.
+1. **Blood three-layer `OpcodeGate` ([Blood/MuffleCore/wire](Blood/MuffleCore/wire)):** Enforces the permanent deny list (factory reset `F8`, reboot `98`, power off `24`, diagnostic dump `C4`, and firmware update/transfer commands `2D`, `34`, `38`, `3E`), a strict per-profile allow list, and exact per-model shape, sub-type, flag, and range checks.
+2. **Independent Swift frame and payload-intent validator ([Sources/MuffleLink](Sources/MuffleLink)):** Independently parses already-framed bytes immediately before `writeAsync`, verifies length, sequence, checksum, table-1/ACK rules, and profile-specific shapes, and requires a single-use payload-bound write authorization token for every setter (`0x58`, `0x68`, `0xE8`).
 
 Speak-to-Chat is read-only (`muffle status`) because writing it shares the `F8` opcode with factory reset. Muffle never performs firmware updates.
 
@@ -131,22 +131,29 @@ Speak-to-Chat is read-only (`muffle status`) because writing it shares the `F8` 
 
 ## Build from source
 
-Requires the Swift 6 toolchain (Xcode Command Line Tools via `xcode-select --install`, or Xcode 16+).
+Requires Apple Silicon macOS 15+, the Swift 6 toolchain (Xcode 16+ or Command Line Tools), and the pinned [Blood](https://github.com/anomalyco/blood) `0.0.28` compiler (`~/.blood/toolchains/v0.0.28/blood`).
 
 ```sh
 git clone https://github.com/sarzgit/muffle.git
 cd muffle
+scripts/build-blood.sh
 MUFFLE_ADHOC=1 scripts/build-app.sh
 open build/Muffle.app
+```
+
+The default build uses Blood UI and Metal for the menu bar panel. To build the alternative SwiftUI panel for development, run the following command.
+
+```sh
+MUFFLE_ADHOC=1 scripts/build-app.sh --variant swiftui
 ```
 
 To explore the interface with sample data without connecting headphones, run `open -n build/Muffle.app --args --demo`. The demo does not register shortcuts or launch selected apps. Close its window to quit.
 
 Move `build/Muffle.app` to `/Applications` if you want macOS to remember Bluetooth permission across rebuilds.
 
-For a universal test disk image, run `MUFFLE_ADHOC=1 scripts/package-release.sh`. Test mode forces ad-hoc signing and skips notarization and feed changes. SwiftPM may still need to download dependencies.
+For an ad-hoc test disk image, run `MUFFLE_ADHOC=1 scripts/package-release.sh`. Test mode forces ad-hoc signing and skips notarization and feed changes.
 
-The release command uses a Developer ID, submits the app and disk image to Apple, and updates the local Sparkle feed:
+The release command uses a Developer ID, submits the app and disk image to Apple, and updates the local Sparkle feed with `minimumSystemVersion = 15.0` and `hardwareRequirements = arm64`:
 
 ```sh
 scripts/package-release.sh
@@ -155,22 +162,32 @@ scripts/package-release.sh
 ### Running tests
 
 ```sh
+scripts/build-blood.sh
+Tests/ControlABI/check.sh
 swift test --no-parallel
+scripts/build-blood-ui.sh --release
+python3 Tests/ReleaseScriptsTests.py
 ```
 
-Tests run without headphones. They cover frame encoding/decoding (escaping, checksums, streaming), the safety gate, the link state machine (ACKs, sequence numbers, single in-flight request, timeouts), and the panel model against a mock headset. Several fixtures are real replies captured from a WH-1000XM6 (see [docs/xm6-capture.md](docs/xm6-capture.md)).
+Tests run without headphones. They cover Blood protocol framing/decoding, C-ABI allocation/guard/trap invariants, the dual-layer safety gate, link state machine, hardened metrics/scene persistence, both UI frontends, and release packaging scripts. Several fixtures are real replies captured from a WH-1000XM6 (see [docs/xm6-capture.md](docs/xm6-capture.md)).
 
 ## Project layout
 
 | Path | Description |
 | --- | --- |
-| `Sources/MuffleWire` | Frame encoder/decoder, safety gate, link state machine, and command codecs (pure Swift, no Bluetooth) |
-| `Sources/MuffleLink` | IOBluetooth discovery, RFCOMM channel handling, and panel state model |
-| `Sources/MuffleApp` | SwiftUI controls and Settings in AppKit windows |
-| `Sources/muffle` | Command-line tool |
-| `Tests/` | Unit tests and real WH-1000XM6 protocol fixtures |
-| `scripts/build-app.sh` | Builds `build/Muffle.app` with Developer ID when available, or ad-hoc signing |
-| `scripts/package-release.sh` | Builds, signs, notarizes, and packages the universal release DMG |
+| `Blood/MuffleCore` | Blood 0.0.28 core library (`wire`, `session`, `metrics`, `scenes`, `cli`, `ui_state`) compiled to `BloodMuffle.xcframework` |
+| `Blood/MuffleUIKit`, `Blood/MuffleUI` | Default Blood UI panel rendered with Metal |
+| `Sources/BloodBridge` | Synchronous C-ABI thread-entry and trap guard for `BloodMuffle.xcframework` |
+| `Sources/MuffleWire` | Thin Blood-backed Swift protocol facade preserving value-copy APIs |
+| `Sources/MuffleLink` | IOBluetooth discovery, RFCOMM channel handling, independent Swift frame validator, and panel state model |
+| `Sources/MuffleApp`, `Sources/MuffleAppMain` | Shared macOS services, SceneKit headphones, `MetricsStore`, Settings and the alternative SwiftUI panel |
+| `Sources/MuffleHost` | Isolated `@_cdecl` host dylib (`libMuffleHost.dylib`) bridging macOS frameworks to `Blood/MuffleUI` |
+| `Sources/muffle` | Command-line host shim delegating argument parsing and formatting to Blood |
+| `Tests/` | Swift unit tests, `ControlABI` C11 probe, release script tests, and WH-1000XM6 fixtures |
+| `scripts/build-blood.sh` | Verifies pinned Blood 0.0.28 SHA-256 and builds `build/BloodMuffle.xcframework` |
+| `scripts/build-blood-ui.sh` | Builds `libMuffleHost.dylib` and the native Blood Metal executable (`MuffleBloodUI`) |
+| `scripts/build-app.sh` | Builds `build/Muffle.app` (`--variant swiftui` or `bloodui`), bundles Blood license notices, and signs |
+| `scripts/package-release.sh` | Builds, signs, notarizes, and packages the Apple Silicon macOS 15+ release DMG |
 | `scripts/make-icon.sh` | Converts `Resources/AppIcon.png` into `Resources/AppIcon.icns` |
 
 ## Protocol references
@@ -192,4 +209,4 @@ No code from Gadgetbridge (AGPL-3.0) is used.
 
 ## License
 
-MIT — see [LICENSE](LICENSE). Muffle includes [Sparkle](https://sparkle-project.org) (MIT) for automatic updates; third-party notices are included in the app and in [Resources/ThirdPartyNotices.txt](Resources/ThirdPartyNotices.txt).
+MIT (see [LICENSE](LICENSE)). Muffle includes [Sparkle](https://sparkle-project.org) (MIT) for automatic updates and the [Blood](https://github.com/anomalyco/blood) runtime; third-party notices are included in the app (`Contents/Resources/ThirdPartyNotices.txt` and `Contents/Resources/BloodLicenses/`) and in [Resources/ThirdPartyNotices.txt](Resources/ThirdPartyNotices.txt).

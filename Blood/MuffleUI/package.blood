@@ -1,0 +1,20 @@
+Package {
+    name: "muffle_ui"
+    entry: "muffle_ui.main"
+    deps: [
+        Dep { name: "muffle_core", source: .Path { path: "../MuffleCore" } }
+        Dep { name: "muffle_uikit", source: .Path { path: "../MuffleUIKit" } }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["muffle_host_*"]
+        macos: Link {
+            libs: ["MuffleHost"]
+            lib_dirs: ["lib"]
+            ld_flags: ["-Wl,-rpath,@loader_path/lib"]
+        }
+    }
+}

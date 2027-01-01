@@ -1,0 +1,54 @@
+namespace muffle_ui
+
+// Thin FFI binding to Swift `libMuffleHost.dylib` (exports ONLY `_muffle_host_*`).
+
+pub extern service MuffleHost {
+    fn create(mode: u8, variant: [u8]) -> u64 = "muffle_host_create"
+    fn destroy(handle: u64) = "muffle_host_destroy"
+    fn wake_fd(handle: u64) -> i32 = "muffle_host_wake_fd"
+    fn drain_wake(handle: u64) = "muffle_host_drain_wake"
+    fn poll_state(
+        handle: u64,
+        mut header: muffle_uikit.HostHeaderC,
+        expected_size: u64,
+        mut eq_bands: [i32],
+        mut eq_freqs: [i32],
+        mut eq_presets: [u8],
+        mut history_bars: [f64],
+    ) -> u8 = "muffle_host_poll_state"
+    fn read_text(handle: u64, slot: u32, index: u32, mut out_buf: [u8]) -> i32 = "muffle_host_read_text"
+    fn render_3d(
+        handle: u64,
+        hardware_code: u8,
+        noise_mode: u8,
+        blood_moon: u8,
+        dt_sec: f64,
+        mut out_rgba: [u8],
+    ) -> u8 = "muffle_host_render_3d"
+    fn drag_3d(handle: u64, phase: u8, dx: f32, dy: f32, shift: u8) = "muffle_host_3d_drag"
+    fn connect(handle: u64) = "muffle_host_connect"
+    fn set_noise(handle: u64, mode: u8, level: i32, voice: u8, inherits_level: u8, expected_epoch: u32) = "muffle_host_set_noise"
+    fn set_eq_curve(handle: u64, bands: [i32], expected_epoch: u32) = "muffle_host_set_eq_curve"
+    fn select_preset(handle: u64, code: u8, expected_epoch: u32) = "muffle_host_select_preset"
+    fn set_dsee(handle: u64, enabled: u8, expected_epoch: u32) = "muffle_host_set_dsee"
+    fn apply_scene_id(handle: u64, id_utf8: [u8], expected_epoch: u32) = "muffle_host_apply_scene_id"
+    fn quick_listen(handle: u64, action: u8, expected_epoch: u32) = "muffle_host_quick_listen"
+    fn dismiss_issue(handle: u64, expected_generation: u32) = "muffle_host_dismiss_issue"
+    fn toggle_theme(handle: u64, option_down: u8) = "muffle_host_toggle_theme"
+    fn set_theme(handle: u64, code: u8) = "muffle_host_set_theme"
+    fn set_history_period(handle: u64, code: u8) = "muffle_host_set_history_period"
+    fn select_history_bar(handle: u64, index: i32) = "muffle_host_select_history_bar"
+    fn select_history_device(handle: u64, index: i32) = "muffle_host_select_history_device"
+    fn open_settings(handle: u64) = "muffle_host_open_settings"
+    fn check_updates(handle: u64) = "muffle_host_check_updates"
+    fn set_panel_visible(handle: u64, visible: u8) = "muffle_host_set_panel_visible"
+}
+
+pub fn read_host_string(handle: u64, slot: u32, index: u32) -> str needs { MuffleHost } {
+    if handle == 0u64 { return "" }
+    let buf = Vec.filled<u8>(256u64, 0u8)
+    let written = MuffleHost.read_text(handle, slot, index, mut buf)
+    if written <= 0 { return "" }
+    let slice = buf.slice(0u64, written.to_u64())
+    std.text.from_utf8(slice) ?? ""
+}

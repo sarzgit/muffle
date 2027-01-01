@@ -1,15 +1,8 @@
 #!/bin/sh
-# Builds a universal Muffle.app and packs it into a disk image for a GitHub release:
+# Builds an Apple Silicon (arm64, macOS 15+) Muffle.app and packs it into a disk image for release:
 # build/Muffle-<version>.dmg, holding Muffle.app and a shortcut to Applications to drag it onto.
 #
-# Release order:
-# 1. Wait until CI is green on the exact release commit on main.
-# 2. Reuse an already tested, signed and notarized DMG only after verifying its inputs
-#    against that commit and rechecking its digest and signatures. Otherwise use this
-#    script for a fresh release and retest the new image and its update path.
-# 3. Publish the GitHub release on that tested commit and verify the public download.
-# 4. Publish the matching signed appcast.xml, then update the Homebrew version and SHA-256.
-# Give each release time to settle before cutting another one unless fixing an urgent bug.
+# Usage: scripts/package-release.sh [--variant swiftui|bloodui]
 #
 # When the app is Developer ID signed, the app and then the disk image are notarized and stapled.
 # Notarization uses a notarytool keychain profile (default "muffle-notary"), created once with:
@@ -17,17 +10,53 @@
 set -eu
 
 cd "$(dirname "$0")/.."
-scripts/build-app.sh --universal
+variant=bloodui
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --variant)
+            shift
+            [ "$#" -gt 0 ] || { echo "missing value for --variant" >&2; exit 2; }
+            variant="$1"
+            ;;
+        --variant=*) variant="${1#--variant=}" ;;
+        *) echo "unknown option: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+
+scripts/build-app.sh --variant "$variant"
 
 app=build/Muffle.app
 version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Resources/Info.plist)
+min_system=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" Resources/Info.plist)
+
 for binary in "$app"/Contents/MacOS/*; do
     archs=$(lipo -archs "$binary")
-    case "$archs" in
-        *arm64*x86_64* | *x86_64*arm64*) ;;
-        *) echo "$binary is not universal: $archs" >&2; exit 1 ;;
-    esac
+    if [ "$archs" != "arm64" ]; then
+        echo "$binary must be single-slice arm64: got $archs" >&2
+        exit 1
+    fi
+    info=$(vtool -show-build "$binary")
+    if ! printf '%s\n' "$info" | grep -Eq '^[[:space:]]*platform MACOS$' \
+        || ! printf '%s\n' "$info" | grep -Eq '^[[:space:]]*minos 15\.0(\.0)?[[:space:]]*$'; then
+        echo "$binary missing exact platform MACOS / minos 15.0" >&2
+        exit 1
+    fi
 done
+
+if [ -f "$app/Contents/Frameworks/libMuffleHost.dylib" ]; then
+    archs=$(lipo -archs "$app/Contents/Frameworks/libMuffleHost.dylib")
+    if [ "$archs" != "arm64" ]; then
+        echo "libMuffleHost.dylib must be single-slice arm64: got $archs" >&2
+        exit 1
+    fi
+    info=$(vtool -show-build "$app/Contents/Frameworks/libMuffleHost.dylib")
+    if ! printf '%s\n' "$info" | grep -Eq '^[[:space:]]*platform MACOS$' \
+        || ! printf '%s\n' "$info" | grep -Eq '^[[:space:]]*minos 15\.0(\.0)?[[:space:]]*$'; then
+        echo "libMuffleHost.dylib missing exact platform MACOS / minos 15.0" >&2
+        exit 1
+    fi
+fi
 
 signature=$(codesign -dvv "$app" 2>&1)
 identity=$(printf '%s\n' "$signature" | sed -n 's/^Authority=\(Developer ID Application: .*\)$/\1/p' | head -n 1)
@@ -69,10 +98,6 @@ else
     echo "Not Developer ID signed: skipping notarization"
 fi
 
-# The disk image: Muffle.app next to a link to /Applications, over a background with an arrow.
-# The styled layout needs dmgbuild (MIT, Python), kept in build/.dmgvenv:
-#   python3 -m venv build/.dmgvenv && build/.dmgvenv/bin/pip install dmgbuild
-# Without it (as in CI) the image is plain: the same two items, default window.
 dmg="build/Muffle-$version.dmg"
 rm -f "$dmg"
 if [ -x build/.dmgvenv/bin/dmgbuild ]; then
@@ -95,11 +120,7 @@ if [ -n "$identity" ]; then
     xcrun stapler staple "$dmg"
     spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
 
-    # Sign the disk image for Sparkle with the update key in the keychain (account "muffle", made
-    # once with Sparkle's generate_keys) and list it in appcast.xml. Commit and push appcast.xml
-    # after the GitHub release is published, so the feed never points at a missing download.
     sparkle_bin=.build/artifacts/sparkle/Sparkle/bin
-    # The key in the keychain must be the one the app trusts, or every client would refuse the update.
     trusted=$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$app/Contents/Info.plist")
     if [ "$("$sparkle_bin/generate_keys" --account muffle -p)" != "$trusted" ]; then
         echo "The keychain's Sparkle key (account muffle) doesn't match SUPublicEDKey in the app." >&2
@@ -107,8 +128,8 @@ if [ -n "$identity" ]; then
     fi
     build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Resources/Info.plist)
     signature=$("$sparkle_bin/sign_update" --account muffle "$dmg")
-    python3 scripts/update-appcast.py "$version" "$build" "$dmg" "$signature"
-    # The app requires a signed feed (SURequireSignedFeed): sign appcast.xml and check it.
+    python3 scripts/update-appcast.py "$version" "$build" "$dmg" "$signature" \
+        --min-system "$min_system" --hardware-req arm64
     "$sparkle_bin/sign_update" --account muffle appcast.xml
     "$sparkle_bin/sign_update" --account muffle --verify appcast.xml
 fi

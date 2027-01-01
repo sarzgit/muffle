@@ -151,8 +151,14 @@ final class HeadphoneSCNView: SCNView {
         )
     }
 
-    @objc private func handleEnvironmentNotification(_ notification: Notification) {
-        syncPlayback()
+    @objc nonisolated private func handleEnvironmentNotification(_ notification: Notification) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { self.syncPlayback() }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.syncPlayback() }
+            }
+        }
     }
 
     func configure(hardware: SonyHardwareModel, noiseMode: XM6Mode?, active: Bool, bloodMoon: Bool = false) {
@@ -378,6 +384,7 @@ final class SpinDriver: NSObject, SCNSceneRendererDelegate, @unchecked Sendable 
     }
 
     var isDragging: Bool { lock.withLock { dragging } }
+    var currentOrientation: simd_quatf { lock.withLock { orientation } }
 
     func attach(rig: SCNNode) {
         lock.withLock {
@@ -1025,5 +1032,183 @@ private final class HeadphoneMeshLibrary {
             sGrid.append(row)
         }
         addMesh(parent, grid: sGrid, closedV: true, material: .scrim, flip: side > 0)
+    }
+}
+
+// MARK: - Offscreen 3D Renderer for Variant B (Native Blood pkg/ui Metal Crema)
+
+/// Reuses `HeadphoneMeshLibrary`, `StudioLightingCache`, and `SpinDriver` to render straight-alpha
+/// sRGB RGBA8 frames directly into Blood's pixel buffer for `ui.Window.upload_image`/`replace_image`.
+@MainActor
+package final class OffscreenHeadphoneRenderer {
+    private static let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)
+    private let renderer: SCNRenderer
+    private let scene = SCNScene()
+    private let rig = SCNNode()
+    private let rimLightNode = SCNNode()
+    private let fillLightNode = SCNNode()
+    private let driver = SpinDriver()
+    private var currentHardware: SonyHardwareModel?
+    private var currentMode: XM6Mode?
+    private var bloodMoon = false
+    private var modelNode: SCNNode?
+    private var renderTime: TimeInterval = 0
+
+    package init() {
+        renderer = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
+        renderer.autoenablesDefaultLighting = false
+
+        scene.background.contents = NSColor.clear
+        scene.lightingEnvironment.contents = StudioLightingCache.shared.hdri
+        scene.lightingEnvironment.intensity = 0.58
+
+        let camera = SCNCamera()
+        camera.fieldOfView = 32
+        camera.zNear = 0.1
+        camera.zFar = 20
+        camera.wantsHDR = true
+        camera.wantsExposureAdaptation = false
+        camera.exposureOffset = -0.35
+        camera.bloomIntensity = 0.0
+        let cameraNode = SCNNode()
+        cameraNode.camera = camera
+        cameraNode.position = SCNVector3(0, 0.02, 3.65)
+        scene.rootNode.addChildNode(cameraNode)
+
+        let key = SCNLight()
+        key.type = .directional
+        key.intensity = 420
+        key.color = NSColor(srgbRed: 1.0, green: 0.98, blue: 0.95, alpha: 1)
+        let keyNode = SCNNode()
+        keyNode.light = key
+        keyNode.eulerAngles = SCNVector3(-0.72, 0.58, 0)
+        scene.rootNode.addChildNode(keyNode)
+
+        let rim = SCNLight()
+        rim.type = .directional
+        rim.intensity = 340
+        rim.color = NSColor(srgbRed: 0.72, green: 0.84, blue: 1.0, alpha: 1)
+        rimLightNode.light = rim
+        rimLightNode.eulerAngles = SCNVector3(-0.35, -2.35, 0)
+        scene.rootNode.addChildNode(rimLightNode)
+
+        let fill = SCNLight()
+        fill.type = .directional
+        fill.intensity = 135
+        fill.color = NSColor(srgbRed: 0.84, green: 0.80, blue: 0.76, alpha: 1)
+        fillLightNode.light = fill
+        fillLightNode.eulerAngles = SCNVector3(0.55, -0.78, 0)
+        scene.rootNode.addChildNode(fillLightNode)
+
+        rig.eulerAngles = SCNVector3(0.14, 0.56, 0)
+        scene.rootNode.addChildNode(rig)
+
+        renderer.scene = scene
+        renderer.pointOfView = cameraNode
+        driver.attach(rig: rig)
+        driver.setAutoSpin(!NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    package func configure(hardware: SonyHardwareModel, noiseMode: XM6Mode?, bloodMoon: Bool) {
+        let hardwareChanged = currentHardware != hardware
+        if hardwareChanged || self.bloodMoon != bloodMoon {
+            currentHardware = hardware
+            modelNode?.removeFromParentNode()
+            let next = HeadphoneMeshLibrary.shared.node(for: hardware, bloodMoon: bloodMoon)
+            rig.addChildNode(next)
+            modelNode = next
+            if hardwareChanged { driver.resetPose() }
+        }
+        if currentMode != noiseMode || self.bloodMoon != bloodMoon {
+            self.bloodMoon = bloodMoon
+            currentMode = noiseMode
+            applyLightingTint(for: noiseMode)
+        }
+    }
+
+    private func applyLightingTint(for mode: XM6Mode?) {
+        if bloodMoon {
+            rimLightNode.light?.color = NSColor(srgbRed: 1, green: 0.085, blue: 0.16, alpha: 1)
+            rimLightNode.light?.intensity = mode == .cancel ? 840 : (mode == .ambient ? 640 : 480)
+            return
+        }
+        switch mode {
+        case .cancel:
+            rimLightNode.light?.color = NSColor(srgbRed: 0.96, green: 0.90, blue: 0.80, alpha: 1)
+            rimLightNode.light?.intensity = 370
+        case .ambient:
+            rimLightNode.light?.color = NSColor(srgbRed: 1.0, green: 0.84, blue: 0.64, alpha: 1)
+            rimLightNode.light?.intensity = 360
+        case .off, nil:
+            rimLightNode.light?.color = NSColor(srgbRed: 0.86, green: 0.83, blue: 0.78, alpha: 1)
+            rimLightNode.light?.intensity = 285
+        }
+    }
+
+    package var isDragging: Bool { driver.isDragging }
+    package var currentOrientationForTesting: simd_quatf { driver.currentOrientation }
+    package var reduceMotionProvider: () -> Bool = { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+    package func beginDrag() { driver.beginDrag() }
+
+    package func drag(dx: Float, dy: Float, shift: Bool) {
+        if shift {
+            driver.drag(rx: 0, ry: 0, rz: (dx - dy) * 0.016)
+        } else {
+            driver.drag(rx: dy * 0.016, ry: dx * 0.016, rz: 0)
+        }
+    }
+
+    package func endDrag() { driver.endDrag() }
+    package func resetPose() { driver.resetPose() }
+
+    package func renderStraightRGBA(
+        dt: TimeInterval,
+        width: Int,
+        height: Int,
+        into dst: UnsafeMutablePointer<UInt8>,
+        byteCount: Int
+    ) -> Bool {
+        let needed = width * height * 4
+        guard width > 0, height > 0, byteCount >= needed else { return false }
+        return autoreleasepool {
+            driver.setAutoSpin(!reduceMotionProvider())
+            if dt.isFinite, dt > 0 {
+                renderTime += min(dt, 1.0)
+                driver.renderer(renderer, updateAtTime: renderTime)
+            }
+            let image = renderer.snapshot(
+                atTime: renderTime,
+                with: CGSize(width: width, height: height),
+                antialiasingMode: .multisampling2X
+            )
+            guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                  let cs = Self.srgbSpace,
+                  let ctx = CGContext(
+                      data: dst,
+                      width: width,
+                      height: height,
+                      bitsPerComponent: 8,
+                      bytesPerRow: width * 4,
+                      space: cs,
+                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  )
+            else { return false }
+
+            ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+            // Un-premultiply into straight-alpha sRGB RGBA8 expected by Blood ui.Window.upload_image.
+            var i = 0
+            while i < needed {
+                let a = Int(dst[i + 3])
+                if a > 0 && a < 255 {
+                    dst[i] = UInt8(min(255, (Int(dst[i]) * 255 + a / 2) / a))
+                    dst[i + 1] = UInt8(min(255, (Int(dst[i + 1]) * 255 + a / 2) / a))
+                    dst[i + 2] = UInt8(min(255, (Int(dst[i + 2]) * 255 + a / 2) / a))
+                }
+                i += 4
+            }
+            return true
+        }
     }
 }

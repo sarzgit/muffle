@@ -155,6 +155,38 @@ struct CommandTests {
         #expect(EqualizerSetting(body: Capture.equalizer) == EqualizerSetting(preset: 0xA1, bands: [6, 6, 6, 4, 0, -4, -3, -2, -1, -2]))
     }
 
+    @Test("Live WH-1000XM6 59 04 unsolicited EQ notification parses strictly for 10-band XM6")
+    func equalizerNotificationSubtype04() {
+        #expect(
+            EqualizerSetting(body: Capture.equalizerNotificationHeavy, center: 6, layout: .tenBand)
+                == EqualizerSetting(preset: 0x30, bands: [4, 4, -1, -1, 0, 0, 0, 0, 0, 0])
+        )
+        #expect(
+            EqualizerSetting(body: Capture.equalizerNotificationManual, center: 6, layout: nil)
+                == EqualizerSetting(preset: 0xA0, bands: [6, 6, 6, -3, -3, 0, 2, 2, 1, 2])
+        )
+        // Reject subtype 0x04 on 0x57 read replies, non-XM6 layouts, wrong center, or wrong band count.
+        var badReply = Capture.equalizerNotificationHeavy
+        badReply[0] = 0x57
+        #expect(EqualizerSetting(body: badReply, center: 6, layout: .tenBand) == nil)
+        #expect(EqualizerSetting(body: badReply, center: 6, layout: nil) == nil)
+        #expect(EqualizerSetting(body: Capture.equalizerNotificationHeavy, center: 10, layout: nil) == nil)
+        #expect(EqualizerSetting(body: Capture.equalizerNotificationHeavy, center: 6, layout: .clearBassSixBand) == nil)
+        #expect(EqualizerSetting(body: Capture.equalizerNotificationHeavy, center: 10, layout: .ultSixBand) == nil)
+        #expect(EqualizerSetting(body: [0x59, 0x04, 0x00, 0x06, 6, 6, 6, 6, 6, 6], center: 6, layout: nil) == nil)
+
+        // Reject out-of-profile preset codes (e.g. 0x16 Clear Bass preset) under BOTH ten-band and unspecified layouts,
+        // and verify HeadsetState.apply leaves previously valid XM6 EQ state untouched (A-S5-59).
+        let invalidPresetNotify: [UInt8] = [0x59, 0x04, 0x16, 0x0A, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06]
+        #expect(EqualizerSetting(body: invalidPresetNotify, center: 6, layout: .tenBand) == nil)
+        #expect(EqualizerSetting(body: invalidPresetNotify, center: 6, layout: nil) == nil)
+        var state = HeadsetState()
+        let initial = EqualizerSetting(preset: 0xA0, bands: [6, 6, 6, -3, -3, 0, 2, 2, 1, 2])
+        state.equalizer = initial
+        state.apply(Packet(dataType: 0x0C, sequence: 0, body: invalidPresetNotify), profile: .wh1000xm6)
+        #expect(state.equalizer == initial)
+    }
+
     @Test("EQ commands")
     func equalizerCommands() throws {
         #expect(Equalizer.selectPreset(0x30) == hex("58 00 30 00"))

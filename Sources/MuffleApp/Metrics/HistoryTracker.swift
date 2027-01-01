@@ -1,3 +1,4 @@
+import BloodMuffle
 import Foundation
 
 // MARK: - History Tracker
@@ -29,34 +30,72 @@ final class HistoryTracker {
         load(buckets: initialBuckets)
     }
 
+    /// Initializes directly from buckets already validated by `MetricsStore.pruneHistoryFileChecked` (A-S3-01).
+    init(clock: any MetricsClock, prevalidatedBuckets: [HourBucket]) {
+        self.clock = clock
+        for bucket in prevalidatedBuckets {
+            Self.add(bucket.key, seconds: bucket.seconds, to: &bucketsByDay)
+        }
+    }
+
+    /// Throwing initializer that propagates Blood filter failures instead of silently installing an empty tracker (A-S3-01).
+    init(clock: any MetricsClock, checkedBuckets: [HourBucket]) throws {
+        self.clock = clock
+        try loadChecked(buckets: checkedBuckets)
+    }
+
     var isTrackingActiveInterval: Bool {
         activeStartUptime != nil
     }
 
     var buckets: [HourBucket] {
-        Self.sortedBuckets(bucketsByDay)
+        (try? Self.sortedBucketsChecked(bucketsByDay, cutoff: nil)) ?? Self.fallbackSortedBuckets(bucketsByDay)
     }
 
-    private nonisolated static func sortedBuckets(_ days: Days) -> [HourBucket] {
-        // Convert each civil hour to UTC once for the primary sort. Keep HourBucketKey's tie-break for travel.
-        var entries: [(start: Double, bucket: HourBucket)] = []
-        entries.reserveCapacity(days.values.reduce(0) { $0 + $1.count })
+    func exportBucketsChecked(relativeTo now: Date, calendar: Calendar) throws -> [HourBucket] {
+        let cutoff = MetricsStore.historyCutoff(relativeTo: now, calendar: calendar)
+        return try Self.sortedBucketsChecked(bucketsByDay, cutoff: cutoff)
+    }
+
+    private nonisolated static func fallbackSortedBuckets(_ days: Days) -> [HourBucket] {
+        var raw: [HourBucket] = []
+        raw.reserveCapacity(days.values.reduce(0) { $0 + $1.count })
         for hours in days.values {
             for (key, seconds) in hours {
-                let start = key.utcStartEpochSeconds ?? -.infinity
-                entries.append((start, HourBucket(key: key, seconds: seconds)))
+                raw.append(HourBucket(key: key, seconds: seconds))
             }
         }
-        entries.sort {
-            if $0.start != $1.start { return $0.start < $1.start }
-            return $0.bucket.key < $1.bucket.key
+        return raw.sorted { $0.key < $1.key }
+    }
+
+    private nonisolated static func sortedBucketsChecked(_ days: Days, cutoff: Date?) throws -> [HourBucket] {
+        var raw: [HourBucket] = []
+        raw.reserveCapacity(days.values.reduce(0) { $0 + $1.count })
+        for hours in days.values {
+            for (key, seconds) in hours {
+                raw.append(HourBucket(key: key, seconds: seconds))
+            }
         }
-        return entries.map { $0.bucket }
+        return try BloodMetricsBridge.mergePruneHistoryChecked(raw, cutoff: cutoff)
+    }
+
+    func loadChecked(buckets: [HourBucket]) throws {
+        let valid = try BloodMetricsBridge.filterValidHistoryChecked(buckets, cutoff: nil)
+        clear()
+        for bucket in valid {
+            Self.add(bucket.key, seconds: bucket.seconds, to: &bucketsByDay)
+        }
     }
 
     func load(buckets: [HourBucket]) {
+        guard !buckets.isEmpty else {
+            clear()
+            return
+        }
+        // Fail closed if Blood filter fails: never wipe existing in-memory buckets on bridge error (A-S3-01).
+        guard let valid = try? BloodMetricsBridge.filterValidHistoryChecked(buckets, cutoff: nil) else { return }
         clear()
-        for bucket in buckets where bucket.isValid() {
+        for bucket in valid {
             Self.add(bucket.key, seconds: bucket.seconds, to: &bucketsByDay)
         }
     }
@@ -107,21 +146,35 @@ final class HistoryTracker {
         activeStartUptime = nil
     }
 
-    /// Prunes buckets older than 12 months relative to `clock.now`.
+    /// Prunes buckets older than 12 months relative to `clock.now`, failing closed on Blood bridge errors (A-S3-01).
     @discardableResult
-    func pruneExpired() -> Bool {
+    func pruneExpiredChecked() throws -> Bool {
         let now = clock.now
         let calendar = HistoryAggregator.gregorianCalendar(timeZone: clock.timeZone)
         let cutoff = MetricsStore.historyCutoff(relativeTo: now, calendar: calendar)
         var changed = false
         for day in Array(bucketsByDay.keys) {
             guard let hours = bucketsByDay[day] else { continue }
-            let kept = hours.filter { HourBucket(key: $0.key, seconds: $0.value).isValid(endingOnOrAfter: cutoff) }
-            guard kept.count != hours.count else { continue }
-            bucketsByDay[day] = kept.isEmpty ? nil : kept
+            let dayBuckets = hours.map { HourBucket(key: $0.key, seconds: $0.value) }
+            let keptBuckets = try BloodMetricsBridge.filterValidHistoryChecked(dayBuckets, cutoff: cutoff)
+            guard keptBuckets.count != hours.count else { continue }
+            if keptBuckets.isEmpty {
+                bucketsByDay[day] = nil
+            } else {
+                var nextHours: Hours = [:]
+                nextHours.reserveCapacity(keptBuckets.count)
+                for b in keptBuckets { nextHours[b.key] = b.seconds }
+                bucketsByDay[day] = nextHours
+            }
             changed = true
         }
         return changed
+    }
+
+    /// Prunes buckets older than 12 months relative to `clock.now`, preserving existing records on Blood failure.
+    @discardableResult
+    func pruneExpired() -> Bool {
+        (try? pruneExpiredChecked()) ?? false
     }
 
     /// A positive live slice can add a retained hour, but cannot invalidate a stored one.
@@ -173,29 +226,57 @@ final class HistoryTracker {
             }
         }
         let calendar = HistoryAggregator.gregorianCalendar(timeZone: zone)
-        return MetricsStore.pruneHistoryBuckets(Self.sortedBuckets(snapshot), relativeTo: now, calendar: calendar)
+        let cutoff = MetricsStore.historyCutoff(relativeTo: now, calendar: calendar)
+        if let sorted = try? Self.sortedBucketsChecked(snapshot, cutoff: cutoff) {
+            return sorted
+        }
+        return Self.fallbackSortedBuckets(snapshot).filter { $0.isValid(endingOnOrAfter: cutoff) }
     }
 
-    /// Read only the chart's civil days, then sort them together in UTC order as in a full snapshot.
+    /// Read only the chart's civil days, then sort & prune in Blood in one pass before rolling up.
     func summary(for period: HistoryPeriod, locale: Locale = Locale(identifier: "en_US_POSIX")) -> HistorySummary {
         let now = clock.now
         let zone = clock.timeZone
         let elapsed = activeStartUptime.map { clock.monotonicSeconds - $0 }
         let calendar = HistoryAggregator.gregorianCalendar(timeZone: zone)
-        var snapshot: Days = [:]
-        for day in Self.chartDays(for: period, now: now, calendar: calendar) {
-            // An empty day can still receive time from the open interval.
-            snapshot[day] = bucketsByDay[day] ?? [:]
-        }
+        let days = Self.chartDays(for: period, now: now, calendar: calendar)
+        let cutoff = MetricsStore.historyCutoff(relativeTo: now, calendar: calendar)
+
+        var cRaw: [muffle_core_metrics_CHourBucket] = []
+        cRaw.reserveCapacity(days.count * 24)
         if let elapsed {
+            var snapshot: Days = [:]
+            snapshot.reserveCapacity(days.count)
+            for day in days {
+                snapshot[day] = bucketsByDay[day] ?? [:]
+            }
             Self.accumulate(duration: elapsed, endingAt: now, timeZone: zone) { key, slice in
                 let day = CivilDay(year: key.year, month: key.month, day: key.day)
                 guard snapshot[day] != nil else { return }
                 Self.merge(key, seconds: slice, into: &snapshot[day, default: [:]])
             }
+            for day in days {
+                guard let hours = snapshot[day] else { continue }
+                for (key, seconds) in hours {
+                    cRaw.append(BloodMetricsBridge.toCBucket(HourBucket(key: key, seconds: seconds)))
+                }
+            }
+        } else {
+            for day in days {
+                guard let hours = bucketsByDay[day] else { continue }
+                for (key, seconds) in hours {
+                    cRaw.append(BloodMetricsBridge.toCBucket(HourBucket(key: key, seconds: seconds)))
+                }
+            }
         }
-        let buckets = MetricsStore.pruneHistoryBuckets(Self.sortedBuckets(snapshot), relativeTo: now, calendar: calendar)
-        return HistoryAggregator.summary(for: period, buckets: buckets, now: now, timeZone: zone, locale: locale)
+        if let sorted = try? BloodMetricsBridge.mergePruneHistoryCChecked(cRaw, cutoff: cutoff, verifyFullEquivalence: false) {
+            return HistoryAggregator.summaryC(for: period, buckets: sorted, now: now, timeZone: zone, locale: locale)
+        }
+        let fallback = cRaw
+            .map(BloodMetricsBridge.fromCBucket)
+            .filter { $0.isValid(endingOnOrAfter: cutoff) }
+            .sorted { $0.key < $1.key }
+        return HistoryAggregator.summary(for: period, buckets: fallback, now: now, timeZone: zone, locale: locale)
     }
 
     private static func chartDays(for period: HistoryPeriod, now: Date, calendar: Calendar) -> [CivilDay] {
@@ -217,7 +298,7 @@ final class HistoryTracker {
     }
 
     private static func merge(_ key: HourBucketKey, seconds: Double, into hours: inout Hours) {
-        hours[key] = min((hours[key] ?? 0) + seconds, HourBucket.maxSecondsPerHour)
+        hours[key] = BloodMetricsBridge.accumulateBucketSeconds(existing: hours[key] ?? 0, delta: seconds)
     }
 
     private static func add(_ key: HourBucketKey, seconds: Double, to days: inout Days) {
@@ -324,6 +405,16 @@ enum HistoryAggregator {
         timeZone: TimeZone,
         locale: Locale = Locale(identifier: "en_US_POSIX")
     ) -> HistorySummary {
+        summaryC(for: period, buckets: buckets.map(BloodMetricsBridge.toCBucket), now: now, timeZone: timeZone, locale: locale)
+    }
+
+    static func summaryC(
+        for period: HistoryPeriod,
+        buckets: [muffle_core_metrics_CHourBucket],
+        now: Date,
+        timeZone: TimeZone,
+        locale: Locale = Locale(identifier: "en_US_POSIX")
+    ) -> HistorySummary {
         switch period {
         case .day:
             return daySummary(buckets: buckets, now: now, timeZone: timeZone, locale: locale)
@@ -337,7 +428,7 @@ enum HistoryAggregator {
     // MARK: Day (6 x 4-hour groups: 00, 04, 08, 12, 16, 20)
 
     private static func daySummary(
-        buckets: [HourBucket],
+        buckets: [muffle_core_metrics_CHourBucket],
         now: Date,
         timeZone: TimeZone,
         locale: Locale
@@ -348,11 +439,7 @@ enum HistoryAggregator {
         let m = comps.month ?? 0
         let d = comps.day ?? 0
 
-        var groupSeconds = [Double](repeating: 0, count: 6)
-        for bucket in buckets where bucket.key.year == y && bucket.key.month == m && bucket.key.day == d {
-            let groupIndex = min(max(bucket.key.hour / 4, 0), 5)
-            groupSeconds[groupIndex] += bucket.seconds
-        }
+        let (groupSeconds, totalSeconds) = BloodMetricsBridge.rollupDayC(buckets, year: y, month: m, day: d)
 
         let labels = ["00", "04", "08", "12", "16", "20"]
         let detailRanges = ["00:00-04:00", "04:00-08:00", "08:00-12:00", "12:00-16:00", "16:00-20:00", "20:00-24:00"]
@@ -369,7 +456,7 @@ enum HistoryAggregator {
         return HistorySummary(
             period: .day,
             rangeLabel: "\(dateString) · This Mac",
-            totalSeconds: groupSeconds.reduce(0, +),
+            totalSeconds: totalSeconds,
             bars: bars
         )
     }
@@ -385,7 +472,7 @@ enum HistoryAggregator {
     }
 
     private static func weekSummary(
-        buckets: [HourBucket],
+        buckets: [muffle_core_metrics_CHourBucket],
         now: Date,
         timeZone: TimeZone,
         locale: Locale
@@ -399,30 +486,35 @@ enum HistoryAggregator {
             calendar: cal, locale: locale
         )
 
-        var dayTotals: [String: Double] = [:]
-        for bucket in buckets {
-            let key = "\(bucket.key.year)-\(bucket.key.month)-\(bucket.key.day)"
-            dayTotals[key, default: 0] += bucket.seconds
-        }
-
-        var bars: [HistoryBarItem] = []
-        var total: Double = 0
-        var lastDate = weekStart
-
+        var weekDates: [Date] = []
+        var weekYears: [Int64] = []
+        var weekMonths: [Int64] = []
+        var weekDays: [Int64] = []
+        weekDates.reserveCapacity(7)
+        weekYears.reserveCapacity(7)
+        weekMonths.reserveCapacity(7)
+        weekDays.reserveCapacity(7)
         for offset in 0..<7 {
             let dayDate = cal.date(byAdding: .day, value: offset, to: weekStart) ?? weekStart
-            lastDate = dayDate
+            weekDates.append(dayDate)
             let comps = cal.dateComponents([.year, .month, .day], from: dayDate)
-            let key = "\(comps.year ?? 0)-\(comps.month ?? 0)-\(comps.day ?? 0)"
-            let seconds = dayTotals[key] ?? 0
-            total += seconds
-            bars.append(HistoryBarItem(
+            weekYears.append(Int64(comps.year ?? 0))
+            weekMonths.append(Int64(comps.month ?? 0))
+            weekDays.append(Int64(comps.day ?? 0))
+        }
+
+        let (daySeconds, total) = BloodMetricsBridge.rollupWeekC(
+            buckets, years: weekYears, months: weekMonths, days: weekDays
+        )
+        let bars = (0..<7).map { offset in
+            HistoryBarItem(
                 id: "week-\(offset)",
                 tickLabel: tickLetters[offset],
-                detailLabel: dayNameStyle.format(dayDate),
-                seconds: seconds
-            ))
+                detailLabel: dayNameStyle.format(weekDates[offset]),
+                seconds: daySeconds[offset]
+            )
         }
+        let lastDate = weekDates.last ?? weekStart
 
         let rangeText = formatDateRange(start: weekStart, end: lastDate, calendar: cal, locale: locale)
         return HistorySummary(
@@ -442,7 +534,7 @@ enum HistoryAggregator {
     }
 
     private static func monthSummary(
-        buckets: [HourBucket],
+        buckets: [muffle_core_metrics_CHourBucket],
         now: Date,
         timeZone: TimeZone,
         locale: Locale
@@ -455,14 +547,9 @@ enum HistoryAggregator {
             ranges.append(29...daysInMonth)
         }
 
-        var bucketTotals = [Double](repeating: 0, count: ranges.count)
-        for bucket in buckets where bucket.key.year == year && bucket.key.month == month {
-            let day = bucket.key.day
-            for (idx, range) in ranges.enumerated() where range.contains(day) {
-                bucketTotals[idx] += bucket.seconds
-                break
-            }
-        }
+        let (bucketTotals, totalSeconds) = BloodMetricsBridge.rollupMonthC(
+            buckets, year: year, month: month, daysInMonth: daysInMonth
+        )
 
         let monthName = labelStyle("\(month: .wide)", calendar: cal, locale: locale).format(now)
         let shortMonth = labelStyle("\(month: .abbreviated)", calendar: cal, locale: locale).format(now)
@@ -474,7 +561,7 @@ enum HistoryAggregator {
                 id: "month-\(idx)",
                 tickLabel: tick,
                 detailLabel: detail,
-                seconds: bucketTotals[idx]
+                seconds: idx < bucketTotals.count ? bucketTotals[idx] : 0
             )
         }
 
@@ -482,7 +569,7 @@ enum HistoryAggregator {
         return HistorySummary(
             period: .month,
             rangeLabel: "\(monthName) · through \(throughDate) · This Mac",
-            totalSeconds: bucketTotals.reduce(0, +),
+            totalSeconds: totalSeconds,
             bars: bars
         )
     }

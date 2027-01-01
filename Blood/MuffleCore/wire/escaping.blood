@@ -1,0 +1,379 @@
+namespace muffle_core.wire
+
+pub const DELIM_START: u8 = 0x3E
+pub const DELIM_END: u8 = 0x3C
+pub const DELIM_ESCAPE: u8 = 0x3D
+pub const ESCAPE_BIT4: u8 = 0x10
+
+pub const KIND_ACK: u8 = 0x01
+pub const KIND_COMMAND: u8 = 0x0C
+pub const KIND_COMMAND_ALT: u8 = 0x0E
+
+pub const MAX_BUFFERED_BYTES: u64 = 16384
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct WireResult {
+    pub status: u32,
+    pub detail: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+    pub written: u64,
+    pub required: u64,
+}
+
+// WireResult.status values (1:1 with Swift WireError)
+pub const WIRE_OK: u32 = 0
+pub const WIRE_ERR_FORBIDDEN_OPCODE: u32 = 1
+pub const WIRE_ERR_OPCODE_NOT_ALLOWED: u32 = 2
+pub const WIRE_ERR_EMPTY_COMMAND: u32 = 3
+pub const WIRE_ERR_MALFORMED_COMMAND: u32 = 4
+pub const WIRE_ERR_UNSUPPORTED_DATA_TYPE: u32 = 5
+pub const WIRE_ERR_INVALID_SEQUENCE: u32 = 6
+pub const WIRE_ERR_BODY_TOO_LARGE: u32 = 7
+pub const WIRE_ERR_BUFFER_TOO_SMALL: u32 = 8
+
+pub fn ok_result(written: u64, required: u64) -> WireResult {
+    WireResult {
+        status: WIRE_OK,
+        detail: 0,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+        written: written,
+        required: required,
+    }
+}
+
+pub fn err_result(status: u32, detail: u8, required: u64) -> WireResult {
+    WireResult {
+        status: status,
+        detail: detail,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+        written: 0,
+        required: required,
+    }
+}
+
+pub fn is_reserved(b: u8) -> bool {
+    b == DELIM_START || b == DELIM_END || b == DELIM_ESCAPE
+}
+
+pub fn restore_escaped(b: u8) -> Option<u8> {
+    if (b & ESCAPE_BIT4) != 0 {
+        return .None
+    }
+    let restored = b | ESCAPE_BIT4
+    if is_reserved(restored) { .Some(restored) } else { .None }
+}
+
+@overflow(wrap)
+pub fn add_u8_wrap(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+pub fn checksum(bytes: [u8]) -> u8 {
+    let sum: u8 = 0
+    for i in 0..bytes.len() {
+        sum = add_u8_wrap(sum, bytes[i])
+    }
+    sum
+}
+
+pub fn escaped_len_byte(b: u8) -> u64 {
+    if is_reserved(b) { 2 } else { 1 }
+}
+
+pub fn append_escaped(b: u8, mut out: [u8], pos: u64) -> u64 {
+    if is_reserved(b) {
+        out[pos] = DELIM_ESCAPE
+        out[pos + 1] = b & (0xFF ^ ESCAPE_BIT4)
+        pos + 2
+    } else {
+        out[pos] = b
+        pos + 1
+    }
+}
+
+/// Computes exact framed byte length and checksum without heap allocation.
+pub fn framed_length_and_checksum(data_type: u8, seq: u8, body: [u8]) -> (u64, u8) {
+    let n = body.len()
+    let l0 = ((n >> 24) & 0xFF).to_u8()
+    let l1 = ((n >> 16) & 0xFF).to_u8()
+    let l2 = ((n >> 8) & 0xFF).to_u8()
+    let l3 = (n & 0xFF).to_u8()
+
+    let sum: u8 = 0
+    sum = add_u8_wrap(sum, data_type)
+    sum = add_u8_wrap(sum, seq)
+    sum = add_u8_wrap(sum, l0)
+    sum = add_u8_wrap(sum, l1)
+    sum = add_u8_wrap(sum, l2)
+    sum = add_u8_wrap(sum, l3)
+
+    let total: u64 = 2 // start + end
+    total += escaped_len_byte(data_type)
+    total += escaped_len_byte(seq)
+    total += escaped_len_byte(l0)
+    total += escaped_len_byte(l1)
+    total += escaped_len_byte(l2)
+    total += escaped_len_byte(l3)
+
+    for i in 0..n {
+        let b = body[i]
+        sum = add_u8_wrap(sum, b)
+        total += escaped_len_byte(b)
+    }
+    total += escaped_len_byte(sum)
+    (total, sum)
+}
+
+/// Encodes raw frame into caller-owned buffer. Pure & non-mutating on short buffer.
+pub fn frame_into(data_type: u8, seq: u8, body: [u8], mut out: [u8]) -> WireResult {
+    let n = body.len()
+    if n > 0xFFFF_FFFF {
+        return err_result(WIRE_ERR_BODY_TOO_LARGE, 0, 0)
+    }
+    let (needed, sum) = framed_length_and_checksum(data_type, seq, body)
+    if out.len() < needed {
+        return err_result(WIRE_ERR_BUFFER_TOO_SMALL, 0, needed)
+    }
+    let l0 = ((n >> 24) & 0xFF).to_u8()
+    let l1 = ((n >> 16) & 0xFF).to_u8()
+    let l2 = ((n >> 8) & 0xFF).to_u8()
+    let l3 = (n & 0xFF).to_u8()
+
+    out[0] = DELIM_START
+    let pos: u64 = 1
+    pos = append_escaped(data_type, mut out, pos)
+    pos = append_escaped(seq, mut out, pos)
+    pos = append_escaped(l0, mut out, pos)
+    pos = append_escaped(l1, mut out, pos)
+    pos = append_escaped(l2, mut out, pos)
+    pos = append_escaped(l3, mut out, pos)
+    for i in 0..n {
+        pos = append_escaped(body[i], mut out, pos)
+    }
+    pos = append_escaped(sum, mut out, pos)
+    out[pos] = DELIM_END
+    pos += 1
+    ok_result(pos, needed)
+}
+
+/// Static ACK encoding (#30): seq = 1 - received_seq, empty body, checksum = 1 + seq.
+pub fn ack_into(received_data_type: u8, received_seq: u8, mut out: [u8]) -> WireResult {
+    if received_data_type == KIND_ACK {
+        return err_result(WIRE_ERR_UNSUPPORTED_DATA_TYPE, received_data_type, 0)
+    }
+    if received_seq > 1 {
+        return err_result(WIRE_ERR_INVALID_SEQUENCE, received_seq, 0)
+    }
+    if out.len() < 9 {
+        return err_result(WIRE_ERR_BUFFER_TOO_SMALL, 0, 9)
+    }
+    let ack_seq: u8 = if received_seq == 0 { 1 } else { 0 }
+    out[0] = DELIM_START
+    out[1] = KIND_ACK
+    out[2] = ack_seq
+    out[3] = 0
+    out[4] = 0
+    out[5] = 0
+    out[6] = 0
+    out[7] = ack_seq + 1
+    out[8] = DELIM_END
+    ok_result(9, 9)
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct ParsedFrameHeader {
+    pub valid: u8,
+    pub data_type: u8,
+    pub sequence: u8,
+    pub pad0: u8,
+    pub body_len: u32,
+}
+
+/// Validates and parses an unescaped frame payload (`dataType | seq | len(4) | body | checksum`).
+pub fn parse_unescaped(raw: [u8]) -> ParsedFrameHeader {
+    let invalid = ParsedFrameHeader { valid: 0, data_type: 0, sequence: 0, pad0: 0, body_len: 0 }
+    if raw.len() < 7 {
+        return invalid
+    }
+    let body_end = raw.len() - 1
+    let expected_sum = raw[body_end]
+    let sum: u8 = 0
+    for i in 0..body_end {
+        sum = add_u8_wrap(sum, raw[i])
+    }
+    if sum != expected_sum {
+        return invalid
+    }
+    let declared: u64 = (raw[2].to_u64() << 24)
+        | (raw[3].to_u64() << 16)
+        | (raw[4].to_u64() << 8)
+        | raw[5].to_u64()
+    if declared != (body_end - 6) {
+        return invalid
+    }
+    let seq = raw[1]
+    if seq > 1 {
+        return invalid
+    }
+    let dtype = raw[0]
+    if dtype == KIND_ACK && body_end != 6 {
+        return invalid
+    }
+    ParsedFrameHeader {
+        valid: 1,
+        data_type: dtype,
+        sequence: seq,
+        pad0: 0,
+        body_len: declared.to_u32(),
+    }
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct StreamStepState {
+    pub in_frame: u8,
+    pub pending_escape: u8,
+    pub current_is_corrupt: u8,
+    pub frame_ready: u8,
+    pub data_type: u8,
+    pub sequence: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub buf_len: u32,
+    pub body_len: u32,
+    pub dropped_frames: u64,
+    pub starts_seen: u64,
+    pub bytes_consumed: u64,
+}
+
+/// Stateless pure-Blood incoming frame stream stepper (A7-S2-02, A7-S2-09).
+/// Processes `input` bytes through Blood's `restore_escaped` and `parse_unescaped` into
+/// caller-owned `buf`, stopping immediately upon completing a valid frame (`frame_ready == 1`,
+/// payload in `buf[6..6 + body_len]`) or reaching the end of `input`. Zero heap allocations.
+pub fn stream_advance(
+    input: [u8],
+    in_frame_in: u8,
+    pending_escape_in: u8,
+    current_is_corrupt_in: u8,
+    buf_len_in: u32,
+    dropped_in: u64,
+    starts_in: u64,
+    mut buf: [u8]
+) -> StreamStepState {
+    let in_f = in_frame_in != 0
+    let pend_esc = pending_escape_in != 0
+    let corrupt = current_is_corrupt_in != 0
+    let blen = buf_len_in.to_u64()
+    let dropped = dropped_in
+    let starts = starts_in
+    let cap = if buf.len() < MAX_BUFFERED_BYTES { buf.len() } else { MAX_BUFFERED_BYTES }
+    if blen > cap {
+        blen = 0
+        in_f = false
+        pend_esc = false
+        corrupt = false
+    }
+
+    for i in 0..input.len() {
+        let b = input[i]
+        if b == DELIM_START {
+            if in_f {
+                dropped += 1
+            }
+            starts += 1
+            in_f = true
+            blen = 0
+            pend_esc = false
+            corrupt = false
+            continue
+        }
+        if !in_f {
+            continue
+        }
+        if b == DELIM_END {
+            if !corrupt && !pend_esc {
+                let hdr = parse_unescaped(buf[0..blen])
+                if hdr.valid == 1 {
+                    return StreamStepState {
+                        in_frame: 0,
+                        pending_escape: 0,
+                        current_is_corrupt: 0,
+                        frame_ready: 1,
+                        data_type: hdr.data_type,
+                        sequence: hdr.sequence,
+                        pad0: 0,
+                        pad1: 0,
+                        buf_len: 0,
+                        body_len: hdr.body_len,
+                        dropped_frames: dropped,
+                        starts_seen: starts,
+                        bytes_consumed: i + 1,
+                    }
+                }
+            }
+            dropped += 1
+            in_f = false
+            blen = 0
+            pend_esc = false
+            corrupt = false
+            continue
+        }
+        if corrupt {
+            continue
+        }
+        if pend_esc {
+            pend_esc = false
+            if restore_escaped(b) is .Some(restored) {
+                if blen >= cap {
+                    dropped += 1
+                    in_f = false
+                    blen = 0
+                    pend_esc = false
+                    corrupt = false
+                } else {
+                    buf[blen] = restored
+                    blen += 1
+                }
+            } else {
+                corrupt = true
+            }
+        } else if b == DELIM_ESCAPE {
+            pend_esc = true
+        } else {
+            if blen >= cap {
+                dropped += 1
+                in_f = false
+                blen = 0
+                pend_esc = false
+                corrupt = false
+            } else {
+                buf[blen] = b
+                blen += 1
+            }
+        }
+    }
+
+    StreamStepState {
+        in_frame: if in_f { 1 } else { 0 },
+        pending_escape: if pend_esc { 1 } else { 0 },
+        current_is_corrupt: if corrupt { 1 } else { 0 },
+        frame_ready: 0,
+        data_type: 0,
+        sequence: 0,
+        pad0: 0,
+        pad1: 0,
+        buf_len: blen.to_u32(),
+        body_len: 0,
+        dropped_frames: dropped,
+        starts_seen: starts,
+        bytes_consumed: input.len(),
+    }
+}

@@ -1,7 +1,10 @@
+import BloodBridge
+import BloodMuffle
 import MuffleWire
 
 extension HeadsetCoordinator {
-    /// In-memory transport for the offline panel and tests. It has no channel or hardware setter.
+    /// Thin in-memory transport shim backed by Blood `muffle_session_simulate_xm6_reply` (A3-S2-11).
+    /// Has no Bluetooth channel or hardware setter.
     package static func simulated(
         state: @escaping () -> HeadsetState, publish: @escaping (HeadsetState) -> Void
     ) -> HeadsetCoordinator {
@@ -10,33 +13,8 @@ extension HeadsetCoordinator {
         coordinator.send = { [weak coordinator] request, complete in
             guard let coordinator else { return complete(.failure(HeadsetError.disconnected)) }
             var sample = state()
-            var body: [UInt8]
-            switch request.body[0] {
-            case 0x66:
-                guard let noise = sample.noise else { return complete(.failure(HeadsetError.notConfirmed)) }
-                body = [0x67] + noise.command.dropFirst()
-                body[5] = noise.focusOnVoice ? 1 : 0
-            case 0x68:
-                body = [0x69] + request.body.dropFirst()
-                if body[4] == 0, let prior = sample.noise {
-                    body[5] = prior.focusOnVoice ? 1 : 0
-                    body[6] = UInt8(prior.ambientLevel)
-                }
-            case 0x50:
-                guard let capability = sample.equalizerCapability, let count = UInt8(exactly: capability.presets.count)
-                else { return complete(.failure(HeadsetError.notConfirmed)) }
-                body = [0x51, 4, 10, 13, count] + capability.presets.flatMap { [$0.code, UInt8(0)] }
-            case 0x56, 0x58:
-                guard let eq = sample.equalizer else { return complete(.failure(HeadsetError.notConfirmed)) }
-                let code = request.reply == nil ? request.body[2] : eq.preset
-                let header: [UInt8] = [request.reply == nil ? 0x59 : 0x57, 0, code, 10]
-                body = header + eq.bands.map { UInt8(clamping: $0 + 6) }
-            case 0xE6:
-                guard let enabled = sample.dsee else { return complete(.failure(HeadsetError.notConfirmed)) }
-                body = [0xE7, 1, enabled ? 1 : 0]
-            case 0xE8:
-                body = [0xE9, 1, request.body[2]]
-            default: return complete(.failure(HeadsetError.notConfirmed))
+            guard let body = simulateXM6Reply(for: request, state: sample) else {
+                return complete(.failure(HeadsetError.notConfirmed))
             }
             let packet = Packet(dataType: Packet.Kind.command.rawValue, sequence: 0, body: body)
             coordinator.observe(packet, expected: request.reply != nil)
@@ -45,5 +23,59 @@ extension HeadsetCoordinator {
             complete(.success(request.reply == nil ? nil : packet))
         }
         return coordinator
+    }
+
+    private static func simulateXM6Reply(for request: Request, state: HeadsetState) -> [UInt8]? {
+        let isSetter: UInt8 = request.reply == nil ? 1 : 0
+        let hasNoise: UInt8 = state.noise != nil ? 1 : 0
+        let noiseMode: UInt8 = switch state.noise?.mode {
+        case .off: 0
+        case .noiseCancelling: 1
+        case .ambient: 2
+        case nil: 0
+        }
+        let noiseVoice: UInt8 = state.noise?.focusOnVoice == true ? 1 : 0
+        let noiseLevel = UInt8(clamping: state.noise?.ambientLevel ?? 1)
+        let capPresets: [UInt8] = state.equalizerCapability?.presets.map(\.code) ?? []
+        let hasCap: UInt8 = state.equalizerCapability != nil ? 1 : 0
+        let eqBands: [Int32] = state.equalizer?.bands.map { Int32(clamping: $0) } ?? []
+        let hasEq: UInt8 = state.equalizer != nil ? 1 : 0
+        let eqPreset: UInt8 = state.equalizer?.preset ?? 0
+        let hasDsee: UInt8 = state.dsee != nil ? 1 : 0
+        let dseeEnabled: UInt8 = state.dsee == true ? 1 : 0
+
+        func run(cap: Int) -> (muffle_core_wire_WireResult, [UInt8])? {
+            var out = [UInt8](repeating: 0, count: max(1, cap))
+            guard let res = try? BloodRuntime.call({
+                BloodRuntime.withNonNullInput(request.body) { reqPtr, reqLen in
+                    BloodRuntime.withNonNullInput(capPresets) { capPtr, capLen in
+                        BloodRuntime.withNonNullInt32Input(eqBands) { eqPtr, eqLen in
+                            BloodRuntime.withNonNullOutput(&out) { outPtr, outLen in
+                                muffle_session_simulate_xm6_reply(
+                                    reqPtr, reqLen, isSetter,
+                                    hasNoise, noiseMode, noiseVoice, noiseLevel,
+                                    hasCap, capPtr, capLen,
+                                    hasEq, eqPreset, eqPtr, eqLen,
+                                    hasDsee, dseeEnabled,
+                                    outPtr, outLen
+                                )
+                            }
+                        }
+                    }
+                }
+            }) else { return nil }
+            return (res, out)
+        }
+
+        guard let (first, firstBuf) = run(cap: 64) else { return nil }
+        if first.status == 0, first.written <= UInt64(firstBuf.count) {
+            return Array(firstBuf.prefix(Int(first.written)))
+        }
+        if first.status == 8, first.required > 0, first.required <= 4096,
+           let (second, secondBuf) = run(cap: Int(first.required)),
+           second.status == 0, second.written <= UInt64(secondBuf.count) {
+            return Array(secondBuf.prefix(Int(second.written)))
+        }
+        return nil
     }
 }

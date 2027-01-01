@@ -1,0 +1,1218 @@
+namespace muffle_core.session
+
+// Pure Blood session logic: Conversation value-state transitions, noise/EQ/DSEE confirmation,
+// ULT edit integrity, next-deadline parking (#31), Quick Listen preflight & two-step restoration
+// planning, panel refresh classification, and deterministic XM6 replay simulation.
+
+pub const NOISE_MODE_OFF: u8 = 0
+pub const NOISE_MODE_CANCEL: u8 = 1
+pub const NOISE_MODE_AMBIENT: u8 = 2
+
+pub const PROFILE_DISCOVERY: u8 = 0
+pub const PROFILE_WH1000XM6: u8 = 1
+pub const PROFILE_WH1000XM5: u8 = 2
+pub const PROFILE_WF1000XM5: u8 = 3
+pub const PROFILE_ULT_WEAR: u8 = 4
+
+// Quick Listen restoration plan kinds
+pub const QL_PLAN_REFUSED_FIRMWARE: u8 = 0
+pub const QL_PLAN_REFUSED_ADAPTIVE: u8 = 1
+pub const QL_PLAN_REFUSED_ZERO_LEVEL: u8 = 2
+pub const QL_PLAN_REFUSED_MALFORMED: u8 = 3
+pub const QL_PLAN_NO_WRITE_NEEDED: u8 = 4
+pub const QL_PLAN_ONE_STEP_AMBIENT: u8 = 5
+pub const QL_PLAN_TWO_STEP_RESTORE: u8 = 6
+
+// Conversation receive step actions
+pub const RX_ACTION_IGNORE: u8 = 0
+pub const RX_ACTION_ACK_FINISH_SETTER: u8 = 1
+pub const RX_ACTION_ACK_FINISH_EARLY_REPLY: u8 = 2
+pub const RX_ACTION_ACK_MARK_ACKED: u8 = 3
+pub const RX_ACTION_DUP_SEND_ACK_ONLY: u8 = 4
+pub const RX_ACTION_DELIVER: u8 = 5
+pub const RX_ACTION_DELIVER_AND_FINISH_READ: u8 = 6
+pub const RX_ACTION_DELIVER_AND_STORE_EARLY: u8 = 7
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct QuickListenRestorePlan {
+    pub kind: u8,
+    pub step1_mode: u8,
+    pub step1_voice: u8,
+    pub step1_level: u8,
+    pub step2_mode: u8,
+    pub step2_voice: u8,
+    pub step2_level: u8,
+    pub step_count: u8,
+}
+
+// Quick Listen hold/timed controller transition events & sources
+pub const QL_EVENT_BEGIN_PANEL: u8 = 0
+pub const QL_EVENT_BEGIN_SHORTCUT: u8 = 1
+pub const QL_EVENT_BEGIN_TIMED: u8 = 2
+pub const QL_EVENT_SHORTCUT_UP: u8 = 3
+pub const QL_EVENT_RELEASE: u8 = 4
+pub const QL_EVENT_RESET: u8 = 5
+
+pub const QL_SOURCE_NONE: u8 = 0
+pub const QL_SOURCE_PANEL: u8 = 1
+pub const QL_SOURCE_SHORTCUT: u8 = 2
+pub const QL_SOURCE_TIMED: u8 = 3
+
+pub const QL_FAIL_NONE: u8 = 0
+pub const QL_FAIL_UNSUPPORTED: u8 = 1
+pub const QL_FAIL_BUSY: u8 = 2
+pub const QL_FAIL_LOCKED: u8 = 3
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct QuickListenHoldDecision {
+    pub allowed: u8,
+    pub next_source: u8,
+    pub timeout_seconds: u8,
+    pub should_end_action: u8,
+    pub clear_interrupted_marker: u8,
+    pub fail_reason: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+}
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct ReceiveStep {
+    pub action: u8,
+    pub next_sequence: u8,
+    pub observe_expected: u8,
+    pub send_ack: u8,
+    pub deliver: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub pad2: u8,
+}
+
+// Conversation queue pump decisions (A7-S2-02, A7-S2-03, A7-S2-09)
+pub const PUMP_IDLE: u8 = 0
+pub const PUMP_ENCODE_AND_SEND: u8 = 1
+pub const PUMP_FAIL_REQUEST: u8 = 2
+pub const PUMP_FAIL_AND_CANCEL_PAIRED: u8 = 3
+
+pub const PUMP_ERR_INCOMPLETE_FRAME: u32 = 10
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct PumpDecision {
+    pub action: u8,
+    pub wire_error_detail: u8,
+    pub pad0: u8,
+    pub pad1: u8,
+    pub wire_status: u32,
+    pub deadline: f64,
+}
+
+// Handshake progression steps (A8-S2-08)
+pub const HS_SEND_QUERY: u8 = 1
+pub const HS_COMPLETE: u8 = 2
+pub const HS_FAIL_HANDSHAKE: u8 = 3
+pub const HS_FAIL_UNSUPPORTED: u8 = 4
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct HandshakeStep {
+    pub action: u8,
+    pub next_stage: u8,
+    pub profile_id: u8,
+    pub query_len: u8,
+    pub pad0: u32,
+}
+
+/// Checks whether `actual` noise setting matches `target` according to Muffle's confirmation rules:
+/// Off and Noise Cancelling confirm on mode alone; Ambient confirms mode, level, and voice.
+pub fn noise_matches(
+    actual_mode: u8, actual_voice: u8, actual_level: u8,
+    target_mode: u8, target_voice: u8, target_level: u8
+) -> bool {
+    if actual_mode != target_mode {
+        return false
+    }
+    if target_mode == NOISE_MODE_AMBIENT {
+        actual_level == target_level && actual_voice == target_voice
+    } else {
+        true
+    }
+}
+
+/// Full reply + latest-state confirmation check matching `HeadsetSession.confirmsNoise`.
+/// Enforces exact profile-specific length (`9` on XM6 0x19, `7` on 0x17), exact XM6 raw Ambient
+/// level (1..=20, never accepting raw 0 for target 1) plus non-adaptive bytes (`0, 0`),
+/// and agreement of BOTH the fresh confirmation reply AND the latest raw observation.
+pub fn confirms_noise(
+    reply_body: [u8],
+    profile_id: u8,
+    noise_sub_type: u8,
+    target_mode: u8,
+    target_voice: u8,
+    target_level: u8,
+    latest_valid: u8,
+    latest_mode: u8,
+    latest_voice: u8,
+    latest_level: u8,
+    has_latest_raw: u8,
+    latest_raw_body: [u8],
+    has_ult_ambient_level: u8,
+    ult_ambient_level: u8
+) -> bool {
+    if noise_sub_type == 0 || latest_valid == 0 {
+        return false
+    }
+    if reply_body.is_empty() || reply_body[0] != 0x67 {
+        return false
+    }
+    let decoded = muffle_core.wire.parse_noise(reply_body, noise_sub_type)
+    if decoded.valid == 0 {
+        return false
+    }
+
+    // WH-1000XM6 (0x19): require exact 9-byte non-adaptive confirmation AND exact raw level
+    // (1..=20, rejecting raw 0) for Ambient on BOTH fresh reply and latest raw observation.
+    if profile_id == PROFILE_WH1000XM6 || noise_sub_type == 0x19 {
+        if reply_body.len() != 9 || (reply_body[3] == 0 && reply_body[4] != 0) {
+            return false
+        }
+        if decoded.auto_ambient != 0 || decoded.sensitivity != 0 {
+            return false
+        }
+        if target_mode == NOISE_MODE_AMBIENT {
+            if decoded.mode != NOISE_MODE_AMBIENT
+                || decoded.focus_on_voice != target_voice
+                || decoded.raw_level < 1
+                || decoded.raw_level > 20
+                || decoded.raw_level != target_level {
+                return false
+            }
+        } else if decoded.mode != target_mode {
+            return false
+        }
+        if has_latest_raw != 0 {
+            if latest_raw_body.len() != 9 || (latest_raw_body[3] == 0 && latest_raw_body[4] != 0) {
+                return false
+            }
+            let latest_dec = muffle_core.wire.parse_noise(latest_raw_body, 0x19)
+            if latest_dec.valid == 0 || latest_dec.auto_ambient != 0 || latest_dec.sensitivity != 0 {
+                return false
+            }
+            if target_mode == NOISE_MODE_AMBIENT {
+                return latest_dec.mode == NOISE_MODE_AMBIENT
+                    && latest_dec.focus_on_voice == target_voice
+                    && latest_dec.raw_level >= 1
+                    && latest_dec.raw_level <= 20
+                    && latest_dec.raw_level == target_level
+            }
+            return latest_dec.mode == target_mode
+        }
+        return noise_matches(latest_mode, latest_voice, latest_level, target_mode, target_voice, target_level)
+    }
+
+    // 0x17 models (ULT WEAR, WH-1000XM5, WF-1000XM5)
+    if !noise_matches(decoded.mode, decoded.focus_on_voice, decoded.clamped_level, target_mode, target_voice, target_level) {
+        return false
+    }
+    if !noise_matches(latest_mode, latest_voice, latest_level, target_mode, target_voice, target_level) {
+        return false
+    }
+    if has_latest_raw != 0 {
+        // Live transport path (has_latest_raw == 1): enforce strict raw Ambient level (1..=20,
+        // never confirming level 1 from raw 0) across ALL 0x17 profiles (ULT WEAR, WH-1000XM5, WF-1000XM5) (N4-S2-02).
+        if reply_body.len() != 7 || latest_raw_body.len() != 7 {
+            return false
+        }
+        let latest_dec = muffle_core.wire.parse_noise(latest_raw_body, noise_sub_type)
+        if latest_dec.valid == 0 {
+            return false
+        }
+        if !noise_matches(latest_dec.mode, latest_dec.focus_on_voice, latest_dec.clamped_level, target_mode, target_voice, target_level) {
+            return false
+        }
+        if target_mode == NOISE_MODE_AMBIENT {
+            if decoded.raw_level < 1 || decoded.raw_level != target_level {
+                return false
+            }
+            if latest_dec.raw_level < 1 || latest_dec.raw_level != target_level {
+                return false
+            }
+        }
+    }
+    if profile_id != PROFILE_ULT_WEAR {
+        return true
+    }
+    if reply_body.len() != 7 {
+        return false
+    }
+    if target_mode != NOISE_MODE_AMBIENT {
+        return true
+    }
+    reply_body[6] == target_level && has_ult_ambient_level != 0 && ult_ambient_level == reply_body[6]
+}
+
+/// Exact 3-byte DSEE confirmation check (`E7 01 <0|1>`): fresh reply AND latest raw state must match.
+pub fn confirms_dsee(reply_body: [u8], expected_enabled: u8, latest_valid: u8, latest_enabled: u8) -> bool {
+    if latest_valid == 0 || expected_enabled > 1 || latest_enabled != expected_enabled {
+        return false
+    }
+    if reply_body.len() != 3 || reply_body[0] != 0xE7 || reply_body[1] != 0x01 || reply_body[2] > 1 {
+        return false
+    }
+    reply_body[2] == expected_enabled
+}
+
+/// Exact non-ULT EQ confirmation check (`57 00 <preset> <count> <bands>`): exact layout band count
+/// and byte length, fresh reply matches target (preset + optional bands), and latest raw state matches.
+pub fn confirms_eq(
+    reply_body: [u8],
+    layout: u8,
+    center: i32,
+    expected_preset: u8,
+    check_bands: u8,
+    expected_bands: [i32],
+    latest_valid: u8,
+    latest_preset: u8,
+    latest_bands_match: u8
+) -> bool {
+    if latest_valid == 0 || latest_preset != expected_preset || reply_body.is_empty() || reply_body[0] != 0x57 {
+        return false
+    }
+    let decoded = muffle_core.wire.parse_eq_setting(reply_body, center, layout)
+    if decoded.valid == 0 || decoded.preset != expected_preset {
+        return false
+    }
+    if check_bands != 0 {
+        let count = decoded.band_count.to_u64()
+        if latest_bands_match == 0 || expected_bands.len() != count {
+            return false
+        }
+        let vals: [i8; 10] = [
+            decoded.b0, decoded.b1, decoded.b2, decoded.b3, decoded.b4,
+            decoded.b5, decoded.b6, decoded.b7, decoded.b8, decoded.b9,
+        ]
+        for i in 0..count {
+            if vals[i].to_i32() != expected_bands[i] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Pure Blood ACK progression decision used inside `step_receive`.
+/// Returns 0 = ignore, 1 = finish setter on ACK, 2 = finish read with early reply, 3 = mark acked.
+pub fn step_ack(
+    is_fresh: u8,
+    has_in_flight: u8,
+    in_flight_acked: u8,
+    in_flight_seq: u8,
+    is_setter: u8,
+    has_early_reply: u8,
+    ack_seq: u8
+) -> u8 {
+    if is_fresh == 0 || has_in_flight == 0 || in_flight_acked != 0 || ack_seq > 1 || in_flight_seq > 1 {
+        return 0
+    }
+    if ack_seq != (1 - in_flight_seq) {
+        return 0
+    }
+    if is_setter != 0 {
+        return 1
+    }
+    if has_early_reply != 0 {
+        return 2
+    }
+    3
+}
+
+/// Validates live advertised EQ capability against the profile layout and setter preset code (A5-S2-09).
+pub fn check_live_eq_capability(
+    body: [u8],
+    profile: muffle_core.wire.ProfileSpec,
+    has_live_cap: u8,
+    cap_band_count: u8,
+    cap_level_steps: u8,
+    cap_presets: [u8]
+) -> bool {
+    if has_live_cap == 0 || profile.eq_layout == muffle_core.wire.EQ_LAYOUT_NONE || body.len() < 3 {
+        return false
+    }
+    let expected_bands = muffle_core.wire.eq_band_count(profile.eq_layout).to_u8()
+    let expected_steps = muffle_core.wire.eq_max_level(profile.eq_layout) + 1
+    if cap_band_count != expected_bands || cap_level_steps != expected_steps || cap_presets.is_empty() {
+        return false
+    }
+    let preset = body[2]
+    if !muffle_core.wire.spec_has_preset(profile, preset) {
+        return false
+    }
+    for i in 0..cap_presets.len() {
+        if cap_presets[i] == preset {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates Conversation enqueue admissibility in pure Blood (broken check, OpcodeGate,
+/// setter-vs-read reply consistency, and live advertised EQ capability check when required) (A5-S2-09).
+pub fn enqueue_check(
+    is_broken: u8,
+    body: [u8],
+    profile: muffle_core.wire.ProfileSpec,
+    is_setter_request: u8,
+    require_live_eq_cap: u8,
+    has_live_eq_cap: u8,
+    cap_band_count: u8,
+    cap_level_steps: u8,
+    cap_presets: [u8]
+) -> muffle_core.wire.WireResult {
+    if is_broken != 0 {
+        return muffle_core.wire.err_result(9, 0, 0)
+    }
+    let gate = muffle_core.wire.validate_command(body, profile)
+    if gate.status != 0 {
+        return gate
+    }
+    let op = body[0]
+    let op_is_setter = muffle_core.wire.is_setter_opcode(op)
+    let req_is_setter = is_setter_request != 0
+    if op_is_setter != req_is_setter {
+        return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, op, 0)
+    }
+    if op == 0x58 && require_live_eq_cap != 0 {
+        if !check_live_eq_capability(body, profile, has_live_eq_cap, cap_band_count, cap_level_steps, cap_presets) {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, op, 0)
+        }
+    }
+    muffle_core.wire.ok_result(0, 0)
+}
+
+/// Pure Blood request-queue pump progression decision (A7-S2-02, A7-S2-03, A7-S2-09).
+/// Decides whether to stay idle, encode and promote the head request to `inFlight` with its
+/// computed deadline, or refuse it (atomically cancelling any paired confirmation read when
+/// `has_paired_confirm != 0`, including on live-capability revocation or incomplete/corrupt
+/// incoming frames for hardware setters).
+pub fn plan_pump(
+    is_broken: u8,
+    has_in_flight: u8,
+    queue_len: u64,
+    refuse_setter_on_incomplete: u8,
+    incomplete_frame: u8,
+    frame_corrupt: u8,
+    has_paired_confirm: u8,
+    body: [u8],
+    profile: muffle_core.wire.ProfileSpec,
+    is_setter_request: u8,
+    require_live_eq_cap: u8,
+    has_live_eq_cap: u8,
+    cap_band_count: u8,
+    cap_level_steps: u8,
+    cap_presets: [u8],
+    now: f64,
+    timeout: f64
+) -> PumpDecision {
+    let idle = PumpDecision {
+        action: PUMP_IDLE,
+        wire_error_detail: 0,
+        pad0: 0,
+        pad1: 0,
+        wire_status: 0,
+        deadline: 0.0,
+    }
+    if is_broken != 0 || has_in_flight != 0 || queue_len == 0 {
+        return idle
+    }
+    let fail_action: u8 = if has_paired_confirm != 0 {
+        PUMP_FAIL_AND_CANCEL_PAIRED
+    } else {
+        PUMP_FAIL_REQUEST
+    }
+    if is_setter_request != 0 && refuse_setter_on_incomplete != 0 && (incomplete_frame != 0 || frame_corrupt != 0) {
+        let detail: u8 = if body.is_empty() { 0 } else { body[0] }
+        return PumpDecision {
+            action: fail_action,
+            wire_error_detail: detail,
+            pad0: 0,
+            pad1: 0,
+            wire_status: PUMP_ERR_INCOMPLETE_FRAME,
+            deadline: 0.0,
+        }
+    }
+    let check = enqueue_check(
+        is_broken, body, profile, is_setter_request,
+        require_live_eq_cap, has_live_eq_cap, cap_band_count, cap_level_steps, cap_presets
+    )
+    if check.status != 0 {
+        return PumpDecision {
+            action: fail_action,
+            wire_error_detail: check.detail,
+            pad0: 0,
+            pad1: 0,
+            wire_status: check.status,
+            deadline: 0.0,
+        }
+    }
+    PumpDecision {
+        action: PUMP_ENCODE_AND_SEND,
+        wire_error_detail: 0,
+        pad0: 0,
+        pad1: 0,
+        wire_status: 0,
+        deadline: now + timeout,
+    }
+}
+
+/// Pure Blood value-state transition for a single decoded packet in `Conversation`.
+/// Keeps `Conversation` a true Swift value-copy struct while Blood owns the protocol transition logic.
+pub fn step_receive(
+    is_broken: u8,
+    has_in_flight: u8,
+    in_flight_acked: u8,
+    in_flight_seq: u8,
+    in_flight_is_setter: u8,
+    has_early_reply: u8,
+    starts_seen_at_send: u64,
+    packet_start: u64,
+    packet_data_type: u8,
+    packet_seq: u8,
+    packet_body: [u8],
+    expected_reply_op: u8,
+    has_expected_reply_sub: u8,
+    expected_reply_sub: u8,
+    is_duplicate: u8
+) -> ReceiveStep {
+    let ignore = ReceiveStep {
+        action: RX_ACTION_IGNORE,
+        next_sequence: 0,
+        observe_expected: 0,
+        send_ack: 0,
+        deliver: 0,
+        pad0: 0, pad1: 0, pad2: 0,
+    }
+    if is_broken != 0 {
+        return ignore
+    }
+    let is_fresh = has_in_flight != 0 && packet_start > starts_seen_at_send
+
+    // ACK packet (dataType == 0x01): must have empty body and sequence 0 or 1 (A9-S2-03)
+    if packet_data_type == 0x01 {
+        if !packet_body.is_empty() || packet_seq > 1 {
+            return ignore
+        }
+        let dec = step_ack(
+            if is_fresh { 1 } else { 0 },
+            has_in_flight,
+            in_flight_acked,
+            in_flight_seq,
+            in_flight_is_setter,
+            has_early_reply,
+            packet_seq
+        )
+        if dec == 0 {
+            return ignore
+        }
+        return ReceiveStep {
+            action: dec,
+            next_sequence: packet_seq,
+            observe_expected: 0,
+            send_ack: 0,
+            deliver: 0,
+            pad0: 0, pad1: 0, pad2: 0,
+        }
+    }
+
+    // Non-ACK frame: always requires auto-ACK, check Table-1 reply match
+    let matches_reply = has_in_flight != 0
+        && in_flight_is_setter == 0
+        && packet_data_type == 0x0C
+        && !packet_body.is_empty()
+        && packet_body[0] == expected_reply_op
+        && (has_expected_reply_sub == 0 || (packet_body.len() > 1 && packet_body[1] == expected_reply_sub))
+
+    let obs_expected: u8 = if is_fresh && has_early_reply == 0 && matches_reply && is_duplicate == 0 { 1 } else { 0 }
+
+    if is_duplicate != 0 {
+        return ReceiveStep {
+            action: RX_ACTION_DUP_SEND_ACK_ONLY,
+            next_sequence: 0,
+            observe_expected: 0,
+            send_ack: 1,
+            deliver: 0,
+            pad0: 0, pad1: 0, pad2: 0,
+        }
+    }
+
+    if is_fresh && matches_reply {
+        if in_flight_acked != 0 {
+            return ReceiveStep {
+                action: RX_ACTION_DELIVER_AND_FINISH_READ,
+                next_sequence: 0,
+                observe_expected: obs_expected,
+                send_ack: 1,
+                deliver: 1,
+                pad0: 0, pad1: 0, pad2: 0,
+            }
+        }
+        if has_early_reply == 0 {
+            return ReceiveStep {
+                action: RX_ACTION_DELIVER_AND_STORE_EARLY,
+                next_sequence: 0,
+                observe_expected: obs_expected,
+                send_ack: 1,
+                deliver: 1,
+                pad0: 0, pad1: 0, pad2: 0,
+            }
+        }
+    }
+
+    ReceiveStep {
+        action: RX_ACTION_DELIVER,
+        next_sequence: 0,
+        observe_expected: obs_expected,
+        send_ack: 1,
+        deliver: 1,
+        pad0: 0, pad1: 0, pad2: 0,
+    }
+}
+
+/// Checks whether the in-flight request has expired.
+pub fn check_timeout(has_in_flight: u8, deadline: f64, now: f64) -> u8 {
+    if has_in_flight != 0 && now >= deadline { 1 } else { 0 }
+}
+
+/// Pure Blood stateless handshake sequence and progression planner (A8-S2-08).
+/// Stage 0: emits `00 00` (Handshake.query).
+/// Stage 1: verifies v2 handshake reply, emits `04 01` (ModelName.query).
+/// Stage 2: validates exact printable-ASCII model reply and resolves profile ID.
+/// Zero heap allocations.
+pub fn step_handshake(
+    stage: u8,
+    has_reply: u8,
+    reply_body: [u8],
+    mut out_query: [u8]
+) -> HandshakeStep {
+    let fail_hs = HandshakeStep {
+        action: HS_FAIL_HANDSHAKE,
+        next_stage: stage,
+        profile_id: PROFILE_DISCOVERY,
+        query_len: 0,
+        pad0: 0,
+    }
+    if stage == 0 {
+        if out_query.len() < 2 {
+            return fail_hs
+        }
+        out_query[0] = 0x00
+        out_query[1] = 0x00
+        return HandshakeStep {
+            action: HS_SEND_QUERY,
+            next_stage: 1,
+            profile_id: PROFILE_DISCOVERY,
+            query_len: 2,
+            pad0: 0,
+        }
+    }
+    if stage == 1 {
+        if has_reply == 0 || !muffle_core.wire.handshake_is_v2_reply(reply_body) || out_query.len() < 2 {
+            return fail_hs
+        }
+        out_query[0] = 0x04
+        out_query[1] = 0x01
+        return HandshakeStep {
+            action: HS_SEND_QUERY,
+            next_stage: 2,
+            profile_id: PROFILE_DISCOVERY,
+            query_len: 2,
+            pad0: 0,
+        }
+    }
+    if stage == 2 {
+        if has_reply == 0 {
+            return fail_hs
+        }
+        let span = muffle_core.wire.parse_model_name_span(reply_body)
+        if span.valid == 0 || span.offset + span.length > reply_body.len() {
+            return fail_hs
+        }
+        let prof = muffle_core.wire.match_profile_model(reply_body[span.offset..(span.offset + span.length)])
+        if prof == PROFILE_DISCOVERY {
+            return HandshakeStep {
+                action: HS_FAIL_UNSUPPORTED,
+                next_stage: 2,
+                profile_id: PROFILE_DISCOVERY,
+                query_len: 0,
+                pad0: 0,
+            }
+        }
+        return HandshakeStep {
+            action: HS_COMPLETE,
+            next_stage: 3,
+            profile_id: prof,
+            query_len: 0,
+            pad0: 0,
+        }
+    }
+    fail_hs
+}
+
+/// Pure Blood deterministic XM6 reply engine powering `SimulatedHeadset` (no Bluetooth).
+pub fn simulate_xm6_reply(
+    req_body: [u8],
+    is_setter: u8,
+    has_noise: u8,
+    noise_mode: u8,
+    noise_voice: u8,
+    noise_level: u8,
+    has_cap: u8,
+    cap_presets: [u8],
+    has_eq: u8,
+    eq_preset: u8,
+    eq_bands: [i32],
+    has_dsee: u8,
+    dsee_enabled: u8,
+    mut out: [u8]
+) -> muffle_core.wire.WireResult {
+    if req_body.is_empty() {
+        return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, 0, 0)
+    }
+    let op = req_body[0]
+    if op == 0x66 {
+        if has_noise == 0 {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, op, 0)
+        }
+        if out.len() < 9 {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL, 0, 9)
+        }
+        let built = muffle_core.wire.build_noise_command(noise_mode, noise_voice, noise_level.to_i32(), 0x19, mut out)
+        if built.status != 0 {
+            return built
+        }
+        out[0] = 0x67
+        out[5] = if noise_voice != 0 { 1 } else { 0 }
+        return muffle_core.wire.ok_result(9, 9)
+    }
+    if op == 0x68 {
+        if req_body.len() != 9 {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, op, 0)
+        }
+        if out.len() < 9 {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL, 0, 9)
+        }
+        for i in 0..9u64 {
+            out[i] = req_body[i]
+        }
+        out[0] = 0x69
+        if out[4] == 0 && has_noise != 0 {
+            out[5] = if noise_voice != 0 { 1 } else { 0 }
+            out[6] = noise_level
+        }
+        return muffle_core.wire.ok_result(9, 9)
+    }
+    if op == 0x50 {
+        if has_cap == 0 || cap_presets.len() > 255 {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, op, 0)
+        }
+        let needed = 5 + cap_presets.len() * 2
+        if out.len() < needed {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL, 0, needed)
+        }
+        out[0] = 0x51
+        out[1] = 4
+        out[2] = 10
+        out[3] = 13
+        out[4] = cap_presets.len().to_u8()
+        for i in 0..cap_presets.len() {
+            out[5 + i * 2] = cap_presets[i]
+            out[5 + i * 2 + 1] = 0
+        }
+        return muffle_core.wire.ok_result(needed, needed)
+    }
+    if op == 0x56 || op == 0x58 {
+        if has_eq == 0 || eq_bands.len() != 10 {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, op, 0)
+        }
+        if is_setter != 0 && req_body.len() < 3 {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, op, 0)
+        }
+        if out.len() < 14 {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL, 0, 14)
+        }
+        out[0] = if is_setter != 0 { 0x59 } else { 0x57 }
+        out[1] = 0
+        out[2] = if is_setter != 0 { req_body[2] } else { eq_preset }
+        out[3] = 10
+        for i in 0..10u64 {
+            let shifted = eq_bands[i].to_i64() + 6
+            let clamped: u8 = if shifted < 0 { 0 } else if shifted > 255 { 255 } else { shifted.to_u8() }
+            out[4 + i] = clamped
+        }
+        return muffle_core.wire.ok_result(14, 14)
+    }
+    if op == 0xE6 {
+        if has_dsee == 0 {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, op, 0)
+        }
+        if out.len() < 3 {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL, 0, 3)
+        }
+        out[0] = 0xE7
+        out[1] = 1
+        out[2] = if dsee_enabled != 0 { 1 } else { 0 }
+        return muffle_core.wire.ok_result(3, 3)
+    }
+    if op == 0xE8 {
+        if req_body.len() < 3 {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, op, 0)
+        }
+        if out.len() < 3 {
+            return muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_BUFFER_TOO_SMALL, 0, 3)
+        }
+        out[0] = 0xE9
+        out[1] = 1
+        out[2] = req_body[2]
+        return muffle_core.wire.ok_result(3, 3)
+    }
+    muffle_core.wire.err_result(muffle_core.wire.WIRE_ERR_MALFORMED_COMMAND, op, 0)
+}
+
+/// Pure Blood Quick Listen 10s/hold transition logic for `SceneController` (A4-S2-09).
+pub fn step_quick_listen_hold(
+    event: u8,
+    current_source: u8,
+    has_active_hold: u8,
+    is_starting: u8,
+    is_recovering: u8,
+    is_locked: u8,
+    is_supported: u8,
+    is_busy: u8,
+    needs_recovery: u8
+) -> QuickListenHoldDecision {
+    let deny = QuickListenHoldDecision {
+        allowed: 0,
+        next_source: current_source,
+        timeout_seconds: 0,
+        should_end_action: 0,
+        clear_interrupted_marker: 0,
+        fail_reason: QL_FAIL_NONE,
+        pad0: 0, pad1: 0,
+    }
+    if event == QL_EVENT_BEGIN_PANEL || event == QL_EVENT_BEGIN_SHORTCUT || event == QL_EVENT_BEGIN_TIMED {
+        if current_source != QL_SOURCE_NONE || is_locked != 0 {
+            return QuickListenHoldDecision { fail_reason: if is_locked != 0 { QL_FAIL_LOCKED } else { QL_FAIL_NONE }, ..deny }
+        }
+        if is_supported == 0 {
+            return QuickListenHoldDecision { fail_reason: QL_FAIL_UNSUPPORTED, ..deny }
+        }
+        if is_busy != 0 {
+            return QuickListenHoldDecision { fail_reason: QL_FAIL_BUSY, ..deny }
+        }
+        let next_src: u8 = if event == QL_EVENT_BEGIN_PANEL {
+            QL_SOURCE_PANEL
+        } else if event == QL_EVENT_BEGIN_SHORTCUT {
+            QL_SOURCE_SHORTCUT
+        } else {
+            QL_SOURCE_TIMED
+        }
+        let timeout: u8 = if next_src == QL_SOURCE_TIMED { 10 } else { 30 }
+        return QuickListenHoldDecision {
+            allowed: 1,
+            next_source: next_src,
+            timeout_seconds: timeout,
+            should_end_action: 0,
+            clear_interrupted_marker: 0,
+            fail_reason: QL_FAIL_NONE,
+            pad0: 0, pad1: 0,
+        }
+    }
+    if event == QL_EVENT_SHORTCUT_UP {
+        if current_source != QL_SOURCE_SHORTCUT || has_active_hold == 0 || is_recovering != 0 {
+            return deny
+        }
+        return QuickListenHoldDecision {
+            allowed: 1,
+            next_source: current_source,
+            timeout_seconds: 0,
+            should_end_action: if is_starting == 0 { 1 } else { 0 },
+            clear_interrupted_marker: 0,
+            fail_reason: QL_FAIL_NONE,
+            pad0: 0, pad1: 0,
+        }
+    }
+    if event == QL_EVENT_RELEASE {
+        if has_active_hold == 0 || is_recovering != 0 {
+            return deny
+        }
+        return QuickListenHoldDecision {
+            allowed: 1,
+            next_source: current_source,
+            timeout_seconds: 0,
+            should_end_action: if is_starting == 0 { 1 } else { 0 },
+            clear_interrupted_marker: 0,
+            fail_reason: QL_FAIL_NONE,
+            pad0: 0, pad1: 0,
+        }
+    }
+    if event == QL_EVENT_RESET {
+        return QuickListenHoldDecision {
+            allowed: 1,
+            next_source: QL_SOURCE_NONE,
+            timeout_seconds: 0,
+            should_end_action: 0,
+            clear_interrupted_marker: if needs_recovery == 0 { 1 } else { 0 },
+            fail_reason: QL_FAIL_NONE,
+            pad0: 0, pad1: 0,
+        }
+    }
+    deny
+}
+
+/// Evaluates whether an XM6 firmware + noise report is safe for Quick Listen writes and plans
+/// the exact 1-step or 2-step restoration sequence (confirmed Ambient intermediate step before
+/// returning to Cancel or Off, matching HeadsetAction.swift:287).
+pub fn plan_quick_listen_restore(
+    firmware: [u8],
+    noise_report: [u8]
+) -> QuickListenRestorePlan {
+    let refused = QuickListenRestorePlan {
+        kind: QL_PLAN_REFUSED_MALFORMED,
+        step1_mode: 0, step1_voice: 0, step1_level: 1,
+        step2_mode: 0, step2_voice: 0, step2_level: 1,
+        step_count: 0,
+    }
+    // Firmware must be exact "3.1.5" (51, 46, 49, 46, 53)
+    let fw_ok = firmware.len() == 5
+        && firmware[0] == 51 && firmware[1] == 46
+        && firmware[2] == 49 && firmware[3] == 46 && firmware[4] == 53
+    if !fw_ok {
+        return QuickListenRestorePlan { kind: QL_PLAN_REFUSED_FIRMWARE, ..refused }
+    }
+    if noise_report.len() != 9 {
+        return refused
+    }
+    let decoded = muffle_core.wire.parse_noise(noise_report, 0x19)
+    if decoded.valid == 0 {
+        return refused
+    }
+    if noise_report[3] == 0 && noise_report[4] != 0 {
+        return refused
+    }
+    if decoded.auto_ambient != 0 || decoded.sensitivity != 0 {
+        return QuickListenRestorePlan { kind: QL_PLAN_REFUSED_ADAPTIVE, ..refused }
+    }
+    if decoded.raw_level < 1 || decoded.raw_level > 20 || decoded.reproducible == 0 {
+        return QuickListenRestorePlan { kind: QL_PLAN_REFUSED_ZERO_LEVEL, ..refused }
+    }
+
+    let same_as_temp_ambient = decoded.focus_on_voice == 1 && decoded.raw_level == 20
+    if decoded.mode == NOISE_MODE_AMBIENT {
+        if same_as_temp_ambient {
+            return QuickListenRestorePlan { kind: QL_PLAN_NO_WRITE_NEEDED, ..refused }
+        }
+        return QuickListenRestorePlan {
+            kind: QL_PLAN_ONE_STEP_AMBIENT,
+            step1_mode: NOISE_MODE_AMBIENT,
+            step1_voice: decoded.focus_on_voice,
+            step1_level: decoded.raw_level,
+            step2_mode: 0, step2_voice: 0, step2_level: 1,
+            step_count: 1,
+        }
+    }
+
+    if !same_as_temp_ambient {
+        return QuickListenRestorePlan {
+            kind: QL_PLAN_TWO_STEP_RESTORE,
+            step1_mode: NOISE_MODE_AMBIENT,
+            step1_voice: decoded.focus_on_voice,
+            step1_level: decoded.raw_level,
+            step2_mode: decoded.mode,
+            step2_voice: 0,
+            step2_level: decoded.raw_level,
+            step_count: 2,
+        }
+    }
+    QuickListenRestorePlan {
+        kind: QL_PLAN_ONE_STEP_AMBIENT,
+        step1_mode: decoded.mode,
+        step1_voice: 0,
+        step1_level: decoded.raw_level,
+        step2_mode: 0, step2_voice: 0, step2_level: 1,
+        step_count: 1,
+    }
+}
+
+/// Computes the next deadline timestamp for `#31` DeadlineDriver parking.
+pub fn next_deadline(has_in_flight: u8, is_broken: u8, deadline: f64, now: f64) -> f64 {
+    if has_in_flight == 0 || is_broken != 0 {
+        return -1.0
+    }
+    if deadline <= now { now } else { deadline }
+}
+
+/// Validates ULT WEAR equalizer edit preconditions before issuing an EQ setter.
+pub fn ult_edit_is_safe(
+    initial_dropped: u64,
+    current_dropped: u64,
+    incomplete_frame: u8,
+    link_broken: u8,
+    read_mode_valid: u8,
+    read_mode: u8,
+    state_mode_valid: u8,
+    state_mode: u8
+) -> bool {
+    if current_dropped != initial_dropped || incomplete_frame != 0 || link_broken != 0 {
+        return false
+    }
+    if read_mode_valid == 0 || state_mode_valid == 0 || read_mode > 2 {
+        return false
+    }
+    read_mode == state_mode
+}
+
+/// Classifies a refresh read for panel startup (`refreshForPanel`):
+/// Returns 0 = skip (Speak-to-Chat), 1 = primary (blocks first paint), 2 = deferred (background).
+pub fn classify_panel_read(profile_id: u8, opcode: u8, sub_type: u8, has_cached_static: u8) -> u8 {
+    if profile_id == PROFILE_ULT_WEAR {
+        return 1
+    }
+    if opcode == 0xF6 && sub_type == 0x0C {
+        return 0
+    }
+    if opcode == 0x04 && sub_type == 0x02 {
+        return 2
+    }
+    let is_static_meta = (opcode == 0x50 && sub_type == 0x00) || (opcode == 0x5A && sub_type == 0x00)
+    if has_cached_static != 0 && is_static_meta {
+        return 2
+    }
+    1
+}
+
+// C-ABI Exports
+
+@export("muffle_session_matches_noise")
+pub fn muffle_session_matches_noise(
+    actual_mode: u8, actual_voice: u8, actual_level: u8,
+    target_mode: u8, target_voice: u8, target_level: u8
+) -> u8 {
+    if noise_matches(actual_mode, actual_voice, actual_level, target_mode, target_voice, target_level) { 1 } else { 0 }
+}
+
+@export("muffle_session_confirms_noise")
+pub fn muffle_session_confirms_noise(
+    reply_body: [u8],
+    profile_id: u8,
+    noise_sub_type: u8,
+    target_mode: u8,
+    target_voice: u8,
+    target_level: u8,
+    latest_valid: u8,
+    latest_mode: u8,
+    latest_voice: u8,
+    latest_level: u8,
+    has_latest_raw: u8,
+    latest_raw_body: [u8],
+    has_ult_ambient_level: u8,
+    ult_ambient_level: u8
+) -> u8 {
+    if confirms_noise(
+        reply_body, profile_id, noise_sub_type,
+        target_mode, target_voice, target_level,
+        latest_valid, latest_mode, latest_voice, latest_level,
+        has_latest_raw, latest_raw_body,
+        has_ult_ambient_level, ult_ambient_level
+    ) { 1 } else { 0 }
+}
+
+@export("muffle_session_plan_quick_listen_restore")
+pub fn muffle_session_plan_quick_listen_restore(
+    firmware: [u8],
+    noise_report: [u8]
+) -> QuickListenRestorePlan {
+    plan_quick_listen_restore(firmware, noise_report)
+}
+
+@export("muffle_session_step_quick_listen_hold")
+pub fn muffle_session_step_quick_listen_hold(
+    event: u8,
+    current_source: u8,
+    has_active_hold: u8,
+    is_starting: u8,
+    is_recovering: u8,
+    is_locked: u8,
+    is_supported: u8,
+    is_busy: u8,
+    needs_recovery: u8
+) -> QuickListenHoldDecision {
+    step_quick_listen_hold(
+        event, current_source, has_active_hold, is_starting, is_recovering,
+        is_locked, is_supported, is_busy, needs_recovery
+    )
+}
+
+@export("muffle_session_next_deadline")
+pub fn muffle_session_next_deadline(has_in_flight: u8, is_broken: u8, deadline: f64, now: f64) -> f64 {
+    next_deadline(has_in_flight, is_broken, deadline, now)
+}
+
+@export("muffle_session_classify_panel_read")
+pub fn muffle_session_classify_panel_read(profile_id: u8, opcode: u8, sub_type: u8, has_cached_static: u8) -> u8 {
+    classify_panel_read(profile_id, opcode, sub_type, has_cached_static)
+}
+
+@export("muffle_session_confirm_dsee")
+pub fn muffle_session_confirm_dsee(reply_body: [u8], expected_enabled: u8, latest_valid: u8, latest_enabled: u8) -> u8 {
+    if confirms_dsee(reply_body, expected_enabled, latest_valid, latest_enabled) { 1 } else { 0 }
+}
+
+@export("muffle_session_confirm_eq")
+pub fn muffle_session_confirm_eq(
+    reply_body: [u8],
+    layout: u8,
+    center: i32,
+    expected_preset: u8,
+    check_bands: u8,
+    expected_bands: [i32],
+    latest_valid: u8,
+    latest_preset: u8,
+    latest_bands_match: u8
+) -> u8 {
+    if confirms_eq(
+        reply_body, layout, center, expected_preset, check_bands,
+        expected_bands, latest_valid, latest_preset, latest_bands_match
+    ) { 1 } else { 0 }
+}
+
+@export("muffle_session_enqueue_check")
+pub fn muffle_session_enqueue_check(
+    is_broken: u8,
+    body: [u8],
+    profile: muffle_core.wire.ProfileSpec,
+    is_setter_request: u8,
+    require_live_eq_cap: u8,
+    has_live_eq_cap: u8,
+    cap_band_count: u8,
+    cap_level_steps: u8,
+    cap_presets: [u8]
+) -> muffle_core.wire.WireResult {
+    enqueue_check(
+        is_broken, body, profile, is_setter_request,
+        require_live_eq_cap, has_live_eq_cap, cap_band_count, cap_level_steps, cap_presets
+    )
+}
+
+@export("muffle_session_plan_pump")
+pub fn muffle_session_plan_pump(
+    is_broken: u8,
+    has_in_flight: u8,
+    queue_len: u64,
+    refuse_setter_on_incomplete: u8,
+    incomplete_frame: u8,
+    frame_corrupt: u8,
+    has_paired_confirm: u8,
+    body: [u8],
+    profile: muffle_core.wire.ProfileSpec,
+    is_setter_request: u8,
+    require_live_eq_cap: u8,
+    has_live_eq_cap: u8,
+    cap_band_count: u8,
+    cap_level_steps: u8,
+    cap_presets: [u8],
+    now: f64,
+    timeout: f64
+) -> PumpDecision {
+    plan_pump(
+        is_broken, has_in_flight, queue_len, refuse_setter_on_incomplete,
+        incomplete_frame, frame_corrupt, has_paired_confirm,
+        body, profile, is_setter_request,
+        require_live_eq_cap, has_live_eq_cap, cap_band_count, cap_level_steps, cap_presets,
+        now, timeout
+    )
+}
+
+@export("muffle_session_step_receive")
+pub fn muffle_session_step_receive(
+    is_broken: u8,
+    has_in_flight: u8,
+    in_flight_acked: u8,
+    in_flight_seq: u8,
+    in_flight_is_setter: u8,
+    has_early_reply: u8,
+    starts_seen_at_send: u64,
+    packet_start: u64,
+    packet_data_type: u8,
+    packet_seq: u8,
+    packet_body: [u8],
+    expected_reply_op: u8,
+    has_expected_reply_sub: u8,
+    expected_reply_sub: u8,
+    is_duplicate: u8
+) -> ReceiveStep {
+    step_receive(
+        is_broken, has_in_flight, in_flight_acked, in_flight_seq, in_flight_is_setter,
+        has_early_reply, starts_seen_at_send, packet_start, packet_data_type, packet_seq,
+        packet_body, expected_reply_op, has_expected_reply_sub, expected_reply_sub, is_duplicate
+    )
+}
+
+@export("muffle_session_check_timeout")
+pub fn muffle_session_check_timeout(has_in_flight: u8, deadline: f64, now: f64) -> u8 {
+    check_timeout(has_in_flight, deadline, now)
+}
+
+@export("muffle_session_step_handshake")
+pub fn muffle_session_step_handshake(
+    stage: u8,
+    has_reply: u8,
+    reply_body: [u8],
+    mut out_query: [u8]
+) -> HandshakeStep {
+    step_handshake(stage, has_reply, reply_body, mut out_query)
+}
+
+@export("muffle_session_simulate_xm6_reply")
+pub fn muffle_session_simulate_xm6_reply(
+    req_body: [u8],
+    is_setter: u8,
+    has_noise: u8,
+    noise_mode: u8,
+    noise_voice: u8,
+    noise_level: u8,
+    has_cap: u8,
+    cap_presets: [u8],
+    has_eq: u8,
+    eq_preset: u8,
+    eq_bands: [i32],
+    has_dsee: u8,
+    dsee_enabled: u8,
+    mut out: [u8]
+) -> muffle_core.wire.WireResult {
+    simulate_xm6_reply(
+        req_body, is_setter,
+        has_noise, noise_mode, noise_voice, noise_level,
+        has_cap, cap_presets,
+        has_eq, eq_preset, eq_bands,
+        has_dsee, dsee_enabled,
+        mut out
+    )
+}
+
+@export("muffle_session_ult_edit_is_safe")
+pub fn muffle_session_ult_edit_is_safe(
+    initial_dropped: u64,
+    current_dropped: u64,
+    incomplete_frame: u8,
+    link_broken: u8,
+    read_mode_valid: u8,
+    read_mode: u8,
+    state_mode_valid: u8,
+    state_mode: u8
+) -> u8 {
+    if ult_edit_is_safe(
+        initial_dropped, current_dropped, incomplete_frame, link_broken,
+        read_mode_valid, read_mode, state_mode_valid, state_mode
+    ) { 1 } else { 0 }
+}

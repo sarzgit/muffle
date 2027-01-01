@@ -11,6 +11,9 @@ enum Capture {
     static let frequencies = hex(
         "5B 00 0A 01 00 1F 01 00 3F 01 00 7D 01 00 FA 01 01 F4 01 03 E8 01 07 D0 01 0F A0 01 1F 40 01 3E 80")
     static let equalizer = hex("57 00 A1 0A 0C 0C 0C 0A 06 02 03 04 05 04")
+    /// Unsolicited 10-band EQ notifications recorded live from WH-1000XM6 firmware 3.1.5 on 2026-12-31.
+    static let equalizerNotificationHeavy = hex("59 04 30 0A 0A 0A 05 05 06 06 06 06 06 06")
+    static let equalizerNotificationManual = hex("59 04 A0 0A 0C 0C 0C 03 03 06 08 08 07 08")
     static let dsee = hex("E7 01 00")
     static let speakToChat = hex("F7 0C 01 01")
 

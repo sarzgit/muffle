@@ -2,6 +2,14 @@
 
 All notable changes to Muffle, newest first.
 
+## 0.4.0
+
+- The Bloody Upgrade Part II brings a new menu bar panel built in Blood and rendered with Metal. Your Crema themes, EQ controls and scenes carry over.
+- Muffle now uses Blood for headphone commands, session state, listening history and battery estimates.
+- The Bluetooth connection no longer runs a repeating timer while it is waiting for work.
+- Fixed EQ changes on the WH-1000XM6 when the headphones report the new settings during an update.
+- This release requires Apple Silicon and macOS 15 or later. Intel Macs and Macs on macOS 14 can keep using Muffle 0.3.0.
+
 ## 0.3.0
 
 - Crema is the default panel on Apple Silicon and Intel. Switch between light and dark with the sun or moon.

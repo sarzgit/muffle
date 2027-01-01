@@ -47,7 +47,7 @@ struct CremaTests {
                 let battery = Battery(percent: percent, charging: false)
                 let tint = palette.domeBatteryColor(battery)
                 if palette.isDarkDome {
-                    #expect(tint == Color(nsColor: NativeUI.batteryColor(battery)))
+                    #expect(tint == Color(nsColor: BatteryPresentation.color(battery)))
                 } else {
                     #expect(tint == Color(hex: percent <= 15 ? 0xA31911 : 0x804000))
                 }
@@ -65,11 +65,11 @@ struct CremaTests {
     @Test func batteryPresentation() async throws {
         for (percent, icon) in [(0, 0), (14, 25), (62, 50), (75, 75), (98, 100)] {
             let battery = Battery(percent: percent, charging: false)
-            #expect(NativeUI.batterySymbol(battery) == "battery.\(icon)percent")
+            #expect(BatteryPresentation.symbol(battery) == "battery.\(icon)percent")
         }
-        #expect(NativeUI.batteryColor(Battery(percent: 10, charging: false)) == Theme.nsCritical)
-        #expect(NativeUI.batteryColor(Battery(percent: 28, charging: false)) == Theme.nsWarning)
-        #expect(NativeUI.batterySymbol(Battery(percent: 10, charging: true)) == "battery.100percent.bolt")
+        #expect(BatteryPresentation.color(Battery(percent: 10, charging: false)) == Theme.nsCritical)
+        #expect(BatteryPresentation.color(Battery(percent: 28, charging: false)) == Theme.nsWarning)
+        #expect(BatteryPresentation.symbol(Battery(percent: 10, charging: true)) == "battery.100percent.bolt")
         let metrics = ListeningMetrics(sample: true)
         defer { metrics.stop() }
         for variant in ["default", "xm5", "ult"] {
