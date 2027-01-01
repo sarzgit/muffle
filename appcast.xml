@@ -6,6 +6,17 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         <link>https://raw.githubusercontent.com/sarzgit/muffle/main/appcast.xml</link>
         <language>en</language>
         <item>
+            <title>Muffle 0.4.0</title>
+            <pubDate>Fri, 01 Jan 2027 14:20:32 GMT</pubDate>
+            <sparkle:version>10</sparkle:version>
+            <sparkle:shortVersionString>0.4.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description>&lt;ul&gt;&lt;li&gt;The Bloody Upgrade Part II brings a new menu bar panel built in Blood and rendered with Metal. Your Crema themes, EQ controls and scenes carry over.&lt;/li&gt;&lt;li&gt;Muffle now uses Blood for headphone commands, session state, listening history and battery estimates.&lt;/li&gt;&lt;li&gt;The Bluetooth connection no longer runs a repeating timer while it is waiting for work.&lt;/li&gt;&lt;li&gt;Fixed EQ changes on the WH-1000XM6 when the headphones report the new settings during an update.&lt;/li&gt;&lt;li&gt;This release requires Apple Silicon and macOS 15 or later. Intel Macs and Macs on macOS 14 can keep using Muffle 0.3.0.&lt;/li&gt;&lt;/ul&gt;</description>
+            <sparkle:fullReleaseNotesLink>https://github.com/sarzgit/muffle/releases/tag/v0.4.0</sparkle:fullReleaseNotesLink>
+            <enclosure url="https://github.com/sarzgit/muffle/releases/download/v0.4.0/Muffle-0.4.0.dmg" type="application/octet-stream" sparkle:edSignature="fH0L5QslIhcikCs98tfUzvXRp1qSb0jSjVTM5KRTkn1QSjtRtopW5QoDQpAWIXYWC4e4KwjY6zJ6SkUPvo8VDA==" length="5580538"></enclosure>
+        </item>
+        <item>
             <title>Muffle 0.3.0</title>
             <pubDate>Wed, 30 Dec 2026 20:36:04 GMT</pubDate>
             <sparkle:version>9</sparkle:version>
@@ -67,6 +78,6 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
         </item>
     </channel>
 </rss><!-- sparkle-signatures:
-edSignature: Akp0+m7kGnwMEuAJlCfiVm82KgVwOJfNA6wT2hehTZrAMgtRcXtradRk2ptgHo5QYyZiQhtQWB3TC0JBoIG8Ag==
-length: 9556
+edSignature: FlLvpcMipWhG4yNJR+gT6xwVy93ThlZgugiMf5/Mgo98sUKAs+gz7jOKB5UXcxT84dsWR3BJvzkgVUIfsj41Ag==
+length: 11092
 -->
