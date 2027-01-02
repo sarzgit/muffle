@@ -116,10 +116,19 @@ package final class SessionEngine {
     private struct DeferredSettlement {
         let result: Result<Packet?, Error>
         let completion: (Result<Packet?, Error>) -> Void
+        let allowIncompleteDefer: Bool
+        var deadline: Double?
     }
+
+    /// Maximum time a confirmation read or ULT preflight read waits for an already-started,
+    /// non-corrupt trailing frame split across RFCOMM chunks to finish arriving before failing closed.
+    package var incompleteFrameSettlementTimeout: Double = 0.5
 
     private weak var channel: (any RFCOMMChannelAdapter)?
     private var waiting: [Conversation.RequestID: (Result<Packet?, Error>) -> Void] = [:]
+    /// Request IDs whose settlement should wait briefly when a non-corrupt trailing frame is
+    /// mid-arrival across RFCOMM chunks (confirmation reads and ULT preflight reads).
+    private var incompleteFrameDeferredIDs: Set<Conversation.RequestID> = []
     /// Successful request settlements deferred until all already-admitted incoming data callbacks
     /// (both local `pendingTransportEvents` and unpublished reserved slots in `externalEventGate`)
     /// have drained and updated raw verification state (A-S5-70).
@@ -546,14 +555,14 @@ package final class SessionEngine {
     // MARK: - Read Requests
 
     @discardableResult
-    package func performRead(_ request: Request) async throws -> Packet? {
+    package func performRead(_ request: Request, deferOnIncompleteFrame: Bool = false) async throws -> Packet? {
         if closed { throw HeadsetError.disconnected }
         guard !control.reserved else { throw ActionFailure.busy }
         guard request.reply != nil else {
             throw HeadsetError.refused(.malformedCommand(request.body.first ?? 0))
         }
         return try await withCheckedThrowingContinuation { continuation in
-            enqueue(request, writeAuth: nil) { continuation.resume(with: $0) }
+            enqueue(request, writeAuth: nil, deferOnIncompleteFrame: deferOnIncompleteFrame) { continuation.resume(with: $0) }
         }
     }
 
@@ -676,8 +685,9 @@ package final class SessionEngine {
         confirm readBody: [UInt8],
         integrityGuard: ControlAdmissionToken,
         inheritedNoiseLevel: Int? = nil,
-        eqRevocationGuard: (preset: UInt8, all: UInt64, presetEpoch: UInt64)? = nil
-    ) async throws -> (reply: Packet?, droppedBefore: Int, malformedEpochBefore: UInt64) {
+        eqRevocationGuard: (preset: UInt8, all: UInt64, presetEpoch: UInt64)? = nil,
+        confirmCheck: @escaping @MainActor (SessionEngine, Packet?, Int, UInt64) -> Bool
+    ) async throws {
         if closed || modelIdentityContradicted { throw HeadsetError.disconnected }
         guard !control.reserved else { throw ActionFailure.busy }
         guard isIntegrityIntact(since: integrityGuard) else {
@@ -721,7 +731,7 @@ package final class SessionEngine {
             throw HeadsetError.disconnected
         }
 
-        let reply: Packet? = try await withCheckedThrowingContinuation { continuation in
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             var settled = false
             let auth = WriteAuthorization(profile: profile, intent: intent)
             seenAuthorizationOperationIDs.insert(auth.operationID)
@@ -735,6 +745,7 @@ package final class SessionEngine {
                 writeAuthEQRevocation[tx.writeID] = eqRevocationGuard
             }
             pairedConfirmReadIDs[tx.writeID] = tx.readID
+            incompleteFrameDeferredIDs.insert(tx.readID)
             waiting[tx.writeID] = { result in
                 if settled { return }
                 if case .failure(let error) = result {
@@ -742,15 +753,31 @@ package final class SessionEngine {
                     continuation.resume(throwing: error)
                 }
             }
-            waiting[tx.readID] = { result in
+            // Evaluate confirmation synchronously at settlement time (inside `drainTransportLoop`,
+            // right after all already-admitted incoming data and split trailing frames have drained)
+            // so a subsequent Bluetooth notification arriving during the async MainActor hop cannot
+            // cause a false `.notConfirmed` while preserving A-S5-70 fail-closed ordering.
+            waiting[tx.readID] = { [weak self] result in
                 if settled { return }
                 settled = true
-                continuation.resume(with: result)
+                switch result {
+                case .success(let packet):
+                    guard let self else {
+                        continuation.resume(throwing: HeadsetError.disconnected)
+                        return
+                    }
+                    if confirmCheck(self, packet, droppedBefore, txMalformedEpoch) {
+                        continuation.resume(returning: ())
+                    } else {
+                        continuation.resume(throwing: HeadsetError.notConfirmed)
+                    }
+                case .failure(let error):
+                    continuation.resume(throwing: error)
+                }
             }
             if !tx.events.isEmpty { runEvents(tx.events) }
             drainTransportLoop()
         }
-        return (reply, droppedBefore, txMalformedEpoch)
     }
 
     private var center: Int {
@@ -822,28 +849,28 @@ package final class SessionEngine {
                 focusOnVoice: target.focusOnVoice,
                 ambientLevel: target.ambientLevel
             )
-            let (reply, droppedBefore, txMalformedEpoch) = try await performWriteAndRead(
+            try await performWriteAndRead(
                 command,
                 intent: intent,
                 confirm: [0x66, subType],
                 integrityGuard: token,
                 inheritedNoiseLevel: inheritsLevel ? target.ambientLevel : nil
-            )
-            guard !hasUnsettledIncomingData,
-                  isIntegrityIntact(since: token),
-                  malformedEpoch == txMalformedEpoch,
-                  conversation.droppedFrames == droppedBefore,
-                  let reply,
-                  let rawLatest = latestRawNoise, rawLatest.valid,
-                  Self.confirmsNoise(
-                      reply.body,
-                      target: target,
-                      profile: profile,
-                      latest: state,
-                      latestRawBody: rawLatest.body,
-                      latestRawValid: rawLatest.valid
-                  )
-            else { throw HeadsetError.notConfirmed }
+            ) { engine, reply, droppedBefore, txMalformedEpoch in
+                guard engine.isIntegrityIntact(since: token),
+                      engine.malformedEpoch == txMalformedEpoch,
+                      engine.conversation.droppedFrames == droppedBefore,
+                      let reply,
+                      let rawLatest = engine.latestRawNoise, rawLatest.valid
+                else { return false }
+                return Self.confirmsNoise(
+                    reply.body,
+                    target: target,
+                    profile: engine.profile,
+                    latest: engine.state,
+                    latestRawBody: rawLatest.body,
+                    latestRawValid: rawLatest.valid
+                )
+            }
         }
     }
 
@@ -889,29 +916,29 @@ package final class SessionEngine {
                   ) else {
                 throw HeadsetError.refused(.malformedCommand(0x58))
             }
-            let (reply, droppedBefore, txMalformedEpoch) = try await performWriteAndRead(
+            try await performWriteAndRead(
                 Equalizer.selectPreset(code),
                 intent: .eqPreset(code: code, ultMode: nil),
                 confirm: Equalizer.query,
                 integrityGuard: token,
                 eqRevocationGuard: (preset: code, all: revSnap.all, presetEpoch: revSnap.preset)
-            )
-            guard !hasUnsettledIncomingData,
-                  isIntegrityIntact(since: token),
-                  !wasEQPresetRevoked(code, since: revSnap),
-                  malformedEpoch == txMalformedEpoch,
-                  conversation.droppedFrames == droppedBefore,
-                  let reply,
-                  let rawLatest = latestRawEQ, rawLatest.valid, let latestSetting = rawLatest.setting,
-                  Self.confirmsEQ(
-                      reply.body,
-                      layout: layout,
-                      center: center,
-                      expectedPreset: code,
-                      expectedBands: nil,
-                      latest: latestSetting
-                  )
-            else { throw HeadsetError.notConfirmed }
+            ) { engine, reply, droppedBefore, txMalformedEpoch in
+                guard engine.isIntegrityIntact(since: token),
+                      !engine.wasEQPresetRevoked(code, since: revSnap),
+                      engine.malformedEpoch == txMalformedEpoch,
+                      engine.conversation.droppedFrames == droppedBefore,
+                      let reply,
+                      let rawLatest = engine.latestRawEQ, rawLatest.valid, let latestSetting = rawLatest.setting
+                else { return false }
+                return Self.confirmsEQ(
+                    reply.body,
+                    layout: layout,
+                    center: engine.center,
+                    expectedPreset: code,
+                    expectedBands: nil,
+                    latest: latestSetting
+                )
+            }
         }
     }
 
@@ -959,30 +986,30 @@ package final class SessionEngine {
                   let command = Equalizer.manualCurve(decibels, layout: layout) else {
                 throw HeadsetError.refused(.malformedCommand(0x58))
             }
-            let (reply, droppedBefore, txMalformedEpoch) = try await performWriteAndRead(
+            let expected = decibels.map { min(max($0, -center), center) }
+            try await performWriteAndRead(
                 command,
                 intent: .eqManualCurve(decibels: decibels, ultMode: nil),
                 confirm: Equalizer.query,
                 integrityGuard: token,
                 eqRevocationGuard: (preset: Equalizer.manualPreset, all: revSnap.all, presetEpoch: revSnap.preset)
-            )
-            let expected = decibels.map { min(max($0, -center), center) }
-            guard !hasUnsettledIncomingData,
-                  isIntegrityIntact(since: token),
-                  !wasEQPresetRevoked(Equalizer.manualPreset, since: revSnap),
-                  malformedEpoch == txMalformedEpoch,
-                  conversation.droppedFrames == droppedBefore,
-                  let reply,
-                  let rawLatest = latestRawEQ, rawLatest.valid, let latestSetting = rawLatest.setting,
-                  Self.confirmsEQ(
-                      reply.body,
-                      layout: layout,
-                      center: center,
-                      expectedPreset: Equalizer.manualPreset,
-                      expectedBands: expected,
-                      latest: latestSetting
-                  )
-            else { throw HeadsetError.notConfirmed }
+            ) { engine, reply, droppedBefore, txMalformedEpoch in
+                guard engine.isIntegrityIntact(since: token),
+                      !engine.wasEQPresetRevoked(Equalizer.manualPreset, since: revSnap),
+                      engine.malformedEpoch == txMalformedEpoch,
+                      engine.conversation.droppedFrames == droppedBefore,
+                      let reply,
+                      let rawLatest = engine.latestRawEQ, rawLatest.valid, let latestSetting = rawLatest.setting
+                else { return false }
+                return Self.confirmsEQ(
+                    reply.body,
+                    layout: layout,
+                    center: engine.center,
+                    expectedPreset: Equalizer.manualPreset,
+                    expectedBands: expected,
+                    latest: latestSetting
+                )
+            }
         }
     }
 
@@ -1039,7 +1066,7 @@ package final class SessionEngine {
                 ultObservedConflict = false
             }
 
-            let current = try await performRead(.read(Equalizer.ultQuery))
+            let current = try await performRead(.read(Equalizer.ultQuery), deferOnIncompleteFrame: true)
             guard isIntegrityIntact(since: token) else { throw HeadsetError.notConfirmed }
             // Recheck per-preset revocation epoch AFTER `56 03` preflight read returns (A8-S2-01).
             guard !wasEQPresetRevoked(preset, since: revSnap),
@@ -1068,21 +1095,20 @@ package final class SessionEngine {
             } else {
                 .eqPreset(code: preset, ultMode: verifiedMode)
             }
-            let (reply, droppedBefore, txMalformedEpoch) = try await performWriteAndRead(
+            try await performWriteAndRead(
                 command,
                 intent: intent,
                 confirm: Equalizer.ultQuery,
                 integrityGuard: token,
                 eqRevocationGuard: (preset: preset, all: revSnap.all, presetEpoch: revSnap.preset)
-            )
-            guard !hasUnsettledIncomingData,
-                  isIntegrityIntact(since: token),
-                  !wasEQPresetRevoked(preset, since: revSnap),
-                  malformedEpoch == txMalformedEpoch, !ultObservedConflict,
-                  conversation.droppedFrames == droppedBefore,
-                  let rawLatest = latestRawEQ, rawLatest.valid,
-                  edit.confirmed(reply, state: state, mode: verifiedMode, link: conversation) else {
-                throw HeadsetError.notConfirmed
+            ) { engine, reply, droppedBefore, txMalformedEpoch in
+                engine.isIntegrityIntact(since: token)
+                    && !engine.wasEQPresetRevoked(preset, since: revSnap)
+                    && engine.malformedEpoch == txMalformedEpoch
+                    && !engine.ultObservedConflict
+                    && engine.conversation.droppedFrames == droppedBefore
+                    && engine.latestRawEQ?.valid == true
+                    && edit.confirmed(reply, state: engine.state, mode: verifiedMode, link: engine.conversation)
             }
         }
     }
@@ -1097,20 +1123,19 @@ package final class SessionEngine {
         try await withSerializedSetter {
             guard isIntegrityIntact(since: token) else { throw HeadsetError.notConfirmed }
             guard profile.hasDSEE else { throw HeadsetError.refused(.malformedCommand(0xE8)) }
-            let (reply, droppedBefore, txMalformedEpoch) = try await performWriteAndRead(
+            try await performWriteAndRead(
                 DSEE.command(enabled: enabled),
                 intent: .dsee(enabled: enabled),
                 confirm: DSEE.query,
                 integrityGuard: token
-            )
-            guard !hasUnsettledIncomingData,
-                  isIntegrityIntact(since: token),
-                  malformedEpoch == txMalformedEpoch,
-                  conversation.droppedFrames == droppedBefore,
-                  let reply,
-                  let rawLatest = latestRawDSEE, rawLatest.valid,
-                  Self.confirmsDSEE(reply.body, expected: enabled, latest: rawLatest.enabled) else {
-                throw HeadsetError.notConfirmed
+            ) { engine, reply, droppedBefore, txMalformedEpoch in
+                guard engine.isIntegrityIntact(since: token),
+                      engine.malformedEpoch == txMalformedEpoch,
+                      engine.conversation.droppedFrames == droppedBefore,
+                      let reply,
+                      let rawLatest = engine.latestRawDSEE, rawLatest.valid
+                else { return false }
+                return Self.confirmsDSEE(reply.body, expected: enabled, latest: rawLatest.enabled)
             }
         }
     }
@@ -1120,6 +1145,7 @@ package final class SessionEngine {
     package func enqueue(
         _ request: Request,
         writeAuth: WriteAuthorization? = nil,
+        deferOnIncompleteFrame: Bool = false,
         completion: @escaping HeadsetCoordinator.Completion
     ) {
         if closed || modelIdentityContradicted {
@@ -1147,6 +1173,9 @@ package final class SessionEngine {
         if let writeAuth {
             writeAuthorizations[id] = writeAuth
             writeAuthMalformedEpoch[id] = malformedEpoch
+        }
+        if deferOnIncompleteFrame {
+            incompleteFrameDeferredIDs.insert(id)
         }
         waiting[id] = completion
         if !events.isEmpty { runEvents(events) }
@@ -1265,8 +1294,25 @@ package final class SessionEngine {
                     // publishing and update confirmation state (A-S5-70).
                     break
                 }
-                let ready = deferredSettlements
-                deferredSettlements.removeAll()
+                let now = clock()
+                let stillSplitting = conversation.incompleteFrame
+                    && !conversation.currentFrameCorrupt
+                    && !conversation.isBroken
+                var ready: [DeferredSettlement] = []
+                var remaining: [DeferredSettlement] = []
+                for var item in deferredSettlements {
+                    if item.allowIncompleteDefer, stillSplitting {
+                        let deadline = item.deadline ?? (now + incompleteFrameSettlementTimeout)
+                        if now < deadline {
+                            item.deadline = deadline
+                            remaining.append(item)
+                            continue
+                        }
+                    }
+                    ready.append(item)
+                }
+                deferredSettlements = remaining
+                if ready.isEmpty { break }
                 for item in ready {
                     if closed {
                         item.completion(.failure(closeReason ?? HeadsetError.disconnected))
@@ -1365,6 +1411,8 @@ package final class SessionEngine {
         if !events.isEmpty {
             runEvents(events)
             drainTransportLoop()
+        } else if !deferredSettlements.isEmpty {
+            drainTransportLoop()
         } else {
             // Always resynchronize the parked deadline driver even when an early timer fire saw
             // clock < deadline, preventing an active request from staying permanently parked (A7-S2-05).
@@ -1388,6 +1436,7 @@ package final class SessionEngine {
         writeAuthInheritedNoiseLevel.removeAll()
         writeAuthEQRevocation.removeAll()
         pairedConfirmReadIDs.removeAll()
+        incompleteFrameDeferredIDs.removeAll()
         seenAuthorizationOperationIDs.removeAll()
         deadlineDriver?.stop()
         deadlineDriver = nil
@@ -1457,7 +1506,13 @@ package final class SessionEngine {
     // MARK: - Internals
 
     private func syncDeadline() {
-        let deadline = conversation.nextDeadline
+        let deferredDeadline = deferredSettlements.compactMap(\.deadline).min()
+        let deadline: Double? = switch (conversation.nextDeadline, deferredDeadline) {
+        case (let a?, let b?): min(a, b)
+        case (let a?, nil): a
+        case (nil, let b?): b
+        case (nil, nil): nil
+        }
         deadlineDriver?.sync(
             hasInFlight: deadline != nil,
             isBroken: conversation.isBroken,
@@ -1530,6 +1585,7 @@ package final class SessionEngine {
         }
         for id in pairedReads {
             waiting.removeValue(forKey: id)
+            incompleteFrameDeferredIDs.remove(id)
         }
         return (revokedIDs, cancelledQueued)
     }
@@ -1688,7 +1744,9 @@ package final class SessionEngine {
                 writeAuthEQRevocation.removeValue(forKey: id)
                 if let pairedRead = pairedConfirmReadIDs.removeValue(forKey: id), case .failure = result {
                     waiting.removeValue(forKey: pairedRead)
+                    incompleteFrameDeferredIDs.remove(pairedRead)
                 }
+                let allowIncompleteDefer = incompleteFrameDeferredIDs.remove(id) != nil
                 guard let completion = waiting.removeValue(forKey: id) else { continue }
                 if tracked.incompleteFrameRefusal {
                     completion(.failure(HeadsetError.notConfirmed))
@@ -1696,11 +1754,22 @@ package final class SessionEngine {
                 }
                 switch result {
                 case .success(let packet):
-                    if packet != nil, hasUnsettledIncomingData {
-                        // Defer read/confirmation settlement until all already-admitted incoming data
-                        // callbacks have drained and updated confirmation state (A-S5-70), while letting
-                        // write-ACK completions proceed immediately to `beginRequestSubmission` (A-S5-58).
-                        deferredSettlements.append(DeferredSettlement(result: .success(packet), completion: completion))
+                    if packet != nil {
+                        let deferForIncompleteFrame = allowIncompleteDefer
+                            && conversation.incompleteFrame
+                            && !conversation.currentFrameCorrupt
+                            && !conversation.isBroken
+                        // Always defer non-nil read/confirmation settlements to `drainTransportLoop`
+                        // so every remaining `.received` packet in the same decoded chunk (N4-S2-02),
+                        // every already-admitted incoming data callback (A-S5-70), and any non-corrupt
+                        // split trailing RFCOMM frame are absorbed before synchronous confirmation runs,
+                        // while letting write-ACK completions proceed immediately (A-S5-58).
+                        deferredSettlements.append(DeferredSettlement(
+                            result: .success(packet),
+                            completion: completion,
+                            allowIncompleteDefer: allowIncompleteDefer,
+                            deadline: deferForIncompleteFrame ? clock() + incompleteFrameSettlementTimeout : nil
+                        ))
                     } else {
                         completion(.success(packet))
                     }
@@ -1722,6 +1791,7 @@ package final class SessionEngine {
                 writeAuthInheritedNoiseLevel.removeValue(forKey: id)
                 writeAuthEQRevocation.removeValue(forKey: id)
                 pairedConfirmReadIDs.removeValue(forKey: id)
+                incompleteFrameDeferredIDs.remove(id)
             }
         }
         // Invalidate inherited raw noise observation when a batch contains malformed/corrupt field
