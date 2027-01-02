@@ -2,6 +2,10 @@
 
 All notable changes to Muffle, newest first.
 
+## 0.4.1 (unreleased)
+
+- Muffle’s new app icon keeps the blue headphones and replaces the waveform with a pair of closed eyes.
+
 ## 0.4.0
 
 - The Bloody Upgrade Part II brings a new menu bar panel built in Blood and rendered with Metal. Your Crema themes, EQ controls and scenes carry over.
