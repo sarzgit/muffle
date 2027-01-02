@@ -167,7 +167,7 @@ private struct SceneEditor: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        let others = controller.library.scenes.filter { $0.id != scene.id }
+        let draftValid = controller.library.draftValidator(excluding: scene.id).validate(scene)
         let atLimit = !controller.library.canPin(excluding: scene.id)
         VStack(alignment: .leading, spacing: 16) {
             TextField("Scene name", text: $scene.name)
@@ -236,7 +236,7 @@ private struct SceneEditor: View {
             HStack {
                 if scene.mode == nil && scene.preset == nil && scene.dsee == nil {
                     Text("Choose a headphone setting.").font(.caption)
-                } else if !scene.name.isEmpty && !SceneLibrary.valid(others + [scene]) {
+                } else if !scene.name.isEmpty && !draftValid {
                     Text("Use a unique name up to 48 characters.").font(.caption)
                 }
                 Spacer()
@@ -249,7 +249,7 @@ private struct SceneEditor: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(!validation.canSave || !SceneLibrary.valid(others + [scene]) || controller.busy)
+                .disabled(!validation.canSave || !draftValid || controller.busy)
             }
         }
         .padding(20).frame(width: 420)

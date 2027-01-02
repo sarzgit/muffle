@@ -1210,3 +1210,65 @@ pub fn update_state(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
     }
 }
+
+/// Returns true only when the panel starts a sole 3D rotation tick in a clean steady state
+/// with a stable, non-external image handle and zero overlapping drags, menus, holds, or syncs.
+pub fn can_start_single_build_spin(state: AppState) -> bool {
+    let previous_image = state.head_image.raw
+    previous_image != 0u32
+        && !state.head_image.is_external()
+        && !state.head_dirty
+        && should_spin_3d(state)
+        && !state.head_dragging
+        && !state.host_sync_needed
+        && state.pending_actions.is_empty()
+        && !state.ql_pointer_holding
+        && state.ql_key_latched == 0u8
+        && state.ql_key_started_hold == 0u8
+        && state.header.quick_source == 0u8
+        && state.eq_dragging_band < 0
+        && state.ambient_drag_level < 0
+        && !state.show_all_scenes_menu
+        && !state.show_preset_picker
+        && !state.show_battery_details
+        && !blood_moon_animates(state)
+}
+
+/// Named observation bundle for `can_finish_single_build_spin` so call sites cannot transpose flags.
+@derive(Copy)
+pub struct SingleBuildSpinCheck {
+    pub previous_image: u32 = 0u32,
+    pub declaration_image: u32 = 0u32,
+    pub started_clean: bool = false,
+    pub spin_only: bool = false,
+    pub saw_new_draw: bool = false,
+    pub is_dragging: bool = true,
+    pub has_work: bool = false,
+    pub wants_frame_now: bool = false,
+    pub uploaded_3d: bool = false,
+    pub capture_reconciled: bool = false,
+    pub synced_changed: bool = false,
+    pub had_action: bool = false,
+}
+
+/// Returns true only when the runner already built a fresh declaration for the exact same
+/// nonzero non-external image handle during an isolated spin tick, allowing `run_interactive`
+/// to skip a redundant second invalidation while preserving `Runner.next` and all fallback paths.
+pub fn can_finish_single_build_spin(state: AppState, check: SingleBuildSpinCheck) -> bool {
+    check.previous_image != 0u32
+        && !state.head_image.is_external()
+        && check.declaration_image == check.previous_image
+        && check.previous_image == state.head_image.raw
+        && check.started_clean
+        && check.spin_only
+        && check.saw_new_draw
+        && !check.is_dragging
+        && check.has_work
+        && check.wants_frame_now
+        && check.uploaded_3d
+        && !check.capture_reconciled
+        && !check.synced_changed
+        && !check.had_action
+        && !state.host_sync_needed
+        && state.pending_actions.is_empty()
+}

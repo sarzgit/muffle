@@ -1693,3 +1693,202 @@ test "real ui.Scene 3D drag suppresses subthreshold Move jitter and emits full a
     assert s.pending_actions[0u64].arg0 == 0
     assert s.pending_actions[1u64].arg0 == 2
 }
+
+priv fn spin_guard_trial_state() -> AppState {
+    let s = make_sample_state("default", muffle_core.ui_state.THEME_CREMA)
+    s.head_image = ui.ImageId { raw: 3u32 }
+    s.header.panel_key_focused = 1u8
+    s.header.connection_state = 2u8
+    s.header.has_noise = 1u8
+    s.header.supported = 1u8
+    s.head_dirty = false
+    s.host_sync_needed = false
+    s
+}
+
+priv fn spin_guard_finish_bits(state: AppState, previous_image: u32, declaration_image: u32, bits: u64) -> bool {
+    can_finish_single_build_spin(
+        state,
+        SingleBuildSpinCheck {
+            previous_image: previous_image,
+            declaration_image: declaration_image,
+            started_clean: (bits & 1u64) == 0u64,
+            spin_only: (bits & 2u64) == 0u64,
+            saw_new_draw: (bits & 4u64) == 0u64,
+            is_dragging: (bits & 8u64) != 0u64,
+            has_work: (bits & 16u64) == 0u64,
+            wants_frame_now: (bits & 32u64) == 0u64,
+            uploaded_3d: (bits & 64u64) == 0u64,
+            capture_reconciled: (bits & 128u64) != 0u64,
+            synced_changed: (bits & 256u64) != 0u64,
+            had_action: (bits & 512u64) != 0u64,
+        },
+    )
+}
+
+test "single-build spin guard requires matching nonzero image, pending redraw, and isolated timer" {
+    let state = spin_guard_trial_state()
+    assert can_start_single_build_spin(state)
+    for bits in 0u64..1024u64 {
+        assert spin_guard_finish_bits(state, 3u32, 3u32, bits) == (bits == 0u64)
+        assert !spin_guard_finish_bits(state, 4u32, 4u32, bits)
+        assert !spin_guard_finish_bits(state, 3u32, 4u32, bits)
+    }
+    assert !spin_guard_finish_bits(state, 0u32, 0u32, 0u64)
+    state.head_image = ui.ImageId { raw: 2147483649u32 }
+    assert !spin_guard_finish_bits(state, 2147483649u32, 2147483649u32, 0u64)
+    state.head_image = ui.ImageId { raw: 3u32 }
+    state.host_sync_needed = true
+    assert !spin_guard_finish_bits(state, 3u32, 3u32, 0u64)
+    state.host_sync_needed = false
+    state.pending_actions.push(HostAction { kind: 1u8 })
+    assert !spin_guard_finish_bits(state, 3u32, 3u32, 0u64)
+}
+
+test "single-build spin falls back to full draw on state transition 0" {
+    let state = spin_guard_trial_state()
+    state.head_image = ui.ImageId.none()
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 1" {
+    let state = spin_guard_trial_state()
+    state.head_image = ui.ImageId { raw: 2147483649u32 }
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 2" {
+    let state = spin_guard_trial_state()
+    state.head_dirty = true
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 3" {
+    let state = spin_guard_trial_state()
+    state.panel_visible = false
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 4" {
+    let state = spin_guard_trial_state()
+    state.header.panel_key_focused = 0u8
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 5" {
+    let state = spin_guard_trial_state()
+    state.header.reduced_motion = 1u8
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 6" {
+    let state = spin_guard_trial_state()
+    state.header.locked = 1u8
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 7" {
+    let state = spin_guard_trial_state()
+    state.show_history = true
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 8" {
+    let state = spin_guard_trial_state()
+    state.header.connection_state = 0u8
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 9" {
+    let state = spin_guard_trial_state()
+    state.head_dragging = true
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 10" {
+    let state = spin_guard_trial_state()
+    state.host_sync_needed = true
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 11" {
+    let state = spin_guard_trial_state()
+    state.pending_actions.push(HostAction { kind: 1u8 })
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 12" {
+    let state = spin_guard_trial_state()
+    state.ql_pointer_holding = true
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 13" {
+    let state = spin_guard_trial_state()
+    state.ql_key_latched = 1u8
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 14" {
+    let state = spin_guard_trial_state()
+    state.ql_key_started_hold = 1u8
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 15" {
+    let state = spin_guard_trial_state()
+    state.header.quick_source = 1u8
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 16" {
+    let state = spin_guard_trial_state()
+    state.eq_dragging_band = 0
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 17" {
+    let state = spin_guard_trial_state()
+    state.ambient_drag_level = 1
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 18" {
+    let state = spin_guard_trial_state()
+    state.show_all_scenes_menu = true
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 19" {
+    let state = spin_guard_trial_state()
+    state.show_preset_picker = true
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 20" {
+    let state = spin_guard_trial_state()
+    state.show_battery_details = true
+    assert !can_start_single_build_spin(state)
+}
+
+test "single-build spin falls back to full draw on state transition 21" {
+    let state = spin_guard_trial_state()
+    state.header.theme_code = muffle_core.ui_state.THEME_BLOOD_MOON
+    assert !can_start_single_build_spin(state)
+}
+
+test "the real draw tree preserves accessibility across a rotation update" {
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let s = spin_guard_trial_state()
+    let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = w.step_outline_with(s, mut shell, outline, draw_panel)
+    let original = w.a11y_count()
+    assert original > 12u64
+    let cmds = ui.Cmds.new<Msg>()
+    update_state(mut s, Msg.Render3DFrame, mut cmds)
+    assert s.head_dirty && s.pending_actions.is_empty() && !s.host_sync_needed
+    let q = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
+    let _ = q.step_outline_with(s, mut shell, outline, draw_panel)
+    assert q.a11y_count() == original
+}

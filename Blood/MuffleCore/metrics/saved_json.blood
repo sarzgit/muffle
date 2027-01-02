@@ -1,0 +1,156 @@
+namespace muffle_core.metrics
+
+// Specialise only the layout emitted by the version 1 writers. A miss restarts the full
+// schema-first decoder on the original bytes. No destination is touched before the final delimiter.
+@inline
+fn take_literal(json: [u8], mut pos: u64, token: [u8]) -> bool {
+    if pos > json.len() || !std.bytes.starts_with(json[pos..], token) { return false }
+    pos += token.len()
+    true
+}
+
+// Keep the common path within i32 arithmetic, even for an untrusted digit run.
+// Larger integers (including the full range of historical bucket keys) use the general reader.
+fn small_uint(json: [u8], mut pos: u64) -> Option<i32> {
+    let start = pos
+    let value: i32 = 0
+    while pos < json.len() && json[pos] >= '0' && json[pos] <= '9' {
+        if pos - start == 9 { return .None }
+        value = value * 10 + (json[pos] - '0').to_i32()
+        pos += 1
+    }
+    if pos == start || (pos - start > 1 && json[start] == '0') { return .None }
+    .Some(value)
+}
+
+fn saved_number(json: [u8], mut pos: u64) -> Option<f64> {
+    let start = pos
+    let .Some(whole) = small_uint(json, mut pos) else { return .None }
+    if pos == json.len() || json[pos] != '.' { return .Some(whole.to_f64()) }
+    pos += 1
+    let fraction = pos
+    while pos < json.len() && json[pos] >= '0' && json[pos] <= '9' { pos += 1 }
+    if pos == fraction { return .None }
+    // Use the same decimal conversion as the general reader. Other number forms
+    // miss the following delimiter and fall back without changing the input.
+    let token = std.json.Cursor.new(json[start..pos])
+    let parsed = try token.as_f64()
+    let .Ok(value) = parsed else { return .None }
+    if !std.f64.is_finite(value) { return .None }
+    .Some(value)
+}
+
+fn saved_timestamp(json: [u8], mut pos: u64) -> Option<f64> {
+    if pos > json.len() || json.len() - pos < 22 || json[pos] != '"'
+        || json[pos+11] != 'T' || json[pos+20] != 'Z' || json[pos+21] != '"' {
+        return .None
+    }
+    let .Some(value) = parse_iso8601_ref(json[pos+1..pos+21]) else { return .None }
+    pos += 22
+    .Some(value)
+}
+
+fn saved_bucket(json: [u8], mut pos: u64) -> Option<CHourBucket> {
+    if !take_literal(json, mut pos, "{\"key\":{\"day\":") { return .None }
+    let .Some(day) = small_uint(json, mut pos) else { return .None }
+    if !take_literal(json, mut pos, ",\"hour\":") { return .None }
+    let .Some(hour) = small_uint(json, mut pos) else { return .None }
+    if !take_literal(json, mut pos, ",\"month\":") { return .None }
+    let .Some(month) = small_uint(json, mut pos) else { return .None }
+    if !take_literal(json, mut pos, ",\"utcOffsetSeconds\":") { return .None }
+    let negative = take_literal(json, mut pos, "-")
+    let .Some(offset) = small_uint(json, mut pos) else { return .None }
+    if negative && offset == 0 { return .None }
+    if !take_literal(json, mut pos, ",\"year\":") { return .None }
+    let .Some(year) = small_uint(json, mut pos) else { return .None }
+    if !take_literal(json, mut pos, "},\"seconds\":") { return .None }
+    let .Some(seconds) = saved_number(json, mut pos) else { return .None }
+    if !take_literal(json, mut pos, "}") { return .None }
+    .Some(CHourBucket {
+        year: year.to_i64(), month: month.to_i64(), day: day.to_i64(), hour: hour.to_i64(),
+        utc_offset: if negative { -offset.to_i64() } else { offset.to_i64() },
+        seconds: seconds,
+    })
+}
+
+fn saved_segment(json: [u8], mut pos: u64) -> Option<CDischargeSegment> {
+    if !take_literal(json, mut pos, "{") { return .None }
+    let has_check = take_literal(json, mut pos, "\"calibrationCheck\":{\"actualHoursToEndpoint\":")
+    let actual: f64 = 0.0
+    let high: i32 = 0
+    let low: i32 = 0
+    if has_check {
+        let .Some(hours) = saved_number(json, mut pos) else { return .None }
+        if !take_literal(json, mut pos, ",\"predictedHighHours\":") { return .None }
+        let .Some(hi) = small_uint(json, mut pos) else { return .None }
+        if !take_literal(json, mut pos, ",\"predictedLowHours\":") { return .None }
+        let .Some(lo) = small_uint(json, mut pos) else { return .None }
+        if !take_literal(json, mut pos, "},") { return .None }
+        actual = hours
+        high = hi
+        low = lo
+    }
+    if !take_literal(json, mut pos, "\"dropPercent\":") { return .None }
+    let .Some(drop) = small_uint(json, mut pos) else { return .None }
+    if !take_literal(json, mut pos, ",\"durationSeconds\":") { return .None }
+    let .Some(duration) = saved_number(json, mut pos) else { return .None }
+    if !take_literal(json, mut pos, ",\"recordedAt\":") { return .None }
+    let .Some(time) = saved_timestamp(json, mut pos) else { return .None }
+    if !take_literal(json, mut pos, "}") { return .None }
+    .Some(CDischargeSegment {
+        recorded_at_ref: time, duration_seconds: duration, drop_percent: drop,
+        has_check: if has_check { 1 } else { 0 },
+        pad0: 0, pad1: 0, pad2: 0,
+        check_low_hours: low, check_high_hours: high, check_actual_hours: actual,
+    })
+}
+
+// A large or malformed input should not force a full second file's worth of reservations.
+fn initial_row_capacity(json: [u8]) -> u64 {
+    let estimate = json.len() / 64
+    if estimate > 1024 { 1024 } else { estimate }
+}
+
+fn read_saved_history(json: [u8], mut out: [CHourBucket]) -> Option<JsonCodecResult> {
+    let pos = 0u64
+    if !take_literal(json, mut pos, "{\"buckets\":[") { return .None }
+    let rows: Vec<CHourBucket> = Vec.with_capacity(initial_row_capacity(json))
+    while pos < json.len() && json[pos] != ']' {
+        if rows.len() != 0 && !take_literal(json, mut pos, ",") { return .None }
+        let .Some(row) = saved_bucket(json, mut pos) else { return .None }
+        rows.push(row)
+    }
+    if !take_literal(json, mut pos, "],\"schemaVersion\":1}") || pos != json.len() { return .None }
+    .Some(publish_history(rows.view_of(), 1, mut out))
+}
+
+fn read_saved_battery(json: [u8], mut out: [CDischargeSegment]) -> Option<JsonCodecResult> {
+    let pos = 0u64
+    if !take_literal(json, mut pos, "{") { return .None }
+    let result = empty_json_result(JSON_OK)
+    result.found_version = 1
+    if take_literal(json, mut pos, "\"lastReading\":{\"charging\":") {
+        if take_literal(json, mut pos, "true") {
+            result.last_charging = 1
+        } else if !take_literal(json, mut pos, "false") {
+            return .None
+        }
+        if !take_literal(json, mut pos, ",\"percent\":") { return .None }
+        let .Some(percent) = small_uint(json, mut pos) else { return .None }
+        if !take_literal(json, mut pos, ",\"recordedAt\":") { return .None }
+        let .Some(time) = saved_timestamp(json, mut pos) else { return .None }
+        if !take_literal(json, mut pos, "},") { return .None }
+        result.has_last_reading = 1
+        result.last_percent = percent
+        result.last_recorded_ref = time
+    }
+    if !take_literal(json, mut pos, "\"schemaVersion\":1,\"segments\":[") { return .None }
+    let rows: Vec<CDischargeSegment> = Vec.with_capacity(initial_row_capacity(json))
+    while pos < json.len() && json[pos] != ']' {
+        if rows.len() != 0 && !take_literal(json, mut pos, ",") { return .None }
+        let .Some(row) = saved_segment(json, mut pos) else { return .None }
+        rows.push(row)
+    }
+    if !take_literal(json, mut pos, "]}") || pos != json.len() { return .None }
+    .Some(publish_battery(rows.view_of(), result, mut out))
+}

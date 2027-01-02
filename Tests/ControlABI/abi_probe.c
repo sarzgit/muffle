@@ -800,6 +800,102 @@ int main(int argc, char **argv) {
         assert(__blood_heap_bytes == ui_b0);
     }
 
+    // A short buffer or a mismatch at EOF must not expose earlier rows, even when some fit.
+    {
+        #define H_ROW "{\"key\":{\"day\":29,\"hour\":23,\"month\":2,\"utcOffsetSeconds\":-18000,\"year\":2024},\"seconds\":13.25}"
+        #define B_ROW "{\"dropPercent\":2,\"durationSeconds\":12.5,\"recordedAt\":\"2024-02-29T23:59:59Z\"}"
+        #define B_CAL "{\"calibrationCheck\":{\"actualHoursToEndpoint\":3.25,\"predictedHighHours\":5,\"predictedLowHours\":2},\"dropPercent\":1,\"durationSeconds\":20,\"recordedAt\":\"2024-02-29T23:59:58Z\"}"
+        #define READING "\"lastReading\":{\"charging\":true,\"percent\":26,\"recordedAt\":\"2001-01-01T00:00:00Z\"}"
+        const uint8_t history[] = "{\"buckets\":[" H_ROW "," H_ROW "],\"schemaVersion\":1}";
+        const uint8_t battery[] = "{" READING ",\"schemaVersion\":1,\"segments\":[" B_CAL "," B_ROW "]}";
+        const uint8_t future[] = "{\"buckets\":[" H_ROW ",{}],\"schemaVersion\":99}";
+        const uint8_t bad[] = "{\"schemaVersion\":1,\"segments\":[" B_ROW "," B_ROW "],\"segments\":[]}";
+        muffle_core_metrics_CHourBucket h[3];
+        muffle_core_metrics_CDischargeSegment b[3];
+        memset(h, GUARD_BYTE, sizeof(h));
+        memset(b, GUARD_BYTE, sizeof(b));
+        // Pass overlapping, aligned storage. Even an empty-looking prefix must trap at entry.
+        (void)muffle_metrics_decode_history_json((uint8_t *)h, sizeof(h), 1, h, 1);
+        assert(blood_last_trap_code() != 0);
+        assert(muffle_wire_version() == 1);
+        ASSERT_NO_TRAP();
+        (void)muffle_metrics_decode_battery_json((uint8_t *)b, sizeof(b), 1, b, 1);
+        assert(blood_last_trap_code() != 0);
+        assert(muffle_wire_version() == 1);
+        ASSERT_NO_TRAP();
+        for (size_t cap = 0; cap < 2; cap++) {
+            muffle_core_metrics_JsonCodecResult hr = muffle_metrics_decode_history_json(history, sizeof(history)-1, 1, h, cap);
+            ASSERT_NO_TRAP();
+            assert(hr.status == 3 && hr.count == 2 && hr.found_version == 1);
+            muffle_core_metrics_JsonCodecResult br = muffle_metrics_decode_battery_json(battery, sizeof(battery)-1, 1, b, cap);
+            ASSERT_NO_TRAP();
+            assert(br.status == 3 && br.count == 2 && br.found_version == 1 && br.has_last_reading == 1);
+            assert(br.last_percent == 26 && br.last_charging == 1 && br.last_recorded_ref == 0.0);
+            for (size_t i = 0; i < sizeof(h); i++) assert(((uint8_t *)h)[i] == GUARD_BYTE);
+            for (size_t i = 0; i < sizeof(b); i++) assert(((uint8_t *)b)[i] == GUARD_BYTE);
+        }
+        muffle_core_metrics_JsonCodecResult newer = muffle_metrics_decode_history_json(future, sizeof(future)-1, 1, h, 3);
+        ASSERT_NO_TRAP();
+        assert(newer.status == 1 && newer.found_version == 99);
+        muffle_core_metrics_JsonCodecResult duplicate = muffle_metrics_decode_battery_json(bad, sizeof(bad)-1, 1, b, 3);
+        ASSERT_NO_TRAP();
+        assert(duplicate.status == 2);
+        muffle_core_metrics_JsonCodecResult truncated = muffle_metrics_decode_history_json(history, sizeof(history)-2, 1, h, 3);
+        ASSERT_NO_TRAP();
+        assert(truncated.status == 2);
+        truncated = muffle_metrics_decode_battery_json(battery, sizeof(battery)-2, 1, b, 3);
+        ASSERT_NO_TRAP();
+        assert(truncated.status == 2);
+        // Small arrays can reuse existing storage. Force a fresh allocation for the OOM checks.
+        enum { row_count = 4096 };
+        uint8_t *many = malloc(256 + row_count * (sizeof(H_ROW) + sizeof(B_ROW)));
+        assert(many);
+        size_t bytes = 0;
+        #define APPEND_LITERAL(s) do { memcpy(many + bytes, (s), sizeof(s)-1); bytes += sizeof(s)-1; } while (0)
+        APPEND_LITERAL("{\"schemaVersion\":1,\"segments\":[");
+        for (size_t i = 0; i < row_count; i++) {
+            if (i) APPEND_LITERAL(",");
+            APPEND_LITERAL(B_ROW);
+        }
+        APPEND_LITERAL("]}");
+        fail_alloc = 1;
+        (void)muffle_metrics_decode_battery_json(many, bytes, 1, b, 3);
+        int battery_trap = blood_last_trap_code();
+        fail_alloc = 0;
+        assert(battery_trap != 0);
+        bytes = 0;
+        APPEND_LITERAL("{\"buckets\":[");
+        for (size_t i = 0; i < row_count; i++) {
+            if (i) APPEND_LITERAL(",");
+            APPEND_LITERAL(H_ROW);
+        }
+        APPEND_LITERAL("],\"schemaVersion\":1}");
+        #undef APPEND_LITERAL
+        fail_alloc = 1;
+        (void)muffle_metrics_decode_history_json(many, bytes, 1, h, 3);
+        int history_trap = blood_last_trap_code();
+        fail_alloc = 0;
+        assert(history_trap != 0);
+        free(many);
+        for (size_t i = 0; i < sizeof(h); i++) assert(((uint8_t *)h)[i] == GUARD_BYTE);
+        for (size_t i = 0; i < sizeof(b); i++) assert(((uint8_t *)b)[i] == GUARD_BYTE);
+
+        muffle_core_metrics_JsonCodecResult hr = muffle_metrics_decode_history_json(history, sizeof(history)-1, 1, h, 3);
+        ASSERT_NO_TRAP();
+        assert(hr.status == 0 && hr.count == 2 && h[1].seconds == 13.25 && h[0].utc_offset == -18000);
+        muffle_core_metrics_JsonCodecResult br = muffle_metrics_decode_battery_json(battery, sizeof(battery)-1, 1, b, 3);
+        ASSERT_NO_TRAP();
+        assert(br.status == 0 && br.count == 2 && br.has_last_reading == 1 && b[1].duration_seconds == 12.5);
+        assert(b[0].has_check == 1 && b[0].check_actual_hours == 3.25 && b[0].check_high_hours == 5);
+        assert(b[0].check_low_hours == 2 && b[1].has_check == 0);
+        for (size_t i = 2*sizeof(h[0]); i < sizeof(h); i++) assert(((uint8_t *)h)[i] == GUARD_BYTE);
+        for (size_t i = 2*sizeof(b[0]); i < sizeof(b); i++) assert(((uint8_t *)b)[i] == GUARD_BYTE);
+        #undef H_ROW
+        #undef B_ROW
+        #undef B_CAL
+        #undef READING
+    }
+
     // 10. Trap + recovery test: NULL slice pointer with non-zero len triggers Blood trap cleanly
     (void)muffle_wire_checksum(NULL, 4);
     assert(blood_last_trap_code() != 0);

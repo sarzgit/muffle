@@ -755,7 +755,9 @@ enum BloodMetricsBridge {
             readingChg = 0
             readingRef = 0
         }
-        let cInput = segments.map(toCSegmentForEvaluation)
+        // These states return before evaluation reads any discharge history. Keep the checked
+        // call for freshness and suppression, without converting an unused month of segments.
+        let cInput = enabled && !paused && connected ? segments.map(toCSegmentForEvaluation) : []
         return try? BloodRuntime.withNonNullBufferInput(cInput, default: zeroSegment) { inPtr, inLen in
             try BloodRuntime.call {
                 muffle_metrics_battery_evaluate(
@@ -794,6 +796,139 @@ enum BloodMetricsBridge {
 
     // MARK: - Stateless JSON Codecs (Runs Directly on StoreIO Utility Queue)
 
+    /// Recognise only the exact modern UTC form emitted by Muffle. Foundation remains authoritative
+    /// for historical calendars, fractions, offsets and all other spellings.
+    private static func wholeUTC(_ bytes: UnsafeBufferPointer<UInt8>) -> Date? {
+        guard bytes.count == 20, bytes[4] == 45, bytes[7] == 45, bytes[10] == 84,
+              bytes[13] == 58, bytes[16] == 58, bytes[19] == 90 else { return nil }
+        func pair(_ offset: Int) -> Int? {
+            let a = Int(bytes[offset]) - 48
+            let b = Int(bytes[offset + 1]) - 48
+            guard (0...9).contains(a), (0...9).contains(b) else { return nil }
+            return 10 * a + b
+        }
+        guard let century = pair(0), let year = pair(2), century * 100 + year >= 1970,
+              let month = pair(5), let day = pair(8), let hour = pair(11),
+              let minute = pair(14), minute < 60, let second = pair(17), second < 60,
+              let start = independentHourUTCStartEpoch(
+                year: century * 100 + year, month: month, day: day, hour: hour, utcOffsetSeconds: 0
+              ) else { return nil }
+        return Date(timeIntervalSinceReferenceDate: Double(start + Int64(minute * 60 + second) - appleRefEpochOffset))
+    }
+
+    /// A sufficient proof only for the writer's compact layout. On any other spelling or
+    /// disagreement, run the original independent decoder with its full tolerance and errors.
+    private struct SavedFields {
+        let bytes: UnsafeBufferPointer<UInt8>
+        var cursor = 0
+
+        @inline(__always)
+        mutating func take(_ text: StaticString) -> Bool {
+            let length = text.utf8CodeUnitCount
+            guard length <= bytes.count - cursor, let base = bytes.baseAddress,
+                  text.withUTF8Buffer({ token in
+                      guard let start = token.baseAddress else { return false }
+                      return memcmp(base + cursor, start, length) == 0
+                  }) else { return false }
+            cursor += length
+            return true
+        }
+
+        mutating func integer() -> Int? {
+            let start = cursor
+            var number = 0
+            while cursor < bytes.count, (48...57).contains(bytes[cursor]) {
+                guard cursor - start < 9 else { return nil }
+                number = number * 10 + Int(bytes[cursor]) - 48
+                cursor += 1
+            }
+            guard cursor > start, cursor == start + 1 || bytes[start] != 48 else { return nil }
+            return number
+        }
+
+        mutating func decimal(_ expected: Double) -> Bool {
+            let start = cursor
+            guard let whole = integer(), expected.isFinite else { return false }
+            guard take(".") else { return Double(whole) == expected }
+            let firstDigit = cursor
+            // A decimal with hundreds of leading zeros can underflow to zero in Double.init
+            // while JSONDecoder throws. Leave every long spelling to the original verifier.
+            while cursor < bytes.count, (48...57).contains(bytes[cursor]) {
+                guard cursor - firstDigit < 17 else { return false }
+                cursor += 1
+            }
+            guard cursor > firstDigit else { return false }
+            return Double(String(decoding: bytes[start..<cursor], as: UTF8.self)) == expected
+        }
+
+        mutating func timestamp(_ expected: Date, writing: Bool) -> Bool {
+            guard 20 <= bytes.count - cursor,
+                  let date = wholeUTC(UnsafeBufferPointer(rebasing: bytes[cursor..<(cursor + 20)])) else { return false }
+            cursor += 20
+            // Muffle's encoder floors whole seconds. Never round a value returned by the reader.
+            let reference = expected.timeIntervalSinceReferenceDate
+            return date.timeIntervalSinceReferenceDate == (writing ? reference.rounded(.down) : reference)
+        }
+
+        mutating func history(_ file: HistoryStoreFile) -> Bool {
+            guard take(#"{"buckets":["#) else { return false }
+            for (index, bucket) in file.buckets.enumerated() {
+                let key = bucket.key
+                guard index == 0 || take(","),
+                      take(#"{"key":{"day":"#), integer() == key.day,
+                      take(#","hour":"#), integer() == key.hour,
+                      take(#","month":"#), integer() == key.month,
+                      take(#","utcOffsetSeconds":"#) else { return false }
+                let negative = take("-")
+                guard let offset = integer(), (!negative || offset != 0),
+                      (negative ? -offset : offset) == key.utcOffsetSeconds,
+                      take(#","year":"#), integer() == key.year,
+                      take(#"},"seconds":"#), decimal(bucket.seconds), take("}") else { return false }
+            }
+            return take(#"],"schemaVersion":"#) && integer() == file.schemaVersion && take("}") && cursor == bytes.count
+        }
+
+        mutating func battery(_ file: BatteryStoreFile, writing: Bool) -> Bool {
+            guard take("{") else { return false }
+            if let last = file.lastReading {
+                guard take(#""lastReading":{"charging":"#), take(last.charging ? "true" : "false"),
+                      take(#","percent":"#), integer() == last.percent,
+                      take(#","recordedAt":""#), timestamp(last.recordedAt, writing: writing),
+                      take(#""},"#) else { return false }
+            }
+            guard take(#""schemaVersion":"#), integer() == file.schemaVersion,
+                  take(#","segments":["#) else { return false }
+            for (index, row) in file.segments.enumerated() {
+                guard index == 0 || take(","), take("{") else { return false }
+                if let check = row.calibrationCheck {
+                    guard take(#""calibrationCheck":{"actualHoursToEndpoint":"#), decimal(check.actualHoursToEndpoint),
+                          take(#","predictedHighHours":"#), integer() == check.predictedHighHours,
+                          take(#","predictedLowHours":"#), integer() == check.predictedLowHours,
+                          take("},") else { return false }
+                }
+                guard take(#""dropPercent":"#), integer() == row.dropPercent,
+                      take(#","durationSeconds":"#), decimal(row.durationSeconds),
+                      take(#","recordedAt":""#), timestamp(row.recordedAt, writing: writing),
+                      take(#""}"#) else { return false }
+            }
+            return take("]}") && cursor == bytes.count
+        }
+    }
+
+    private static func matchesHistory(_ data: Data, _ file: HistoryStoreFile) -> Bool {
+        data.withUnsafeBytes { raw in
+            var fields = SavedFields(bytes: raw.bindMemory(to: UInt8.self))
+            return fields.history(file)
+        }
+    }
+
+    private static func matchesBattery(_ data: Data, _ file: BatteryStoreFile, writing: Bool) -> Bool {
+        data.withUnsafeBytes { raw in
+            var fields = SavedFields(bytes: raw.bindMemory(to: UInt8.self))
+            return fields.battery(file, writing: writing)
+        }
+    }
+
     /// Independent Swift ISO-8601 decoder supporting standard and fractional-second timestamps (matching
     /// `json_codec.blood`'s `parse_iso8601_ref`) used to verify Blood decoder output before establishing trust (A-S3-31).
     private static func makeIndependentJSONDecoder() -> JSONDecoder {
@@ -801,6 +936,7 @@ enum BloodMetricsBridge {
         decoder.dateDecodingStrategy = .custom { dec in
             let container = try dec.singleValueContainer()
             let raw = try container.decode(String.self)
+            if let date = raw.utf8.withContiguousStorageIfAvailable({ wholeUTC($0) }) ?? nil { return date }
             let normalized = raw.uppercased()
             let fWhole = ISO8601DateFormatter()
             fWhole.formatOptions = [.withInternetDateTime]
@@ -881,6 +1017,7 @@ enum BloodMetricsBridge {
     /// Independent Swift verification of Blood-decoded history JSON against source bytes so a faulty
     /// empty/unwritten Blood decode can never establish trusted load state or erase records (A-S3-31).
     private static func validateDecodedHistoryJSON(_ data: Data, decoded: HistoryStoreFile, label: String) throws {
+        if matchesHistory(data, decoded) { return }
         let expected: HistoryStoreFile
         do {
             expected = try makeIndependentJSONDecoder().decode(HistoryStoreFile.self, from: data)
@@ -952,6 +1089,7 @@ enum BloodMetricsBridge {
     /// Independent Swift schema and semantic verification of Blood-encoded history JSON before authorizing
     /// destructive file replacement (A-S3-25). Rejections throw retryable `.writeFailed`.
     static func validateEncodedHistoryJSON(_ data: Data, expected: HistoryStoreFile, label: String) throws {
+        if matchesHistory(data, expected) { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let decoded: HistoryStoreFile
@@ -1038,6 +1176,7 @@ enum BloodMetricsBridge {
     /// Independent Swift verification of Blood-decoded battery JSON against source bytes so a faulty
     /// empty/unwritten Blood decode can never establish trusted load state or erase records (A-S3-31).
     private static func validateDecodedBatteryJSON(_ data: Data, decoded: BatteryStoreFile, label: String) throws {
+        if matchesBattery(data, decoded, writing: false) { return }
         let expected: BatteryStoreFile
         do {
             expected = try makeIndependentJSONDecoder().decode(BatteryStoreFile.self, from: data)
@@ -1157,6 +1296,7 @@ enum BloodMetricsBridge {
     /// Independent Swift schema and semantic verification of Blood-encoded battery JSON before authorizing
     /// destructive file replacement (A-S3-25). Rejections throw retryable `.writeFailed`.
     static func validateEncodedBatteryJSON(_ data: Data, expected: BatteryStoreFile, label: String) throws {
+        if matchesBattery(data, expected, writing: true) { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let decoded: BatteryStoreFile

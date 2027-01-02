@@ -294,6 +294,12 @@ fn run_interactive(demo_mode: bool, variant: str) -> u8 needs { std.sys.Env, std
     let title = if demo_mode { "Muffle · Blood UI Demo" } else { "Muffle" }
     let dock_hidden = false
     loop {
+        let previous_image = 0u32
+        let started_clean = false
+        let message_seen = false
+        let spin_only = false
+        let declaration_image = 0u32
+        let saw_new_draw = false
         let keep = r.next(
             mut state,
             { s, mut sh =>
@@ -327,20 +333,38 @@ fn run_interactive(demo_mode: bool, variant: str) -> u8 needs { std.sys.Env, std
                 }
             },
             { _id, s, mut v =>
+                declaration_image = s.head_image.raw
+                saw_new_draw = s.head_dirty
                 muffle_uikit.draw_panel(s, mut v)
             },
             { mut s, move msg, mut cmds =>
+                if msg is muffle_uikit.Msg.Render3DFrame {
+                    spin_only = !message_seen
+                    if spin_only {
+                        previous_image = s.head_image.raw
+                        started_clean = muffle_uikit.can_start_single_build_spin(s)
+                    }
+                } else {
+                    spin_only = false
+                }
+                message_seen = true
                 muffle_uikit.update_state(mut s, move msg, mut cmds)
             },
         )
         // Reconcile all active drag and focus captures (Quick Listen, Ambient, EQ, and 3D hero)
         // before flushing actions so silent capture loss in pkg/ui never leaves abandoned previews,
         // stuck 3D drag timers, or stranded Quick Listen holds (A-S5-40, A-S5-41, A-S5-47, A-S5-48).
+        let scene_dragging = true
+        let scene_has_work = false
+        let scene_wants_frame = false
         let capture_reconciled = false
         if r.find_slot(muffle_uikit.WinId.Main) is .Some(slot_ix) {
             let leased_slot = r.take_slot(slot_ix)
             if move leased_slot is .Some(lw) {
                 capture_reconciled = muffle_uikit.reconcile_active_captures(mut state, lw.session.scene)
+                scene_dragging = lw.session.scene.is_dragging()
+                scene_has_work = lw.session.has_work()
+                scene_wants_frame = lw.session.scene.wants_frame_now()
                 r.restore_slot(slot_ix, move lw)
             }
         }
@@ -369,8 +393,26 @@ fn run_interactive(demo_mode: bool, variant: str) -> u8 needs { std.sys.Env, std
                 uploaded_3d = upload_3d_if_dirty(mut state, mut win, dt)
             }
         }
-        // Explicitly invalidate whenever host state synced, a fresh 3D frame uploaded, or capture reconciled (N-S5-04, A-S5-04, A-S5-40, A-S5-47, A-S5-48).
-        if synced_changed || uploaded_3d || capture_reconciled {
+        // The isolated spin timer already staged a fresh declaration for this exact image ID.
+        // Keep full invalidation for all state changes, ID changes, drags, host syncs, and captures.
+        let use_pending = muffle_uikit.can_finish_single_build_spin(
+            state,
+            muffle_uikit.SingleBuildSpinCheck {
+                previous_image: previous_image,
+                declaration_image: declaration_image,
+                started_clean: started_clean,
+                spin_only: spin_only,
+                saw_new_draw: saw_new_draw,
+                is_dragging: scene_dragging,
+                has_work: scene_has_work,
+                wants_frame_now: scene_wants_frame,
+                uploaded_3d: uploaded_3d,
+                capture_reconciled: capture_reconciled,
+                synced_changed: synced_changed,
+                had_action: had_action,
+            },
+        )
+        if synced_changed || (uploaded_3d && !use_pending) || capture_reconciled {
             r.invalidate(muffle_uikit.WinId.Main)
         }
         if !keep || state.quit_requested { break }

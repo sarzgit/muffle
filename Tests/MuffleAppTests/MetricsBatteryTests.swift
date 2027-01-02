@@ -1,3 +1,5 @@
+import BloodBridge
+import BloodMuffle
 import Foundation
 import MuffleWire
 import Testing
@@ -6,6 +8,43 @@ import Testing
 @MainActor
 @Suite("Battery discharge learning and calibration gate")
 struct MetricsBatteryTests {
+    @Test("Suppression keeps the same full forecast and restoring the connection uses every discharge group")
+    func forecastInputs() throws {
+        let now = Date(timeIntervalSinceReferenceDate: 800_000_000)
+        let reading = BatteryReadingRecord(percent: 80, charging: false, recordedAt: now)
+        let history = (1...5).map { step in
+            DischargeSegment(recordedAt: now.addingTimeInterval(Double(step - 5) * 3600),
+                             durationSeconds: 3600, dropPercent: 10,
+                             calibrationCheck: .init(predictedLowHours: 6, predictedHighHours: 8, actualHoursToEndpoint: 7))
+        }
+        let full = history.map(BloodMetricsBridge.toCSegmentForEvaluation)
+        var config = try #require(BloodMetricsBridge.toCEvalConfigStrict(.default, hasPendingCheck: false))
+        for enabled in [false, true] {
+            for paused in [true, false] {
+                for connected in [false, true] {
+                    let expected = try full.withUnsafeBufferPointer { rows in
+                        try BloodRuntime.call {
+                            muffle_metrics_battery_evaluate(
+                                rows.baseAddress!, rows.count, now.timeIntervalSinceReferenceDate,
+                                enabled ? 1 : 0, paused ? 1 : 0, connected ? 1 : 0,
+                                1, 80, 0, now.timeIntervalSinceReferenceDate, 1, 0, &config
+                            )
+                        }
+                    }
+                    let actual = try #require(BloodMetricsBridge.evaluateBattery(
+                        segments: history, now: now, enabled: enabled, paused: paused, connected: connected,
+                        lastReading: reading, liveAgeSeconds: 0, config: .default, hasPendingCheck: false
+                    ))
+                    #expect(withUnsafeBytes(of: actual) { Data($0) } == withUnsafeBytes(of: expected) { Data($0) })
+                    if enabled && !paused && connected {
+                        #expect(actual.is_calibrated == 1)
+                        #expect(actual.completed_groups > 0)
+                    }
+                }
+            }
+        }
+    }
+
     @Test("Invalid saved battery readings are dropped without losing usable discharge data",
           arguments: [-1, 0, 100, 101])
     func persistedBatteryPercent(percent: Int) {
