@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Metal
 import SceneKit
 import simd
 import SwiftUI
@@ -1037,12 +1038,86 @@ private final class HeadphoneMeshLibrary {
 
 // MARK: - Offscreen 3D Renderer for Variant B (Native Blood pkg/ui Metal Crema)
 
+@MainActor
+private final class DirectMetalFrameSurface {
+    private let queue: any MTLCommandQueue
+    private let output: any MTLTexture
+    private let pass = MTLRenderPassDescriptor()
+    let width: Int
+    let height: Int
+
+    init?(for renderer: SCNRenderer, width: Int, height: Int) {
+        guard width > 0, height > 0,
+              let device = renderer.device,
+              device.hasUnifiedMemory,
+              let queue = renderer.commandQueue ?? device.makeCommandQueue(),
+              queue.device.registryID == device.registryID,
+              device.supportsTextureSampleCount(2) else { return nil }
+        self.queue = queue
+        self.width = width
+        self.height = height
+        func makeTexture(_ format: MTLPixelFormat, multisampled: Bool) -> (any MTLTexture)? {
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: format, width: width, height: height, mipmapped: false
+            )
+            desc.storageMode = multisampled ? .private : .shared
+            desc.textureType = multisampled ? .type2DMultisample : .type2D
+            desc.sampleCount = multisampled ? 2 : 1
+            desc.usage = multisampled ? .renderTarget : [.renderTarget, .shaderRead]
+            return device.makeTexture(descriptor: desc)
+        }
+        guard let out = makeTexture(.rgba8Unorm_srgb, multisampled: false),
+              let msaa = makeTexture(.rgba8Unorm_srgb, multisampled: true),
+              let depth = makeTexture(.depth32Float, multisampled: true),
+              let color = pass.colorAttachments[0] else { return nil }
+        output = out
+        color.texture = msaa
+        color.resolveTexture = out
+        color.loadAction = .clear
+        color.clearColor = MTLClearColorMake(0, 0, 0, 0)
+        color.storeAction = .multisampleResolve
+        pass.depthAttachment.texture = depth
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.clearDepth = 1
+        pass.depthAttachment.storeAction = .dontCare
+    }
+
+    func matches(width: Int, height: Int) -> Bool {
+        self.width == width && self.height == height
+    }
+
+    func draw(
+        _ renderer: SCNRenderer,
+        at time: Double,
+        into dst: UnsafeMutablePointer<UInt8>,
+        width: Int,
+        height: Int,
+        length: Int
+    ) -> Bool {
+        guard width == self.width, height == self.height, length >= width * height * 4,
+              let cb = queue.makeCommandBuffer() else { return false }
+        SCNTransaction.flush()
+        renderer.render(
+            atTime: time,
+            viewport: CGRect(x: 0, y: 0, width: width, height: height),
+            commandBuffer: cb,
+            passDescriptor: pass
+        )
+        cb.commit()
+        cb.waitUntilCompleted()
+        guard cb.status == .completed, cb.error == nil else { return false }
+        output.getBytes(dst, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+        return true
+    }
+}
+
 /// Reuses `HeadphoneMeshLibrary`, `StudioLightingCache`, and `SpinDriver` to render straight-alpha
 /// sRGB RGBA8 frames directly into Blood's pixel buffer for `ui.Window.upload_image`/`replace_image`.
 @MainActor
 package final class OffscreenHeadphoneRenderer {
     private static let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)
     private let renderer: SCNRenderer
+    private var directSurface: DirectMetalFrameSurface?
     private let scene = SCNScene()
     private let rig = SCNNode()
     private let rimLightNode = SCNNode()
@@ -1053,6 +1128,11 @@ package final class OffscreenHeadphoneRenderer {
     private var bloodMoon = false
     private var modelNode: SCNNode?
     private var renderTime: TimeInterval = 0
+    package var preferDirectMetalForTesting = true
+    package var forceDirectCreationFailureForTesting = false
+    package var forceDirectDrawFailureForTesting = false
+    package private(set) var lastRenderUsedDirectMetalForTesting = false
+    package private(set) var directSurfaceCreationCountForTesting = 0
 
     package init() {
         renderer = SCNRenderer(device: MTLCreateSystemDefaultDevice(), options: nil)
@@ -1176,39 +1256,98 @@ package final class OffscreenHeadphoneRenderer {
                 renderTime += min(dt, 1.0)
                 driver.renderer(renderer, updateAtTime: renderTime)
             }
-            let image = renderer.snapshot(
-                atTime: renderTime,
-                with: CGSize(width: width, height: height),
-                antialiasingMode: .multisampling2X
-            )
-            guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-                  let cs = Self.srgbSpace,
-                  let ctx = CGContext(
-                      data: dst,
-                      width: width,
-                      height: height,
-                      bitsPerComponent: 8,
-                      bytesPerRow: width * 4,
-                      space: cs,
-                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                  )
-            else { return false }
-
-            ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
-            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
-
-            // Un-premultiply into straight-alpha sRGB RGBA8 expected by Blood ui.Window.upload_image.
-            var i = 0
-            while i < needed {
-                let a = Int(dst[i + 3])
-                if a > 0 && a < 255 {
-                    dst[i] = UInt8(min(255, (Int(dst[i]) * 255 + a / 2) / a))
-                    dst[i + 1] = UInt8(min(255, (Int(dst[i + 1]) * 255 + a / 2) / a))
-                    dst[i + 2] = UInt8(min(255, (Int(dst[i + 2]) * 255 + a / 2) / a))
+            var renderedDirect = false
+            if preferDirectMetalForTesting {
+                if let surface = directSurface, !surface.matches(width: width, height: height) {
+                    directSurface = nil
                 }
-                i += 4
+                if directSurface == nil && !forceDirectCreationFailureForTesting {
+                    if let created = DirectMetalFrameSurface(for: renderer, width: width, height: height) {
+                        directSurface = created
+                        directSurfaceCreationCountForTesting += 1
+                    }
+                }
+                if !forceDirectDrawFailureForTesting,
+                   let surface = directSurface,
+                   surface.draw(
+                       renderer,
+                       at: renderTime,
+                       into: dst,
+                       width: width,
+                       height: height,
+                       length: byteCount
+                   ) {
+                    renderedDirect = true
+                } else if directSurface != nil {
+                    // Drop a failed surface so a broken GPU resource is not reused on the next tick.
+                    directSurface = nil
+                }
             }
+            lastRenderUsedDirectMetalForTesting = renderedDirect
+            if !renderedDirect {
+                guard renderSnapshotPremultiplied(width: width, height: height, into: dst) else { return false }
+            }
+            Self.unpremultiplyStraightRGBA(dst, byteCount: needed)
             return true
+        }
+    }
+
+    /// Renders the stock `SCNRenderer.snapshot` + `CGContext` baseline at the current `renderTime`
+    /// without advancing `driver`, used to verify same-scene sRGB parity against direct Metal.
+    package func renderSnapshotBaselineForTesting(
+        width: Int,
+        height: Int,
+        into dst: UnsafeMutablePointer<UInt8>,
+        byteCount: Int
+    ) -> Bool {
+        let needed = width * height * 4
+        guard width > 0, height > 0, byteCount >= needed else { return false }
+        return autoreleasepool {
+            guard renderSnapshotPremultiplied(width: width, height: height, into: dst) else { return false }
+            Self.unpremultiplyStraightRGBA(dst, byteCount: needed)
+            return true
+        }
+    }
+
+    private func renderSnapshotPremultiplied(
+        width: Int,
+        height: Int,
+        into dst: UnsafeMutablePointer<UInt8>
+    ) -> Bool {
+        let image = renderer.snapshot(
+            atTime: renderTime,
+            with: CGSize(width: width, height: height),
+            antialiasingMode: .multisampling2X
+        )
+        guard let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              let cs = Self.srgbSpace,
+              let ctx = CGContext(
+                  data: dst,
+                  width: width,
+                  height: height,
+                  bitsPerComponent: 8,
+                  bytesPerRow: width * 4,
+                  space: cs,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              )
+        else { return false }
+
+        ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return true
+    }
+
+    private static func unpremultiplyStraightRGBA(_ dst: UnsafeMutablePointer<UInt8>, byteCount needed: Int) {
+        // Un-premultiply into straight-alpha sRGB RGBA8 expected by Blood ui.Window.upload_image.
+        var i = 0
+        while i < needed {
+            let a = Int(dst[i + 3])
+            if a > 0 && a < 255 {
+                dst[i] = UInt8(min(255, (Int(dst[i]) * 255 + a / 2) / a))
+                dst[i + 1] = UInt8(min(255, (Int(dst[i + 1]) * 255 + a / 2) / a))
+                dst[i + 2] = UInt8(min(255, (Int(dst[i + 2]) * 255 + a / 2) / a))
+            }
+            i += 4
         }
     }
 }

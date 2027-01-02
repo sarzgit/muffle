@@ -242,3 +242,88 @@ test "stateless_json_codecs_round_trip_duplicates_and_schema_protection" {
     let dup_idx = std.bytes.of_str("{\"schemaVersion\":1,\"nextAliasNumber\":1,\"nextAliasNumber\":2,\"devices\":[]}")
     assert decode_index_json(dup_idx.view_of(), 1, mut irecs_out[0..2], mut istr_out[0..64]).status == JSON_ERR_CORRUPT
 }
+
+test "saved_reader_is_transactional_and_defers_other_spellings_to_schema_first_decoder" {
+    let mark = CHourBucket { year: 1, month: 1, day: 1, hour: 0, utc_offset: 0, seconds: 1.0 }
+    let out: [CHourBucket; 2] = [mark; 2]
+    let json = std.bytes.of_str("{\"buckets\":[{\"key\":{\"day\":31,\"hour\":23,\"month\":12,\"utcOffsetSeconds\":-12600,\"year\":2026},\"seconds\":12.75}],\"schemaVersion\":1}")
+    let data = json.view_of()
+    for length in 0u64..data.len() {
+        assert read_saved_history(data[0..length], mut out[0..2]) is .None
+        assert out[0].year == 1 && out[1].year == 1
+    }
+    let complete = read_saved_history(data, mut out[0..2])
+    assert complete is .Some(_)
+    assert out[0].year == 2026 && out[0].utc_offset == -12600 && out[0].seconds == 12.75
+    assert out[1].year == 1
+    let other = std.bytes.of_str("{\"buckets\":[{\"key\":{\"day\":1,\"hour\":0,\"month\":1,\"utcOffsetSeconds\":0,\"year\":2024},\"seconds\":1e-7}],\"schemaVersion\":1}")
+    assert read_saved_history(other.view_of(), mut out[0..2]) is .None
+    assert out[0].year == 2026
+    let decoded = decode_history_json(other.view_of(), 1, mut out[0..2])
+    assert decoded.status == JSON_OK && decoded.count == 1 && out[0].seconds == 0.0000001
+}
+
+test "compact history integer boundaries preserve legacy keys and the caller's schema" {
+    let mark = CHourBucket { year: 1, month: 1, day: 1, hour: 0, utc_offset: 0, seconds: 1.0 }
+    let out: [CHourBucket; 1] = [mark]
+    let empty = std.bytes.of_str("{\"buckets\":[],\"schemaVersion\":1}")
+    assert read_saved_history(empty.view_of(), mut out[0..1]) is .Some(_)
+    assert decode_history_json(empty.view_of(), 0, mut out[0..1]).status == JSON_ERR_UNSUPPORTED_SCHEMA
+    let nine = std.bytes.of_str("{\"buckets\":[{\"key\":{\"day\":1,\"hour\":1,\"month\":1,\"utcOffsetSeconds\":0,\"year\":999999999},\"seconds\":1}],\"schemaVersion\":1}")
+    assert read_saved_history(nine.view_of(), mut out[0..1]) is .Some(_)
+    assert out[0].year == 999999999
+    let ten = std.bytes.of_str("{\"buckets\":[{\"key\":{\"day\":1,\"hour\":1,\"month\":1,\"utcOffsetSeconds\":0,\"year\":1000000000},\"seconds\":1}],\"schemaVersion\":1}")
+    assert read_saved_history(ten.view_of(), mut out[0..1]) is .None
+    assert out[0].year == 999999999
+    assert decode_history_json(ten.view_of(), 1, mut out[0..1]).status == JSON_OK
+    assert out[0].year == 1000000000
+    let minus_zero = std.bytes.of_str("{\"buckets\":[{\"key\":{\"day\":1,\"hour\":1,\"month\":1,\"utcOffsetSeconds\":-0,\"year\":2024},\"seconds\":1}],\"schemaVersion\":1}")
+    assert read_saved_history(minus_zero.view_of(), mut out[0..1]) is .None
+    assert decode_history_json(minus_zero.view_of(), 1, mut out[0..1]).status == JSON_OK
+    assert out[0].utc_offset == 0
+}
+
+test "compact battery accepts the emitted variants only and publishes no truncated prefix" {
+    let mark = test_make_seg(0.0, 0, 0.0)
+    let out: [CDischargeSegment; 2] = [mark; 2]
+    let input = std.bytes.of_str("{\"lastReading\":{\"charging\":false,\"percent\":80,\"recordedAt\":\"2001-01-01T00:00:00Z\"},\"schemaVersion\":1,\"segments\":[{\"calibrationCheck\":{\"actualHoursToEndpoint\":3.25,\"predictedHighHours\":5,\"predictedLowHours\":2},\"dropPercent\":1,\"durationSeconds\":1.5,\"recordedAt\":\"2024-02-29T00:00:00Z\"},{\"dropPercent\":2,\"durationSeconds\":12,\"recordedAt\":\"2024-02-29T01:00:00Z\"}]}")
+    let bytes = input.view_of()
+    for n in 0u64..bytes.len() {
+        assert read_saved_battery(bytes[0..n], mut out[0..2]) is .None
+        assert out[0].duration_seconds == mark.duration_seconds && out[1].duration_seconds == mark.duration_seconds
+    }
+    let read = read_saved_battery(bytes, mut out[0..2])
+    assert read is .Some(_)
+    if read is .Some(r) {
+        assert r.status == JSON_OK && r.count == 2 && r.has_last_reading == 1 && r.last_charging == 0
+        assert r.last_percent == 80 && r.last_recorded_ref == 0.0
+    }
+    assert out[0].check_actual_hours == 3.25 && out[0].check_low_hours == 2 && out[0].check_high_hours == 5
+    assert out[0].has_check == 1 && out[1].has_check == 0 && out[1].duration_seconds == 12.0
+    let charging = std.bytes.of_str("{\"lastReading\":{\"charging\":true,\"percent\":70,\"recordedAt\":\"2026-01-01T00:00:00Z\"},\"schemaVersion\":1,\"segments\":[]}")
+    let charged = read_saved_battery(charging.view_of(), mut out[0..2])
+    assert charged is .Some(_)
+    if charged is .Some(r) { assert r.last_charging == 1 && r.last_percent == 70 && r.count == 0 }
+    let absent = std.bytes.of_str("{\"schemaVersion\":1,\"segments\":[]}")
+    assert read_saved_battery(absent.view_of(), mut out[0..2]) is .Some(_)
+    assert decode_battery_json(absent.view_of(), 0, mut out[0..2]).status == JSON_ERR_UNSUPPORTED_SCHEMA
+    let future = std.bytes.of_str("{\"schemaVersion\":2,\"segments\":[]}")
+    assert read_saved_battery(future.view_of(), mut out[0..2]) is .None
+    assert decode_battery_json(future.view_of(), 1, mut out[0..2]).status == JSON_ERR_UNSUPPORTED_SCHEMA
+}
+
+test "nullable battery, exponent and noncanonical dates defer to the general reader" {
+    let out: [CDischargeSegment; 1] = [test_make_seg(0.0, 0, 0.0)]
+    let variants = [
+        "{\"lastReading\":null,\"schemaVersion\":1,\"segments\":[]}",
+        "{\"schemaVersion\":1,\"segments\":[{\"calibrationCheck\":null,\"dropPercent\":1,\"durationSeconds\":2,\"recordedAt\":\"2024-02-29T00:00:00Z\"}]}",
+        "{\"schemaVersion\":1,\"segments\":[{\"dropPercent\":1,\"durationSeconds\":1e-7,\"recordedAt\":\"2024-02-29T00:00:00Z\"}]}",
+        "{\"schemaVersion\":1,\"segments\":[{\"dropPercent\":1,\"durationSeconds\":2,\"recordedAt\":\"2024-02-29T00:00:00.5Z\"}]}",
+        "{\"schemaVersion\":1,\"segments\":[{\"dropPercent\":1,\"durationSeconds\":2,\"recordedAt\":\"2024-02-29T05:30:00+05:30\"}]}",
+    ]
+    for i in 0..variants.len() {
+        let data = std.bytes.of_str(variants[i])
+        assert read_saved_battery(data.view_of(), mut out[0..1]) is .None
+        assert decode_battery_json(data.view_of(), 1, mut out[0..1]).status == JSON_OK
+    }
+}

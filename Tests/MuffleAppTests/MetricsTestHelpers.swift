@@ -50,6 +50,7 @@ final class FakeCoreAudioBackend: CoreAudioSystemBackend, @unchecked Sendable {
     private var _supportStatus: HistorySupportStatus = .supported
     private var _devices: [CoreAudioDeviceInfo] = []
     private var _processes: [CoreAudioProcessOutputInfo] = []
+    private var _processInfoQueries: [AudioObjectID] = []
     private var nextTokenID: UInt64 = 1
     private var listeners: [CoreAudioListenerToken: ListenerEntry] = [:]
     private var failure: AudioObjectPropertySelector?
@@ -102,8 +103,19 @@ final class FakeCoreAudioBackend: CoreAudioSystemBackend, @unchecked Sendable {
         lock.withLock { _processes.map(\.id) }
     }
 
+    var processInfoQueries: [AudioObjectID] {
+        lock.withLock { _processInfoQueries }
+    }
+
+    func resetProcessInfoQueries() {
+        lock.withLock { _processInfoQueries.removeAll() }
+    }
+
     func processOutputInfo(for processID: AudioObjectID) -> CoreAudioProcessOutputInfo? {
-        lock.withLock { _processes.first { $0.id == processID } }
+        lock.withLock {
+            _processInfoQueries.append(processID)
+            return _processes.first { $0.id == processID }
+        }
     }
 
     func addListener(

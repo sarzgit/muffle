@@ -184,7 +184,7 @@ fn draw_dome_header(s: AppState, pal: muffle_core.ui_state.CPanelPalette, mut v:
                         v.row("batt-pill", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
                             v.on_click(Msg.ToggleBatteryDetails)
                             v.describe_label("Battery ${s.header.battery_percent} percent")
-                            v.canvas_static("batt-ic", ui.Size { w: 19.0, h: 12.0 }) { mut c =>
+                            v.canvas_static("batt-ic", ui.Size { w: 20.0, h: 12.0 }) { mut c =>
                                 paint_battery_icon(mut c, pres.symbol_code, batt_ink)
                             }
                             v.decorative()
@@ -278,7 +278,7 @@ fn dome_circle_button(
     v.row(key, ui.Box { w: .Fixed { pt: 23.0 }, h: .Fixed { pt: 23.0 }, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(move msg)
         v.describe_label(label)
-        v.canvas_static("${key}-ic", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+        v.canvas_static("${key}-ic", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
             paint_control_icon(mut c, icon_kind, ink)
         }
         v.decorative()
@@ -578,7 +578,7 @@ priv fn draw_noise_btn(
         }
         v.describe_label(a11y)
         v.describe_radio(selected)
-        v.canvas_static("${key}-ic", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
+        v.canvas_static("${key}-ic", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
             paint_noise_icon(mut c, mode, ink)
         }
         v.decorative()
@@ -784,7 +784,7 @@ fn draw_scenes_strip(s: AppState, pal: muffle_core.ui_state.CPanelPalette, edita
                 }
                 v.describe_label(name.clone())
                 v.describe_radio(chosen)
-                v.canvas_static("sc-ic-${i}", ui.Size { w: 13.0, h: 13.0 }) { mut c =>
+                v.canvas_static("sc-ic-${i}", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
                     paint_scene_icon(mut c, glyph, ink)
                 }
                 v.decorative()
@@ -1423,7 +1423,7 @@ fn draw_footer(s: AppState, pal: muffle_core.ui_state.CPanelPalette, mut v: ui.V
         v.row("btn-quit", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 }, align: .Center, justify: .Center, style: icon_btn }) { mut v =>
             v.on_click(Msg.QuitApp)
             v.describe_label("Quit Muffle")
-            v.canvas_static("quit-ic", ui.Size { w: 12.0, h: 12.0 }) { mut c =>
+            v.canvas_static("quit-ic", ui.Size { w: 14.0, h: 14.0 }) { mut c =>
                 paint_control_icon(mut c, 5u8, rgb(pal.quiet))
             }
             v.decorative()

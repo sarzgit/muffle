@@ -372,6 +372,10 @@ pub fn decode_history_json(
     supported_version: i32,
     mut out_buckets: [CHourBucket]
 ) -> JsonCodecResult {
+    if supported_version == 1 {
+        let saved = read_saved_history(json, mut out_buckets)
+        if saved is .Some(result) { return result }
+    }
     let (vstat, found_ver) = validate_root_object_and_schema(json, supported_version)
     if vstat != JSON_OK {
         return JsonCodecResult { status: vstat, found_version: found_ver, ..empty_json_result(vstat) }
@@ -404,6 +408,10 @@ pub fn decode_history_json(
     }
     if !saw_buckets { return empty_json_result(JSON_ERR_CORRUPT) }
 
+    publish_history(parsed.view_of(), found_ver, mut out_buckets)
+}
+
+fn publish_history(parsed: [CHourBucket], found_ver: i32, mut out_buckets: [CHourBucket]) -> JsonCodecResult {
     let needed = parsed.len()
     if out_buckets.len() < needed {
         return JsonCodecResult {
@@ -580,6 +588,10 @@ pub fn decode_battery_json(
     supported_version: i32,
     mut out_segments: [CDischargeSegment]
 ) -> JsonCodecResult {
+    if supported_version == 1 {
+        let saved = read_saved_battery(json, mut out_segments)
+        if saved is .Some(result) { return result }
+    }
     let (vstat, found_ver) = validate_root_object_and_schema(json, supported_version)
     if vstat != JSON_OK {
         return JsonCodecResult { status: vstat, found_version: found_ver, ..empty_json_result(vstat) }
@@ -630,32 +642,28 @@ pub fn decode_battery_json(
     }
     if !saw_segments { return empty_json_result(JSON_ERR_CORRUPT) }
 
-    let needed = parsed.len()
-    if out_segments.len() < needed {
-        return JsonCodecResult {
-            status: JSON_ERR_BUFFER_TOO_SMALL,
-            found_version: found_ver,
-            count: needed,
-            has_last_reading: has_last,
-            last_percent: last_pct,
-            last_charging: last_chg,
-            last_recorded_ref: last_ep,
-            ..empty_json_result(JSON_ERR_BUFFER_TOO_SMALL)
-        }
-    }
-    for i in 0..needed {
-        out_segments[i] = parsed[i]
-    }
-    JsonCodecResult {
-        status: JSON_OK,
+    let result = JsonCodecResult {
         found_version: found_ver,
-        count: needed,
         has_last_reading: has_last,
         last_percent: last_pct,
         last_charging: last_chg,
         last_recorded_ref: last_ep,
         ..empty_json_result(JSON_OK)
     }
+    publish_battery(parsed.view_of(), result, mut out_segments)
+}
+
+fn publish_battery(
+    parsed: [CDischargeSegment], result: JsonCodecResult, mut out: [CDischargeSegment]
+) -> JsonCodecResult {
+    let needed = parsed.len()
+    if out.len() < needed {
+        return JsonCodecResult { status: JSON_ERR_BUFFER_TOO_SMALL, count: needed, ..result }
+    }
+    for i in 0..needed {
+        out[i] = parsed[i]
+    }
+    JsonCodecResult { count: needed, ..result }
 }
 
 pub fn encode_battery_json(

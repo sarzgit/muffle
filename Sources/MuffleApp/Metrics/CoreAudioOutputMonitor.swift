@@ -315,15 +315,20 @@ struct CoreAudioRouteEvaluator {
     }
 
     /// A mixed route is ambiguous, and a different matched device running IO is insufficient.
+    func confirmsOutput(for process: CoreAudioProcessOutputInfo) -> Bool {
+        guard anyMatchedDeviceRunningIO,
+              process.isRunningOutput,
+              let outputs = process.outputDeviceIDs,
+              !outputs.isEmpty else {
+            return false
+        }
+        return outputs.allSatisfy { matchedDeviceIDs.contains($0) }
+            && outputs.contains { runningDeviceIDs.contains($0) }
+    }
+
     func confirmsOutput(in processes: [CoreAudioProcessOutputInfo]) -> Bool {
         guard anyMatchedDeviceRunningIO else { return false }
-        return processes.contains { process in
-            guard process.isRunningOutput, let outputs = process.outputDeviceIDs, !outputs.isEmpty else {
-                return false
-            }
-            return outputs.allSatisfy { matchedDeviceIDs.contains($0) }
-                && outputs.contains { runningDeviceIDs.contains($0) }
-        }
+        return processes.contains { confirmsOutput(for: $0) }
     }
 }
 
@@ -427,6 +432,7 @@ final class CoreAudioOutputMonitor {
         private var processListToken: CoreAudioListenerToken?
         private var processRunningTokens: [AudioObjectID: CoreAudioListenerToken] = [:]
         private var processDeviceTokens: [AudioObjectID: CoreAudioListenerToken] = [:]
+        private var lastConfirmingProcessID: AudioObjectID?
 
         init(backend: any CoreAudioSystemBackend, queue: DispatchQueue) {
             self.backend = backend
@@ -490,7 +496,24 @@ final class CoreAudioOutputMonitor {
                                     scope: kAudioObjectPropertyScopeGlobal, generation: generation)
                 syncListenersLocked(&processDeviceTokens, ids: ids, selector: kAudioProcessPropertyDevices,
                                     scope: kAudioObjectPropertyScopeOutput, generation: generation)
-                active = route.confirmsOutput(in: processIDs.compactMap { backend.processOutputInfo(for: $0) })
+                let cachedID = lastConfirmingProcessID
+                if let cached = cachedID,
+                   ids.contains(cached),
+                   let info = backend.processOutputInfo(for: cached),
+                   route.confirmsOutput(for: info) {
+                    active = true
+                } else {
+                    lastConfirmingProcessID = nil
+                    var matched = false
+                    for id in processIDs where id != cachedID {
+                        if let info = backend.processOutputInfo(for: id), route.confirmsOutput(for: info) {
+                            lastConfirmingProcessID = id
+                            matched = true
+                            break
+                        }
+                    }
+                    active = matched
+                }
             } else {
                 detachAllProcessListenersLocked()
                 active = false
@@ -538,6 +561,7 @@ final class CoreAudioOutputMonitor {
         }
 
         private func detachAllProcessListenersLocked() {
+            lastConfirmingProcessID = nil
             if let token = processListToken {
                 backend.removeListener(token)
                 processListToken = nil

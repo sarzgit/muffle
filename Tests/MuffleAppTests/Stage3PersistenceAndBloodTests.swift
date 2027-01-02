@@ -887,8 +887,11 @@ struct Stage3PersistenceAndBloodTests {
         metrics2.connect(address: addr)
         liveStore2.failNextWriteError = "simulated transient EIO on pending save"
         metrics2.sampleBattery(Battery(percent: 54, charging: false))
-        try await Task.sleep(for: .milliseconds(40))
+        for _ in 0..<80 where metrics2.storageError == nil {
+            try await Task.sleep(for: .milliseconds(25))
+        }
         // Async write ran and failed with retryable error -> NOT poisoned, dirty save STILL pending!
+        #expect(metrics2.storageError != nil)
         #expect(liveStore2.protectionError(for: .battery(deviceID: id)) == nil)
         #expect(liveStore2.pendingSaveCount >= 1)
         #expect(try MetricsStore(baseDirectory: dir).loadBattery(deviceID: id).lastReading?.percent == 61)

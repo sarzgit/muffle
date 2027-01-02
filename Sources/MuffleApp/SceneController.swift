@@ -107,7 +107,7 @@ final class SceneController {
 
     var selected: UUID? {
         let controlState = model.liveControlState
-        guard supported, !busy, let scene = library.scenes.first(where: { $0.id == active }),
+        guard supported, !busy, let active, let scene = library.scene(forID: active),
               scene.matches(controlState) else { return nil }
         let pending = scene.diff(against: controlState)
         guard pending.noise == nil, pending.preset == nil, pending.dsee == nil else { return nil }
@@ -148,7 +148,7 @@ final class SceneController {
     private func watchConfirmation() {
         withObservationTracking {
             if let active, quickSource == nil, applying == nil,
-               let scene = library.scenes.first(where: { $0.id == active }),
+               let scene = library.scene(forID: active),
                !scene.matches(model.liveControlState) {
                 self.active = nil
             }
@@ -180,9 +180,9 @@ final class SceneController {
 
     func save(_ scenes: [ListeningScene]) -> Bool {
         guard !busy else { return false }
-        let prior = library.scenes.first { $0.id == active }
+        let prior = active.flatMap { library.scene(forID: $0) }
         guard library.save(scenes) else { return false }
-        if scenes.first(where: { $0.id == active }) != prior { active = nil }
+        if active.flatMap({ library.scene(forID: $0) }) != prior { active = nil }
         if !sample {
             let ids = Set(scenes.map(\.shortcutID))
             for key in shortcuts.bindings.keys where key.hasPrefix("scene.") && !ids.contains(key) {
@@ -280,7 +280,7 @@ final class SceneController {
         case .listen:
             begin(.shortcut)
         case .scene:
-            if let scene = library.scenes.first(where: { $0.shortcutID == id }) { apply(scene) }
+            if let scene = library.scene(forShortcutID: id) { apply(scene) }
         case .noiseMode(let mode, let title):
             let setting = ListeningScene(name: title, glyph: .focus, mode: mode, voice: model.lastFocusOnVoice)
             apply(setting, isShortcutMode: true)

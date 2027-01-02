@@ -698,7 +698,9 @@ struct TransportSafetyTests {
             engine.enqueue(.read(Battery.query), writeAuth: nil) { _ in }
             #expect(adapter.submitted.count == 1)
             engine.finish(.disconnected, allowDetach: true)
-            try await Task.sleep(for: .milliseconds(55))
+            for _ in 0..<40 where adapter.detachCount == 0 {
+                try await Task.sleep(for: .milliseconds(25))
+            }
             #expect(adapter.detachCount == 1)
             #expect(adapter.readLiveBytes(at: 0) == adapter.submitted[0].bytesCopy)
             adapters.append(adapter)
@@ -7111,6 +7113,490 @@ struct TransportSafetyTests {
         #expect(PendingChannelWrites.retainedOrphanCount == baseOrphans)
         #expect(PendingChannelWrites.reservedTotalBytes == baseBytes)
         _ = liveOwner
+    }
+
+    @Test("ULT WEAR confirmation survives post-settlement notifications and benign split frames while failing closed on opposing or stalled split frames")
+    func ultConfirmationRacesAndSplitFrames() async throws {
+        final class EngineOwner: SessionChannelOwner {
+            let engine: SessionEngine
+            init(engine: SessionEngine) { self.engine = engine }
+            func handleChannelEvents(_ events: [SessionTransportEvent]) {
+                engine.enqueueExternalEvents(events)
+            }
+        }
+        let ultCapBody: [UInt8] = [
+            0x51, 0x03, 0x06, 0x15, 0x0A, 0x0C,
+            0x00, 0x00, 0x10, 0x00, 0x11, 0x00, 0x12, 0x00, 0x13, 0x00, 0x14, 0x00,
+            0x15, 0x00, 0x16, 0x00, 0x17, 0x00, 0xA0, 0x00, 0xA1, 0x00, 0xA2, 0x00,
+        ]
+        let initialSetting: [UInt8] = [0x57, 0x03, 0x00, 0x01, 0x06, 10, 10, 10, 10, 10, 10]
+        let bassBoostReply: [UInt8] = [0x57, 0x03, 0x16, 0x01, 0x06, 15, 8, 10, 10, 10, 10]
+        let bassBoostNotif: [UInt8] = [0x59, 0x03, 0x16, 0x01, 0x06, 15, 8, 10, 10, 10, 10]
+        let opposingModeNotif: [UInt8] = [0x59, 0x03, 0x16, 0x02, 0x06, 15, 8, 10, 10, 10, 10]
+
+        // 1. Post-settlement incoming RFCOMM notification during MainActor hop MUST NOT cause false .notConfirmed.
+        do {
+            let heldBlocks = OSAllocatedUnfairLock<[@MainActor @Sendable () -> Void]>(initialState: [])
+            let delegate = SessionChannelDelegate { block in
+                heldBlocks.withLock { $0.append(block) }
+            }
+            let adapter = InertAdapter()
+            let engine = SessionEngine(profile: .ultWear, logFrames: false)
+            let owner = EngineOwner(engine: engine)
+            delegate.session = owner
+            delegate.writeTokenOwnership = { [writes = engine.pendingWrites] in writes.tokenOwnership($0) }
+            engine.externalEventGate = delegate
+            engine.attachChannel(adapter)
+            defer { adapter.tearDown(engine: engine) }
+
+            var rxSeq: UInt8 = 0
+            engine.received(testRawFrame(dataType: 0x0C, sequence: rxSeq, body: ultCapBody)); rxSeq = 1 - rxSeq
+            engine.received(testRawFrame(dataType: 0x0C, sequence: rxSeq, body: initialSetting)); rxSeq = 1 - rxSeq
+
+            var preflightSeq: UInt8?
+            var setterSeq: UInt8?
+            var confirmSeq: UInt8?
+            var readCount = 0
+            adapter.onWriteAsync = { [weak engine] ptr, len, refcon in
+                let bytes = Array(UnsafeRawBufferPointer(start: ptr, count: Int(len)))
+                engine?.writeCompleted(token: UInt(bitPattern: refcon), status: 0)
+                guard let dec = testDecodeOutgoingBody(bytes), dec.dataType == 0x0C else { return 0 }
+                if dec.body == Equalizer.ultQuery {
+                    readCount += 1
+                    if readCount == 1 { preflightSeq = dec.seq } else { confirmSeq = dec.seq }
+                } else if dec.body.first == 0x58 {
+                    setterSeq = dec.seq
+                }
+                return 0
+            }
+
+            var txSettled = false
+            let tx = Task { @MainActor in
+                defer { txSettled = true }
+                try await engine.selectPreset(0x16)
+            }
+
+            // Answer preflight 56 03.
+            for _ in 0..<40 where preflightSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            let pSeq = try #require(preflightSeq)
+            engine.received(
+                testRawFrame(dataType: 0x01, sequence: 1 - pSeq, body: [])
+                    + testRawFrame(dataType: 0x0C, sequence: rxSeq, body: initialSetting)
+            )
+            rxSeq = 1 - rxSeq
+
+            // Answer 58 03 setter ACK.
+            for _ in 0..<40 where setterSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            let sSeq = try #require(setterSeq)
+            engine.received(testRawFrame(dataType: 0x01, sequence: 1 - sSeq, body: []))
+
+            // Deliver 57 03 confirm reply via off-main delegate, drain it, then immediately inject a
+            // follow-up 59 03 notification on the off-main delegate BEFORE the resumed Task runs!
+            for _ in 0..<40 where confirmSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            let cSeq = try #require(confirmSeq)
+            let confirmChunk = testRawFrame(dataType: 0x01, sequence: 1 - cSeq, body: [])
+                + testRawFrame(dataType: 0x0C, sequence: rxSeq, body: bassBoostReply)
+            rxSeq = 1 - rxSeq
+            let followUpNotif = testRawFrame(dataType: 0x0C, sequence: rxSeq, body: bassBoostNotif)
+            rxSeq = 1 - rxSeq
+
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    var buf = confirmChunk
+                    buf.withUnsafeMutableBytes { raw in
+                        delegate.rfcommChannelData(nil, data: raw.baseAddress, length: raw.count)
+                    }
+                    continuation.resume()
+                }
+            }
+            let confirmBlocks = heldBlocks.withLock { list -> [@MainActor @Sendable () -> Void] in
+                let copy = list; list.removeAll(); return copy
+            }
+            #expect(confirmBlocks.count == 1)
+            for block in confirmBlocks { block() }
+
+            // Inject follow-up 59 03 synchronously via semaphore (NO MainActor await before injection)
+            // so `tx` is still waiting on the MainActor ready queue while hasPendingAdmittedData == true!
+            let injected = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                var buf = followUpNotif
+                buf.withUnsafeMutableBytes { raw in
+                    delegate.rfcommChannelData(nil, data: raw.baseAddress, length: raw.count)
+                }
+                injected.signal()
+            }
+            let waitSync: (DispatchSemaphore) -> DispatchTimeoutResult = { $0.wait(timeout: .now() + 2.0) }
+            #expect(waitSync(injected) == .success)
+            #expect(!txSettled)
+            #expect(delegate.hasPendingAdmittedData)
+
+            try await tx.value
+            #expect(txSettled)
+            #expect(engine.state.equalizer?.preset == 0x16)
+
+            // Drain remaining held notification cleanly.
+            let tailBlocks = heldBlocks.withLock { list -> [@MainActor @Sendable () -> Void] in
+                let copy = list; list.removeAll(); return copy
+            }
+            for block in tailBlocks { block() }
+            _ = owner
+        }
+
+        // 2. Benign split trailing frame behind 57 03 confirm reply defers settlement and SUCCEEDS once completed.
+        do {
+            let adapter = InertAdapter()
+            let engine = SessionEngine(profile: .ultWear, logFrames: false)
+            engine.attachChannel(adapter)
+            defer { adapter.tearDown(engine: engine) }
+
+            var rxSeq: UInt8 = 0
+            engine.received(testRawFrame(dataType: 0x0C, sequence: rxSeq, body: ultCapBody)); rxSeq = 1 - rxSeq
+            engine.received(testRawFrame(dataType: 0x0C, sequence: rxSeq, body: initialSetting)); rxSeq = 1 - rxSeq
+
+            var preflightSeq: UInt8?
+            var setterSeq: UInt8?
+            var confirmSeq: UInt8?
+            var readCount = 0
+            adapter.onWriteAsync = { [weak engine] ptr, len, refcon in
+                let bytes = Array(UnsafeRawBufferPointer(start: ptr, count: Int(len)))
+                engine?.writeCompleted(token: UInt(bitPattern: refcon), status: 0)
+                guard let dec = testDecodeOutgoingBody(bytes), dec.dataType == 0x0C else { return 0 }
+                if dec.body == Equalizer.ultQuery {
+                    readCount += 1
+                    if readCount == 1 { preflightSeq = dec.seq } else { confirmSeq = dec.seq }
+                } else if dec.body.first == 0x58 {
+                    setterSeq = dec.seq
+                }
+                return 0
+            }
+
+            var settled = false
+            let tx = Task { @MainActor in
+                defer { settled = true }
+                try await engine.selectPreset(0x16)
+            }
+
+            for _ in 0..<40 where preflightSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            engine.received(
+                testRawFrame(dataType: 0x01, sequence: 1 - preflightSeq!, body: [])
+                    + testRawFrame(dataType: 0x0C, sequence: rxSeq, body: initialSetting)
+            )
+            rxSeq = 1 - rxSeq
+
+            for _ in 0..<40 where setterSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            engine.received(testRawFrame(dataType: 0x01, sequence: 1 - setterSeq!, body: []))
+
+            for _ in 0..<40 where confirmSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            let confirmFrame = testRawFrame(dataType: 0x01, sequence: 1 - confirmSeq!, body: [])
+                + testRawFrame(dataType: 0x0C, sequence: rxSeq, body: bassBoostReply)
+            rxSeq = 1 - rxSeq
+            let trailingNotif = testRawFrame(dataType: 0x0C, sequence: rxSeq, body: bassBoostNotif)
+            rxSeq = 1 - rxSeq
+            let split = trailingNotif.count / 2
+
+            // Deliver complete 57 03 reply + first half of trailing 59 03 notification.
+            engine.received(confirmFrame + Array(trailingNotif[..<split]))
+            try await Task.sleep(for: .milliseconds(20))
+            #expect(engine.conversation.incompleteFrame)
+            #expect(!settled)
+            #expect(!engine.control.idle())
+
+            // Complete the trailing 59 03 notification -> confirmation MUST succeed!
+            engine.received(Array(trailingNotif[split...]))
+            try await tx.value
+            #expect(engine.state.equalizer?.preset == 0x16)
+            #expect(!engine.conversation.incompleteFrame)
+        }
+
+        // 3. Opposing split trailing frame behind 57 03 confirm reply (ULT mode flipped) MUST still fail closed!
+        do {
+            let adapter = InertAdapter()
+            let engine = SessionEngine(profile: .ultWear, logFrames: false)
+            engine.attachChannel(adapter)
+            defer { adapter.tearDown(engine: engine) }
+
+            var rxSeq: UInt8 = 0
+            engine.received(testRawFrame(dataType: 0x0C, sequence: rxSeq, body: ultCapBody)); rxSeq = 1 - rxSeq
+            engine.received(testRawFrame(dataType: 0x0C, sequence: rxSeq, body: initialSetting)); rxSeq = 1 - rxSeq
+
+            var preflightSeq: UInt8?
+            var setterSeq: UInt8?
+            var confirmSeq: UInt8?
+            var readCount = 0
+            adapter.onWriteAsync = { [weak engine] ptr, len, refcon in
+                let bytes = Array(UnsafeRawBufferPointer(start: ptr, count: Int(len)))
+                engine?.writeCompleted(token: UInt(bitPattern: refcon), status: 0)
+                guard let dec = testDecodeOutgoingBody(bytes), dec.dataType == 0x0C else { return 0 }
+                if dec.body == Equalizer.ultQuery {
+                    readCount += 1
+                    if readCount == 1 { preflightSeq = dec.seq } else { confirmSeq = dec.seq }
+                } else if dec.body.first == 0x58 {
+                    setterSeq = dec.seq
+                }
+                return 0
+            }
+
+            let tx = Task { @MainActor in try await engine.selectPreset(0x16) }
+
+            for _ in 0..<40 where preflightSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            engine.received(
+                testRawFrame(dataType: 0x01, sequence: 1 - preflightSeq!, body: [])
+                    + testRawFrame(dataType: 0x0C, sequence: rxSeq, body: initialSetting)
+            )
+            rxSeq = 1 - rxSeq
+
+            for _ in 0..<40 where setterSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            engine.received(testRawFrame(dataType: 0x01, sequence: 1 - setterSeq!, body: []))
+
+            for _ in 0..<40 where confirmSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            let confirmFrame = testRawFrame(dataType: 0x01, sequence: 1 - confirmSeq!, body: [])
+                + testRawFrame(dataType: 0x0C, sequence: rxSeq, body: bassBoostReply)
+            rxSeq = 1 - rxSeq
+            let opposingNotif = testRawFrame(dataType: 0x0C, sequence: rxSeq, body: opposingModeNotif)
+            rxSeq = 1 - rxSeq
+            let split = opposingNotif.count / 2
+
+            engine.received(confirmFrame + Array(opposingNotif[..<split]))
+            engine.received(Array(opposingNotif[split...]))
+            await #expect(throws: HeadsetError.notConfirmed) { try await tx.value }
+            #expect(engine.state.equalizer?.ultMode == 2)
+        }
+
+        // 4. Abandoned split trailing frame behind 57 03 confirm reply expires via tick() and fails closed (.notConfirmed).
+        do {
+            var fakeNow: Double = 100.0
+            let adapter = InertAdapter()
+            let engine = SessionEngine(profile: .ultWear, logFrames: false, clock: { fakeNow })
+            engine.incompleteFrameSettlementTimeout = 0.25
+            engine.attachChannel(adapter)
+            defer { adapter.tearDown(engine: engine) }
+
+            var rxSeq: UInt8 = 0
+            engine.received(testRawFrame(dataType: 0x0C, sequence: rxSeq, body: ultCapBody)); rxSeq = 1 - rxSeq
+            engine.received(testRawFrame(dataType: 0x0C, sequence: rxSeq, body: initialSetting)); rxSeq = 1 - rxSeq
+
+            var preflightSeq: UInt8?
+            var setterSeq: UInt8?
+            var confirmSeq: UInt8?
+            var readCount = 0
+            adapter.onWriteAsync = { [weak engine] ptr, len, refcon in
+                let bytes = Array(UnsafeRawBufferPointer(start: ptr, count: Int(len)))
+                engine?.writeCompleted(token: UInt(bitPattern: refcon), status: 0)
+                guard let dec = testDecodeOutgoingBody(bytes), dec.dataType == 0x0C else { return 0 }
+                if dec.body == Equalizer.ultQuery {
+                    readCount += 1
+                    if readCount == 1 { preflightSeq = dec.seq } else { confirmSeq = dec.seq }
+                } else if dec.body.first == 0x58 {
+                    setterSeq = dec.seq
+                }
+                return 0
+            }
+
+            var settled = false
+            let tx = Task { @MainActor in
+                defer { settled = true }
+                try await engine.selectPreset(0x16)
+            }
+
+            for _ in 0..<40 where preflightSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            engine.received(
+                testRawFrame(dataType: 0x01, sequence: 1 - preflightSeq!, body: [])
+                    + testRawFrame(dataType: 0x0C, sequence: rxSeq, body: initialSetting)
+            )
+            rxSeq = 1 - rxSeq
+
+            for _ in 0..<40 where setterSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            engine.received(testRawFrame(dataType: 0x01, sequence: 1 - setterSeq!, body: []))
+
+            for _ in 0..<40 where confirmSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            let confirmFrame = testRawFrame(dataType: 0x01, sequence: 1 - confirmSeq!, body: [])
+                + testRawFrame(dataType: 0x0C, sequence: rxSeq, body: bassBoostReply)
+            rxSeq = 1 - rxSeq
+
+            // Deliver complete 57 03 reply + abandoned partial frame header (never terminated with 0x3C).
+            engine.received(confirmFrame + [0x3E, 0x0C, rxSeq])
+            #expect(engine.conversation.incompleteFrame)
+            #expect(engine.deadlineDriver?.isParked == false)
+
+            // Early tick before deadline must keep settlement deferred and DeadlineDriver armed.
+            fakeNow += 0.10
+            engine.tick()
+            try await Task.sleep(for: .milliseconds(10))
+            #expect(!settled)
+            #expect(engine.deadlineDriver?.isParked == false)
+
+            // Advancing past deadline expires settlement -> fail closed (.notConfirmed) and re-park driver.
+            fakeNow += 0.20
+            engine.tick()
+            await #expect(throws: HeadsetError.notConfirmed) { try await tx.value }
+            #expect(engine.deadlineDriver?.isParked == true)
+        }
+
+        // 5. Split trailing frame behind 57 03 confirm reply that turns corrupt (invalid escape)
+        //    MUST fail closed immediately WITHOUT waiting for incompleteFrameSettlementTimeout or tick().
+        do {
+            let fakeNow: Double = 200.0
+            let adapter = InertAdapter()
+            let engine = SessionEngine(profile: .ultWear, logFrames: false, clock: { fakeNow })
+            engine.incompleteFrameSettlementTimeout = 10.0
+            engine.attachChannel(adapter)
+            defer { adapter.tearDown(engine: engine) }
+
+            var rxSeq: UInt8 = 0
+            engine.received(testRawFrame(dataType: 0x0C, sequence: rxSeq, body: ultCapBody)); rxSeq = 1 - rxSeq
+            engine.received(testRawFrame(dataType: 0x0C, sequence: rxSeq, body: initialSetting)); rxSeq = 1 - rxSeq
+
+            var preflightSeq: UInt8?
+            var setterSeq: UInt8?
+            var confirmSeq: UInt8?
+            var readCount = 0
+            adapter.onWriteAsync = { [weak engine] ptr, len, refcon in
+                let bytes = Array(UnsafeRawBufferPointer(start: ptr, count: Int(len)))
+                engine?.writeCompleted(token: UInt(bitPattern: refcon), status: 0)
+                guard let dec = testDecodeOutgoingBody(bytes), dec.dataType == 0x0C else { return 0 }
+                if dec.body == Equalizer.ultQuery {
+                    readCount += 1
+                    if readCount == 1 { preflightSeq = dec.seq } else { confirmSeq = dec.seq }
+                } else if dec.body.first == 0x58 {
+                    setterSeq = dec.seq
+                }
+                return 0
+            }
+
+            var settled = false
+            let tx = Task { @MainActor in
+                defer { settled = true }
+                try await engine.selectPreset(0x16)
+            }
+
+            for _ in 0..<40 where preflightSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            engine.received(
+                testRawFrame(dataType: 0x01, sequence: 1 - preflightSeq!, body: [])
+                    + testRawFrame(dataType: 0x0C, sequence: rxSeq, body: initialSetting)
+            )
+            rxSeq = 1 - rxSeq
+
+            for _ in 0..<40 where setterSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            engine.received(testRawFrame(dataType: 0x01, sequence: 1 - setterSeq!, body: []))
+
+            for _ in 0..<40 where confirmSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            let confirmFrame = testRawFrame(dataType: 0x01, sequence: 1 - confirmSeq!, body: [])
+                + testRawFrame(dataType: 0x0C, sequence: rxSeq, body: bassBoostReply)
+            rxSeq = 1 - rxSeq
+
+            // Start a clean split trailing frame -> held.
+            engine.received(confirmFrame + [0x3E, 0x0C, rxSeq])
+            try await Task.sleep(for: .milliseconds(10))
+            #expect(!settled)
+
+            // Feed corrupt escape `[0x3D, 0x2F]` (still no 0x3C) -> currentFrameCorrupt flips true
+            // and settlement MUST flush and fail closed immediately with ZERO clock advance!
+            engine.received([0x3D, 0x2F])
+            await #expect(throws: HeadsetError.notConfirmed) { try await tx.value }
+            #expect(engine.deadlineDriver?.isParked == true)
+        }
+
+        // 6a. ULT preflight 56 03 with benign split trailing frame defers until completed, then proceeds to 58 03 and succeeds.
+        do {
+            let adapter = InertAdapter()
+            let engine = SessionEngine(profile: .ultWear, logFrames: false)
+            engine.attachChannel(adapter)
+            defer { adapter.tearDown(engine: engine) }
+
+            var rxSeq: UInt8 = 0
+            engine.received(testRawFrame(dataType: 0x0C, sequence: rxSeq, body: ultCapBody)); rxSeq = 1 - rxSeq
+            engine.received(testRawFrame(dataType: 0x0C, sequence: rxSeq, body: initialSetting)); rxSeq = 1 - rxSeq
+
+            var preflightSeq: UInt8?
+            var setterSeq: UInt8?
+            var confirmSeq: UInt8?
+            var readCount = 0
+            adapter.onWriteAsync = { [weak engine] ptr, len, refcon in
+                let bytes = Array(UnsafeRawBufferPointer(start: ptr, count: Int(len)))
+                engine?.writeCompleted(token: UInt(bitPattern: refcon), status: 0)
+                guard let dec = testDecodeOutgoingBody(bytes), dec.dataType == 0x0C else { return 0 }
+                if dec.body == Equalizer.ultQuery {
+                    readCount += 1
+                    if readCount == 1 { preflightSeq = dec.seq } else { confirmSeq = dec.seq }
+                } else if dec.body.first == 0x58 {
+                    setterSeq = dec.seq
+                }
+                return 0
+            }
+
+            let tx = Task { @MainActor in try await engine.selectPreset(0x16) }
+
+            for _ in 0..<40 where preflightSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            let preflightFrame = testRawFrame(dataType: 0x01, sequence: 1 - preflightSeq!, body: [])
+                + testRawFrame(dataType: 0x0C, sequence: rxSeq, body: initialSetting)
+            rxSeq = 1 - rxSeq
+            let benignBattery = testRawFrame(dataType: 0x0C, sequence: rxSeq, body: [0x25, 0x00, 80, 0])
+            rxSeq = 1 - rxSeq
+            let split = benignBattery.count / 2
+
+            // Split trailing battery notification behind preflight 57 03 holds preflight (zero 58 03 sent yet).
+            engine.received(preflightFrame + Array(benignBattery[..<split]))
+            try await Task.sleep(for: .milliseconds(15))
+            #expect(setterSeq == nil)
+
+            // Completing the split frame lets preflight settle and proceed to 58 03 + confirm 56 03!
+            engine.received(Array(benignBattery[split...]))
+            for _ in 0..<40 where setterSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            engine.received(testRawFrame(dataType: 0x01, sequence: 1 - setterSeq!, body: []))
+
+            for _ in 0..<40 where confirmSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            engine.received(
+                testRawFrame(dataType: 0x01, sequence: 1 - confirmSeq!, body: [])
+                    + testRawFrame(dataType: 0x0C, sequence: rxSeq, body: bassBoostReply)
+            )
+            try await tx.value
+            #expect(engine.state.equalizer?.preset == 0x16)
+        }
+
+        // 6b. ULT preflight 56 03 with abandoned split trailing frame expires via tick() and fails .notConfirmed with ZERO 58 03 writes.
+        do {
+            var fakeNow: Double = 300.0
+            let adapter = InertAdapter()
+            let engine = SessionEngine(profile: .ultWear, logFrames: false, clock: { fakeNow })
+            engine.incompleteFrameSettlementTimeout = 0.25
+            engine.attachChannel(adapter)
+            defer { adapter.tearDown(engine: engine) }
+
+            var rxSeq: UInt8 = 0
+            engine.received(testRawFrame(dataType: 0x0C, sequence: rxSeq, body: ultCapBody)); rxSeq = 1 - rxSeq
+            engine.received(testRawFrame(dataType: 0x0C, sequence: rxSeq, body: initialSetting)); rxSeq = 1 - rxSeq
+
+            var preflightSeq: UInt8?
+            var setterWrites = 0
+            adapter.onWriteAsync = { [weak engine] ptr, len, refcon in
+                let bytes = Array(UnsafeRawBufferPointer(start: ptr, count: Int(len)))
+                engine?.writeCompleted(token: UInt(bitPattern: refcon), status: 0)
+                guard let dec = testDecodeOutgoingBody(bytes), dec.dataType == 0x0C else { return 0 }
+                if dec.body == Equalizer.ultQuery {
+                    preflightSeq = dec.seq
+                } else if dec.body.first == 0x58 {
+                    setterWrites += 1
+                }
+                return 0
+            }
+
+            let tx = Task { @MainActor in try await engine.selectPreset(0x16) }
+
+            for _ in 0..<40 where preflightSeq == nil { try await Task.sleep(for: .milliseconds(5)) }
+            let preflightFrame = testRawFrame(dataType: 0x01, sequence: 1 - preflightSeq!, body: [])
+                + testRawFrame(dataType: 0x0C, sequence: rxSeq, body: initialSetting)
+            rxSeq = 1 - rxSeq
+
+            engine.received(preflightFrame + [0x3E, 0x0C, rxSeq])
+            #expect(engine.conversation.incompleteFrame)
+            #expect(engine.deadlineDriver?.isParked == false)
+
+            fakeNow += 0.30
+            engine.tick()
+            await #expect(throws: HeadsetError.notConfirmed) { try await tx.value }
+            #expect(setterWrites == 0)
+            #expect(engine.deadlineDriver?.isParked == true)
+        }
     }
 
     @Test("ZZZ_Complete transport suite leaves ZERO leaked global relays, orphans, or reserved bytes (A6-S2-10)")
