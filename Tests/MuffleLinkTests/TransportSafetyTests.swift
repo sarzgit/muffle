@@ -698,7 +698,9 @@ struct TransportSafetyTests {
             engine.enqueue(.read(Battery.query), writeAuth: nil) { _ in }
             #expect(adapter.submitted.count == 1)
             engine.finish(.disconnected, allowDetach: true)
-            try await Task.sleep(for: .milliseconds(55))
+            for _ in 0..<40 where adapter.detachCount == 0 {
+                try await Task.sleep(for: .milliseconds(25))
+            }
             #expect(adapter.detachCount == 1)
             #expect(adapter.readLiveBytes(at: 0) == adapter.submitted[0].bytesCopy)
             adapters.append(adapter)
