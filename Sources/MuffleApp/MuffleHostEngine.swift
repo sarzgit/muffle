@@ -545,7 +545,52 @@ package final class MuffleHostEngine: NSObject {
             return false
         }
         panelWindow = win
+        applyPanelCornerMask(to: win)
         return true
+    }
+
+    private func applyPanelCornerMask(to win: NSWindow) {
+        var changed = false
+        if win.isOpaque {
+            win.isOpaque = false
+            changed = true
+        }
+        if win.backgroundColor != .clear {
+            win.backgroundColor = .clear
+            changed = true
+        }
+        if !win.hasShadow {
+            win.hasShadow = true
+            changed = true
+        }
+        if let content = win.contentView {
+            func roundView(_ view: NSView) {
+                if !view.wantsLayer {
+                    view.wantsLayer = true
+                    changed = true
+                }
+                guard let layer = view.layer else { return }
+                if layer.cornerRadius != 14 {
+                    layer.cornerRadius = 14
+                    changed = true
+                }
+                if layer.cornerCurve != .continuous {
+                    layer.cornerCurve = .continuous
+                    changed = true
+                }
+                if !layer.masksToBounds {
+                    layer.masksToBounds = true
+                    changed = true
+                }
+            }
+            roundView(content)
+            for subview in content.subviews {
+                roundView(subview)
+            }
+        }
+        if changed {
+            win.invalidateShadow()
+        }
     }
 
     private func resolvePanelWindow() -> NSWindow? {
@@ -601,6 +646,7 @@ package final class MuffleHostEngine: NSObject {
     @discardableResult
     package func anchorPanelUnderStatusItemIfNeeded(force: Bool = false) -> Bool {
         guard !sample, let win = resolvePanelWindow() else { return false }
+        applyPanelCornerMask(to: win)
         guard force || !didAnchorPanelInitially || pendingAnchorToStatusItem else { return false }
         let width = max(win.frame.width, 398)
         let margin: CGFloat = 12

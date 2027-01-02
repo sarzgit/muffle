@@ -232,165 +232,614 @@ pub fn paint_eq_terrain_nodes(
     }
 }
 
+fn clamp01_f32(x: f32) -> f32 {
+    if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x }
+}
+
+fn smooth01_f32(x: f32) -> f32 {
+    let t = clamp01_f32(x)
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn drip_depth_f32(time: f32) -> f32 {
+    let a = clamp01_f32(time / 1.05)
+    let b = clamp01_f32((1.35 - time) / 0.30)
+    5.0 + 3.5 * a * b
+}
+
+fn drip_phase_f32(elapsed: f32, delay: f32, settled: u8, cycle: f32) -> f32 {
+    if settled != 0u8 { return 0.0 }
+    let d = elapsed - delay
+    if d <= 0.0 { return 0.0 }
+    d - (d.to_f64() / cycle.to_f64()).floor().to_f32() * cycle
+}
+
+fn fill_grad_quad(
+    mut c: ui.canvas.Ctx,
+    p0: ui.canvas.Pt,
+    p1: ui.canvas.Pt,
+    p2: ui.canvas.Pt,
+    p3: ui.canvas.Pt,
+    c0: ui.Color,
+    c1: ui.Color,
+    c2: ui.Color,
+    c3: ui.Color,
+) {
+    c.tri(p0, p1, p2, c0, c1, c2, 0u32)
+    c.tri(p0, p2, p3, c0, c2, c3, 0u32)
+}
+
+fn fill_ellipse_grad(
+    mut c: ui.canvas.Ctx,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    center_ink: ui.Color,
+    edge_ink: ui.Color,
+    segs: u64,
+) {
+    if rx <= 0.0 || ry <= 0.0 || segs < 3u64 { return }
+    let center = ui.canvas.Pt.new(cx, cy)
+    let step = (2.0 * std.f64.PI) / segs.to_f64()
+    for i in 0u64..segs {
+        let a0 = i.to_f64() * step
+        let a1 = (i + 1u64).to_f64() * step + 0.02
+        let p0 = ui.canvas.Pt.new(cx + (a0.cos() * rx.to_f64()).to_f32(), cy + (a0.sin() * ry.to_f64()).to_f32())
+        let p1 = ui.canvas.Pt.new(cx + (a1.cos() * rx.to_f64()).to_f32(), cy + (a1.sin() * ry.to_f64()).to_f32())
+        c.tri(center, p0, p1, center_ink, edge_ink, edge_ink, 0u32)
+    }
+}
+
+fn paint_static_top_drip(mut c: ui.canvas.Ctx, x: f32, base_y: f32, length: f32, radius: f32, sy: f32) {
+    let tip = (base_y + length) * sy
+    let top_y = base_y * sy
+    let neck = radius * 0.68
+    let flare = radius * 1.35
+    let crimson = rgb(0xE51835u32, 0.96)
+    let deep = rgb(0x8E061Eu32, 0.95)
+    let bright = rgb(0xFF4258u32, 0.96)
+
+    fill_grad_quad(
+        mut c,
+        ui.canvas.Pt.new(x - flare, top_y),
+        ui.canvas.Pt.new(x + flare, top_y),
+        ui.canvas.Pt.new(x + neck, tip),
+        ui.canvas.Pt.new(x - neck, tip),
+        deep, deep, crimson, crimson,
+    )
+    fill_ellipse_grad(mut c, x, tip, radius, radius * sy, bright, crimson, 4u64)
+}
+
+fn paint_active_top_drip(
+    mut c: ui.canvas.Ctx,
+    x: f32,
+    level: f32,
+    length: f32,
+    radius: f32,
+    time: f32,
+    sy: f32,
+    edge: f32,
+) {
+    let growth = clamp01_f32(time / 1.05)
+    let fall = clamp01_f32((time - 1.05) / 0.39)
+    let stretch = growth * growth * clamp01_f32(1.0 - fall * 3.0)
+    let top_y = level * sy
+    let mid_y = (level + length * 0.55) * sy
+    let tip = (level + length + 14.0 * stretch) * sy
+    let flare = radius * 1.5
+    let neck = radius * (0.68 - 0.45 * stretch)
+    let bulb = radius * (1.0 - 0.53 * stretch)
+
+    let deep = rgb(0x79051Au32, 0.95)
+    let crimson = rgb(0xE51835u32, 0.96)
+    let bright = rgb(0xFF465Du32, 0.96)
+    let glint = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0xFFFFFFu32, 0.52) }
+
+    // Flared base into pinched neck + rounded hanging bulb (10 tris + 1 glint stroke).
+    fill_grad_quad(
+        mut c,
+        ui.canvas.Pt.new(x - flare, top_y),
+        ui.canvas.Pt.new(x + flare, top_y),
+        ui.canvas.Pt.new(x + neck, mid_y),
+        ui.canvas.Pt.new(x - neck, mid_y),
+        deep, deep, crimson, crimson,
+    )
+    fill_grad_quad(
+        mut c,
+        ui.canvas.Pt.new(x - neck, mid_y),
+        ui.canvas.Pt.new(x + neck, mid_y),
+        ui.canvas.Pt.new(x + bulb, tip),
+        ui.canvas.Pt.new(x - bulb, tip),
+        crimson, crimson, bright, bright,
+    )
+    fill_ellipse_grad(mut c, x, tip, bulb, bulb * sy, bright, crimson, 6u64)
+    c.line(
+        ui.canvas.Pt.new(x - 0.42 * bulb, tip - 0.8 * bulb * sy),
+        ui.canvas.Pt.new(x - 0.42 * bulb, tip - 0.1 * bulb * sy),
+        glint,
+    )
+
+    // Detached falling teardrop accelerating down across the dome to `edge` (6 tris + 1 glint stroke).
+    if time > 0.0 && fall < 1.0 {
+        let clamped_t = if time < 1.05 { time } else { 1.05 }
+        let origin = drip_depth_f32(clamped_t) + length + 14.0 * growth * growth
+        let y = (origin + (edge - origin) * fall * fall) * sy
+        let bead = radius * (1.0 + 0.32 * growth) * clamp01_f32(time / 0.32)
+        if bead > 0.4 {
+            fill_ellipse_grad(mut c, x, y, bead, bead * 1.16 * sy, rgb(0xFF5264u32, 0.98), rgb(0x920820u32, 0.96), 6u64)
+            c.line(
+                ui.canvas.Pt.new(x - 0.40 * bead, y - 0.58 * bead * sy),
+                ui.canvas.Pt.new(x - 0.40 * bead, y - 0.08 * bead * sy),
+                glint,
+            )
+        }
+    }
+}
+
+fn paint_ledge_spill(
+    mut c: ui.canvas.Ctx,
+    x: f32,
+    impact_x: f32,
+    edge: f32,
+    level: f32,
+    time: f32,
+    age: f32,
+) {
+    if age <= 0.0 || level <= edge { return }
+
+    // Brief, fading impact ripple along the ledge toward the spill gap (1 stroke, 0 tris).
+    if time > 0.0 && time < 0.36 {
+        let wave = smooth01_f32(time / 0.36)
+        let center = impact_x + (x - impact_x) * wave
+        let half = 12.0 * wave
+        let ripple = ui.canvas.StrokeStyle { width: 1.2, ink: rgb(0xFFFFFFu32, 0.42 * (1.0 - wave)) }
+        c.line(ui.canvas.Pt.new(center - half, edge - 1.2), ui.canvas.Pt.new(center + half, edge - 1.2), ripple)
+    }
+
+    if age <= 0.38 { return }
+    let amount = smooth01_f32((age - 0.38) / 0.42)
+    let sx = amount.to_f64().sqrt().to_f32()
+    let feed = clamp01_f32(time / 1.05)
+    let fall = clamp01_f32((time - 1.05) / 0.55)
+    let reach = 16.0 + (59.0 - 16.0) * feed * feed
+    let drop_len = (reach - (59.0 - 16.0) * clamp01_f32(fall * 2.8)) * amount
+    let raw_tip = edge + drop_len
+    let tip = if raw_tip < level { raw_tip } else { level }
+    if tip <= edge + 1.0 { return }
+
+    let half_w = (muffle_core.ui_state.CONSOLE_RAIL_GAP.to_f32() * 0.5 - 0.5) * sx
+    let neck = half_w * (0.8 - 0.52 * feed * feed + 0.5 * clamp01_f32(fall * 3.0))
+    let mouth_w = 16.0 * sx
+    let mouth_y = edge + (10.0 * amount)
+    let join_y = if mouth_y < tip { mouth_y } else { tip }
+
+    let deep = rgb(0x9A0017u32, 0.96)
+    let crimson = rgb(0xE51835u32, 0.96)
+    let bright = rgb(0xFF4059u32, 0.96)
+
+    // Flared spill mouth + pinched stem + rounded droplet tip (8 tris + 1 subtle highlight stroke).
+    fill_grad_quad(
+        mut c,
+        ui.canvas.Pt.new(x - mouth_w, edge),
+        ui.canvas.Pt.new(x + mouth_w, edge),
+        ui.canvas.Pt.new(x + neck, join_y),
+        ui.canvas.Pt.new(x - neck, join_y),
+        deep, deep, crimson, crimson,
+    )
+    if tip > join_y + 0.5 {
+        fill_grad_quad(
+            mut c,
+            ui.canvas.Pt.new(x - neck, join_y),
+            ui.canvas.Pt.new(x + neck, join_y),
+            ui.canvas.Pt.new(x + half_w, tip),
+            ui.canvas.Pt.new(x - half_w, tip),
+            crimson, crimson, bright, bright,
+        )
+    }
+    fill_ellipse_grad(mut c, x, tip, half_w, half_w * 1.05, bright, crimson, 4u64)
+}
+
 /// Blood Moon overlay drips driven by `muffle_core.ui_state.blood_moon_frame`.
+/// Strictly bounded under 128 triangles and 256 strokes at every `elapsed` in [0, 65].
 pub fn paint_blood_moon_drips(mut c: ui.canvas.Ctx, w: f32, h: f32, elapsed: f64) {
     c.set_clip(ui.Rect.new(0.0, 0.0, w, h))
     let f = muffle_core.ui_state.blood_moon_frame(elapsed, w.to_f64(), h.to_f64())
     if f.visible == 0u8 { return }
 
-    let crimson = rgb(0xE51835u32, 0.94)
-    let deep = rgb(0x8A051Du32, 0.92)
-    let glint = rgb(0xFFFFFFu32, 0.58)
+    let crimson = rgb(0xE51835u32, 0.95)
+    let bright = rgb(0xFF3850u32, 0.95)
+    let deep = rgb(0x79051Au32, 0.94)
+    let channel_top = rgb(0xE71B38u32, 0.94)
+    let channel_bot = rgb(0x6B0217u32, 0.95)
+
     let sy = f.scale_y.to_f32()
     let mid = w * 0.5 + 18.0
+    let edge = muffle_core.ui_state.CONSOLE_DOME_HEIGHT.to_f32()
+    let inset = muffle_core.ui_state.CONSOLE_INSET.to_f32()
+    let gap = muffle_core.ui_state.CONSOLE_RAIL_GAP.to_f32()
+    let margin = inset + gap * 0.5
+    let left_gap = margin + muffle_core.ui_state.CONSOLE_NOISE_WIDTH.to_f32()
+    let right_gap = w - margin - muffle_core.ui_state.CONSOLE_SCENE_WIDTH.to_f32()
+    let rail_bottom = edge + muffle_core.ui_state.CONSOLE_TOP_GAP.to_f32() + muffle_core.ui_state.CONSOLE_RAIL_HEIGHT.to_f32()
+    let a = f.left_depth.to_f32()
+    let b = f.right_depth.to_f32()
 
-    // Top-edge hanging crimson meniscus + left/right swelling drops.
-    let l_len = (5.0 + f.left_depth.to_f32() * 1.8) * sy
-    let r_len = (5.0 + f.right_depth.to_f32() * 1.5) * sy
-    fill_rect(mut c, mid - 115.0, 0.0, 230.0, 3.0 * sy, deep)
-    fill_rect(mut c, mid - 83.0, 0.0, 5.0, l_len, crimson)
-    fill_disc(mut c, mid - 80.5, l_len, 3.6 * sy, crimson, 10u64)
-    fill_disc(mut c, mid - 81.5, l_len - 1.1, 1.0 * sy, glint, 8u64)
-
-    fill_rect(mut c, mid + 83.5, 0.0, 4.2, r_len, crimson)
-    fill_disc(mut c, mid + 85.6, r_len, 3.1 * sy, crimson, 10u64)
-    fill_disc(mut c, mid + 84.8, r_len - 0.9, 0.85 * sy, glint, 8u64)
-
-    if f.has_ledge != 0u8 {
-        let edge = muffle_core.ui_state.CONSOLE_DOME_HEIGHT.to_f32()
-        fill_rect(mut c, 54.0, edge - 2.5, w - 122.0, 4.5, crimson)
-        fill_rect(mut c, 64.0, edge - 2.0, w - 142.0, 1.2, glint)
+    // 1. Organic curved top-edge crimson pool (6 segments = 12 tris).
+    let xs: [f32; 7] = [mid - 134.0, mid - 105.0, mid - 80.0, mid - 10.0, mid + 58.0, mid + 94.0, mid + 126.0]
+    let ys: [f32; 7] = [0.0, 3.8 * sy, a * sy, 1.4 * sy, b * sy, 3.2 * sy, 0.0]
+    for i in 0u64..6u64 {
+        fill_grad_quad(
+            mut c,
+            ui.canvas.Pt.new(xs[i], 0.0),
+            ui.canvas.Pt.new(xs[i + 1u64], 0.0),
+            ui.canvas.Pt.new(xs[i + 1u64], ys[i + 1u64]),
+            ui.canvas.Pt.new(xs[i], ys[i]),
+            deep, deep, crimson, crimson,
+        )
     }
 
-    if f.has_channels != 0u8 {
-        let lvl = f.channel_level.to_f32()
-        let inset = muffle_core.ui_state.CONSOLE_INSET.to_f32()
-        if lvl < h {
-            fill_rect(mut c, 0.0, lvl, inset, h - lvl, deep)
-            fill_rect(mut c, w - inset, lvl, inset, h - lvl, deep)
+    // 2. Five top hanging drips + two falling teardrops down to the dome ledge (50 tris + 4 strokes).
+    paint_static_top_drip(mut c, mid - 94.0, a, 5.0, 2.4, sy)
+    paint_active_top_drip(mut c, mid - 80.0, a, 19.0, 3.8, f.left_phase.to_f32(), sy, edge)
+    paint_static_top_drip(mut c, mid + 73.0, b, 8.0, 2.8, sy)
+    paint_active_top_drip(mut c, mid + 86.0, b, 13.0, 3.1, f.right_phase.to_f32(), sy, edge)
+    paint_static_top_drip(mut c, mid + 101.0, 3.0, 4.0, 2.0, sy)
+
+    // 3. Rising channels behind the ledge and controls (up to 10 tris + 2 highlight strokes).
+    let lvl = f.channel_level.to_f32()
+    if f.has_channels != 0u8 && lvl < h {
+        fill_grad_quad(
+            mut c,
+            ui.canvas.Pt.new(0.0, lvl), ui.canvas.Pt.new(inset, lvl),
+            ui.canvas.Pt.new(inset, h), ui.canvas.Pt.new(0.0, h),
+            channel_top, channel_top, channel_bot, channel_bot,
+        )
+        fill_grad_quad(
+            mut c,
+            ui.canvas.Pt.new(w - inset, lvl), ui.canvas.Pt.new(w, lvl),
+            ui.canvas.Pt.new(w, h), ui.canvas.Pt.new(w - inset, h),
+            channel_top, channel_top, channel_bot, channel_bot,
+        )
+        if lvl < rail_bottom {
+            let lg0 = left_gap - gap * 0.5
+            let rg0 = right_gap - gap * 0.5
+            fill_grad_quad(
+                mut c,
+                ui.canvas.Pt.new(lg0, lvl), ui.canvas.Pt.new(lg0 + gap, lvl),
+                ui.canvas.Pt.new(lg0 + gap, rail_bottom), ui.canvas.Pt.new(lg0, rail_bottom),
+                channel_top, channel_top, channel_bot, channel_bot,
+            )
+            fill_grad_quad(
+                mut c,
+                ui.canvas.Pt.new(rg0, lvl), ui.canvas.Pt.new(rg0 + gap, lvl),
+                ui.canvas.Pt.new(rg0 + gap, rail_bottom), ui.canvas.Pt.new(rg0, rail_bottom),
+                channel_top, channel_top, channel_bot, channel_bot,
+            )
+        }
+        if lvl < rail_bottom + gap {
+            let cy = if lvl > rail_bottom { lvl } else { rail_bottom }
+            fill_grad_quad(
+                mut c,
+                ui.canvas.Pt.new(inset, cy), ui.canvas.Pt.new(w - inset, cy),
+                ui.canvas.Pt.new(w - inset, rail_bottom + gap), ui.canvas.Pt.new(inset, rail_bottom + gap),
+                channel_top, channel_top, channel_bot, channel_bot,
+            )
+        }
+        if h - lvl > 12.0 {
+            let ch_hi = ui.canvas.StrokeStyle { width: 0.8, ink: rgb(0xFFFFFFu32, 0.34) }
+            let hi_len = if h - lvl - 8.0 < 24.0 { h - lvl - 8.0 } else { 24.0 }
+            c.line(ui.canvas.Pt.new(1.5, lvl + 5.0), ui.canvas.Pt.new(1.5, lvl + 5.0 + hi_len), ch_hi)
+            c.line(ui.canvas.Pt.new(w - inset + 1.5, lvl + 5.0), ui.canvas.Pt.new(w - inset + 1.5, lvl + 5.0 + hi_len), ch_hi)
         }
     }
 
+    // 4. Spreading organic ledge puddle at `edge` (starts at first drop impact `mid - 80`, no white bar, 12 tris).
+    if f.has_ledge != 0u8 {
+        let full_time: f32 = 60.0
+        let impact: f32 = 1.43
+        let cycle: f32 = 1.68
+        let stagger: f32 = 0.84
+        let el = elapsed.to_f32()
+        let capped = if el < full_time { el } else { full_time }
+        let age = capped - impact
+        if age > 0.0 {
+            let hit = mid - 80.0
+            let rem = clamp01_f32(1.0 - age / 0.55)
+            let fill = 1.0 - rem * rem
+            let far_fill = smooth01_f32((age - stagger) / 0.45)
+            let left_time = drip_phase_f32(el, impact, f.settled, cycle)
+            let right_time = drip_phase_f32(el, impact + stagger, f.settled, cycle)
+            let l_crest = drip_depth_f32(left_time) * 0.72 * fill
+            let r_crest = drip_depth_f32(right_time) * 0.74 * far_fill
+
+            let x0 = hit + (left_gap - 53.0 - hit) * fill
+            let x6 = hit + (mid + 86.0 - hit) * smooth01_f32(age / stagger) + (right_gap + 64.0 - mid - 86.0) * far_fill
+            let x2 = hit + (left_gap + 21.0 - hit) * fill
+            let x4 = x6 + (right_gap - 13.0 - x6) * far_fill
+            let x1 = (x0 + x2) * 0.5
+            let x3 = (x2 + x4) * 0.5
+            let x5 = (x4 + x6) * 0.5
+
+            let lx: [f32; 7] = [x0, x1, x2, x3, x4, x5, x6]
+            let top_y: [f32; 7] = [
+                edge,
+                edge - l_crest,
+                edge - l_crest * 0.75,
+                edge - 1.2 * fill,
+                edge - r_crest * 0.78,
+                edge - r_crest,
+                edge,
+            ]
+            let bot_y: [f32; 7] = [
+                edge,
+                edge + 2.2 * fill,
+                edge + 3.6 * fill,
+                edge + 4.4 * fill,
+                edge + 3.2 * fill,
+                edge + 1.8 * fill,
+                edge,
+            ]
+            for i in 0u64..6u64 {
+                if lx[i + 1u64] > lx[i] + 0.1 {
+                    fill_grad_quad(
+                        mut c,
+                        ui.canvas.Pt.new(lx[i], top_y[i]),
+                        ui.canvas.Pt.new(lx[i + 1u64], top_y[i + 1u64]),
+                        ui.canvas.Pt.new(lx[i + 1u64], bot_y[i + 1u64]),
+                        ui.canvas.Pt.new(lx[i], bot_y[i]),
+                        bright, bright, rgb(0x94071Eu32, 0.96), rgb(0x94071Eu32, 0.96),
+                    )
+                }
+            }
+
+            // 5. Left and right hanging spill rivulets flowing down from the ledge (up to 16 tris + 2 strokes).
+            paint_ledge_spill(mut c, left_gap, hit, edge, lvl, left_time, age)
+            paint_ledge_spill(mut c, right_gap, mid + 86.0, edge, lvl, right_time, age - stagger)
+        }
+    }
+
+    // 6. Falling runoff beads with subtle motion trail + specular glint (up to 10 tris + 4 strokes).
+    let bead_trail = ui.canvas.StrokeStyle { width: 2.0, ink: rgb(0xE51835u32, 0.58) }
+    let bead_glint = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0xFFFFFFu32, 0.72) }
     if f.left_bead_active != 0u8 {
-        fill_disc(mut c, f.left_bead_x.to_f32(), f.left_bead_y.to_f32(), 2.5, crimson, 8u64)
+        let bx = f.left_bead_x.to_f32()
+        let by = f.left_bead_y.to_f32()
+        c.line(ui.canvas.Pt.new(bx, by - 7.0), ui.canvas.Pt.new(bx, by), bead_trail)
+        fill_ellipse_grad(mut c, bx, by, 2.5, 2.6, bright, crimson, 5u64)
+        c.line(ui.canvas.Pt.new(bx - 0.9, by - 1.2), ui.canvas.Pt.new(bx - 0.9, by + 0.1), bead_glint)
     }
     if f.right_bead_active != 0u8 {
-        fill_disc(mut c, f.right_bead_x.to_f32(), f.right_bead_y.to_f32(), 2.5, crimson, 8u64)
+        let bx = f.right_bead_x.to_f32()
+        let by = f.right_bead_y.to_f32()
+        c.line(ui.canvas.Pt.new(bx, by - 7.0), ui.canvas.Pt.new(bx, by), bead_trail)
+        fill_ellipse_grad(mut c, bx, by, 2.5, 2.6, bright, crimson, 5u64)
+        c.line(ui.canvas.Pt.new(bx - 0.9, by - 1.2), ui.canvas.Pt.new(bx - 0.9, by + 0.1), bead_glint)
     }
+
+    // 7. Smooth tapered bottom pools (up to 8 tris).
     if f.left_pool_depth > 0.2 {
+        let d = f.left_pool_depth.to_f32()
         let reach = (w * 0.5 + 12.0) * f.left_pool_fill.to_f32()
-        fill_rect(mut c, 6.0, h - f.left_pool_depth.to_f32(), reach, f.left_pool_depth.to_f32(), crimson)
+        let mid_r = reach * 0.72
+        fill_grad_quad(
+            mut c,
+            ui.canvas.Pt.new(6.0, h - d), ui.canvas.Pt.new(6.0 + mid_r, h - d * 0.82),
+            ui.canvas.Pt.new(6.0 + mid_r, h), ui.canvas.Pt.new(6.0, h),
+            crimson, crimson, deep, deep,
+        )
+        fill_grad_quad(
+            mut c,
+            ui.canvas.Pt.new(6.0 + mid_r, h - d * 0.82), ui.canvas.Pt.new(6.0 + reach, h),
+            ui.canvas.Pt.new(6.0 + reach, h), ui.canvas.Pt.new(6.0 + mid_r, h),
+            crimson, crimson, deep, deep,
+        )
     }
     if f.right_pool_depth > 0.2 {
+        let d = f.right_pool_depth.to_f32()
         let reach = (w * 0.5 + 12.0) * f.right_pool_fill.to_f32()
-        fill_rect(mut c, w - 6.0 - reach, h - f.right_pool_depth.to_f32(), reach, f.right_pool_depth.to_f32(), crimson)
+        let mid_r = reach * 0.72
+        fill_grad_quad(
+            mut c,
+            ui.canvas.Pt.new(w - 6.0 - mid_r, h - d * 0.82), ui.canvas.Pt.new(w - 6.0, h - d),
+            ui.canvas.Pt.new(w - 6.0, h), ui.canvas.Pt.new(w - 6.0 - mid_r, h),
+            crimson, crimson, deep, deep,
+        )
+        fill_grad_quad(
+            mut c,
+            ui.canvas.Pt.new(w - 6.0 - reach, h), ui.canvas.Pt.new(w - 6.0 - mid_r, h - d * 0.82),
+            ui.canvas.Pt.new(w - 6.0 - mid_r, h), ui.canvas.Pt.new(w - 6.0 - reach, h),
+            crimson, crimson, deep, deep,
+        )
     }
 }
 
-/// Crisp vector glyph for Noise modes (0=Off, 1=ANC, 2=Ambient).
+/// Crisp centered 16x16 vector glyphs for Noise modes (0=Off, 1=ANC, 2=Ambient, Option D: Wave & Ear).
 pub fn paint_noise_icon(mut c: ui.canvas.Ctx, mode: u8, ink: ui.Color) {
-    let st = ui.canvas.StrokeStyle { width: 1.4, ink: ink }
+    let st = ui.canvas.StrokeStyle { width: 1.45, ink: ink }
+    let thin = ui.canvas.StrokeStyle { width: 1.25, ink: ink }
+    let pi = std.f64.PI.to_f32()
     if mode == 0u8 {
-        c.arc(ui.canvas.Pt.new(7.0, 7.0), 5.0, 0.0, (2.0 * std.f64.PI).to_f32(), st)
-        c.line(ui.canvas.Pt.new(3.5, 10.5), ui.canvas.Pt.new(10.5, 3.5), st)
+        // Off: clean circle with balanced diagonal slash.
+        c.arc(ui.canvas.Pt.new(8.0, 8.0), 5.2, 0.0, pi * 2.0, st)
+        c.line(ui.canvas.Pt.new(4.4, 11.6), ui.canvas.Pt.new(11.6, 4.4), st)
     } else if mode == 1u8 {
-        c.line(ui.canvas.Pt.new(2.0, 5.0), ui.canvas.Pt.new(2.0, 9.0), st)
-        c.line(ui.canvas.Pt.new(5.3, 2.5), ui.canvas.Pt.new(5.3, 11.5), st)
-        c.line(ui.canvas.Pt.new(8.7, 3.5), ui.canvas.Pt.new(8.7, 10.5), st)
-        c.line(ui.canvas.Pt.new(12.0, 5.5), ui.canvas.Pt.new(12.0, 8.5), st)
+        // ANC: symmetrical 5-bar waveform centered on x = 8.
+        c.line(ui.canvas.Pt.new(2.8, 6.6), ui.canvas.Pt.new(2.8, 9.4), st)
+        c.line(ui.canvas.Pt.new(5.4, 4.6), ui.canvas.Pt.new(5.4, 11.4), st)
+        c.line(ui.canvas.Pt.new(8.0, 2.8), ui.canvas.Pt.new(8.0, 13.2), st)
+        c.line(ui.canvas.Pt.new(10.6, 4.6), ui.canvas.Pt.new(10.6, 11.4), st)
+        c.line(ui.canvas.Pt.new(13.2, 6.6), ui.canvas.Pt.new(13.2, 9.4), st)
     } else {
-        c.arc(ui.canvas.Pt.new(6.0, 7.0), 2.0, 0.0, (2.0 * std.f64.PI).to_f32(), st)
-        c.arc(ui.canvas.Pt.new(6.0, 7.0), 4.6, -1.0, 1.0, st)
-        c.arc(ui.canvas.Pt.new(6.0, 7.0), 6.8, -0.85, 0.85, st)
+        // Ambient: crisp ear contour (outer helix + tapered lobe + inner concha).
+        c.arc(ui.canvas.Pt.new(8.4, 6.7), 3.3, pi * 0.96, pi * 2.18, st)
+        c.line(ui.canvas.Pt.new(11.1, 8.4), ui.canvas.Pt.new(9.6, 11.5), st)
+        c.arc(ui.canvas.Pt.new(7.9, 11.4), 1.75, 0.05, pi * 0.85, st)
+        c.arc(ui.canvas.Pt.new(8.3, 7.1), 1.55, pi * 0.95, pi * 2.12, thin)
+        c.line(ui.canvas.Pt.new(9.6, 7.9), ui.canvas.Pt.new(8.3, 10.1), thin)
     }
 }
 
-/// Crisp vector glyph for battery symbol codes from `muffle_core.ui_state.battery_presentation`.
+fn stroke_rounded_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, r: f32, st: ui.canvas.StrokeStyle) {
+    let pi = std.f64.PI.to_f32()
+    let half_pi = pi * 0.5
+    let max_r = if w < h { w * 0.5 } else { h * 0.5 }
+    let rad = if r > max_r { max_r } else { r }
+    let x0 = x + rad
+    let x1 = x + w - rad
+    let y0 = y + rad
+    let y1 = y + h - rad
+    if x1 > x0 {
+        c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x1, y), st)
+        c.line(ui.canvas.Pt.new(x0, y + h), ui.canvas.Pt.new(x1, y + h), st)
+    }
+    if y1 > y0 {
+        c.line(ui.canvas.Pt.new(x, y0), ui.canvas.Pt.new(x, y1), st)
+        c.line(ui.canvas.Pt.new(x + w, y0), ui.canvas.Pt.new(x + w, y1), st)
+    }
+    if rad > 0.1 {
+        c.arc(ui.canvas.Pt.new(x1, y0), rad, -half_pi, 0.0, st)
+        c.arc(ui.canvas.Pt.new(x1, y1), rad, 0.0, half_pi, st)
+        c.arc(ui.canvas.Pt.new(x0, y1), rad, half_pi, pi, st)
+        c.arc(ui.canvas.Pt.new(x0, y0), rad, pi, pi + half_pi, st)
+    }
+}
+
+/// Crisp 20x12 rounded battery glyph driven by `muffle_core.ui_state.battery_presentation`.
 pub fn paint_battery_icon(mut c: ui.canvas.Ctx, sym_code: u8, ink: ui.Color) {
     let st = ui.canvas.StrokeStyle { width: 1.25, ink: ink }
-    c.line(ui.canvas.Pt.new(1.0, 2.0), ui.canvas.Pt.new(16.0, 2.0), st)
-    c.line(ui.canvas.Pt.new(16.0, 2.0), ui.canvas.Pt.new(16.0, 10.0), st)
-    c.line(ui.canvas.Pt.new(16.0, 10.0), ui.canvas.Pt.new(1.0, 10.0), st)
-    c.line(ui.canvas.Pt.new(1.0, 10.0), ui.canvas.Pt.new(1.0, 2.0), st)
-    fill_rect(mut c, 17.0, 4.3, 1.6, 3.4, ink)
+    stroke_rounded_rect(mut c, 1.2, 1.6, 15.2, 8.8, 2.2, st)
+    fill_rect(mut c, 17.3, 4.2, 1.6, 3.6, ink)
     let fill_frac: f32 = match sym_code {
         0u8 => 1.0
-        1u8 => 0.1
+        1u8 => 0.12
         2u8 => 0.28
         3u8 => 0.52
         4u8 => 0.76
         _ => 1.0
     }
-    fill_rect(mut c, 2.8, 3.8, 11.4 * fill_frac, 4.4, ink)
+    fill_rect(mut c, 2.9, 3.3, 11.8 * fill_frac, 5.4, ink)
     if sym_code == 0u8 {
-        let bolt = ui.canvas.StrokeStyle { width: 1.4, ink: rgb(0xFFFFFFu32, 0.92) }
-        c.line(ui.canvas.Pt.new(9.5, 2.5), ui.canvas.Pt.new(7.2, 6.0), bolt)
-        c.line(ui.canvas.Pt.new(7.2, 6.0), ui.canvas.Pt.new(10.0, 6.0), bolt)
-        c.line(ui.canvas.Pt.new(10.0, 6.0), ui.canvas.Pt.new(7.8, 9.5), bolt)
+        let bolt = ui.canvas.StrokeStyle { width: 1.4, ink: rgb(0xFFFFFFu32, 0.94) }
+        c.line(ui.canvas.Pt.new(9.6, 2.6), ui.canvas.Pt.new(7.4, 6.0), bolt)
+        c.line(ui.canvas.Pt.new(7.4, 6.0), ui.canvas.Pt.new(10.2, 6.0), bolt)
+        c.line(ui.canvas.Pt.new(10.2, 6.0), ui.canvas.Pt.new(8.0, 9.4), bolt)
     }
 }
 
-/// Crisp vector glyph for pinned scenes (0=coding, 1=music, 2=walking, 3=focus, 4=gaming, 5=night).
+/// Crisp centered 14x14 vector glyphs for all 6 scenes (0=coding, 1=music, 2=walking, 3=focus, 4=gaming, 5=night).
 pub fn paint_scene_icon(mut c: ui.canvas.Ctx, glyph: u8, ink: ui.Color) {
     let st = ui.canvas.StrokeStyle { width: 1.3, ink: ink }
+    let thin = ui.canvas.StrokeStyle { width: 1.15, ink: ink }
+    let pi = std.f64.PI.to_f32()
     match glyph {
         0u8 => {
-            c.line(ui.canvas.Pt.new(2.0, 3.5), ui.canvas.Pt.new(5.5, 6.5), st)
-            c.line(ui.canvas.Pt.new(5.5, 6.5), ui.canvas.Pt.new(2.0, 9.5), st)
-            c.line(ui.canvas.Pt.new(6.8, 9.5), ui.canvas.Pt.new(11.0, 9.5), st)
+            // Coding: rounded terminal window + >_ prompt.
+            stroke_rounded_rect(mut c, 1.4, 2.4, 11.2, 9.2, 2.0, st)
+            c.line(ui.canvas.Pt.new(4.0, 5.4), ui.canvas.Pt.new(6.2, 7.1), st)
+            c.line(ui.canvas.Pt.new(6.2, 7.1), ui.canvas.Pt.new(4.0, 8.8), st)
+            c.line(ui.canvas.Pt.new(7.4, 8.8), ui.canvas.Pt.new(10.0, 8.8), st)
         }
         1u8 => {
-            c.arc(ui.canvas.Pt.new(6.5, 6.5), 5.0, 0.0, (2.0 * std.f64.PI).to_f32(), st)
-            fill_disc(mut c, 6.5, 6.5, 1.8, ink, 8u64)
+            // Music: vinyl record with center label ring and opposite groove arcs.
+            c.arc(ui.canvas.Pt.new(7.0, 7.0), 5.2, 0.0, pi * 2.0, st)
+            c.arc(ui.canvas.Pt.new(7.0, 7.0), 1.7, 0.0, pi * 2.0, thin)
+            c.arc(ui.canvas.Pt.new(7.0, 7.0), 3.4, -2.3, -0.85, thin)
+            c.arc(ui.canvas.Pt.new(7.0, 7.0), 3.4, 0.85, 2.3, thin)
         }
         2u8 => {
-            fill_disc(mut c, 7.2, 2.5, 1.4, ink, 8u64)
-            c.line(ui.canvas.Pt.new(7.0, 4.2), ui.canvas.Pt.new(6.2, 8.2), st)
-            c.line(ui.canvas.Pt.new(6.2, 8.2), ui.canvas.Pt.new(3.5, 11.5), st)
-            c.line(ui.canvas.Pt.new(6.2, 8.2), ui.canvas.Pt.new(9.5, 11.5), st)
+            // Walking: crisp striding figure.
+            fill_disc(mut c, 7.8, 2.6, 1.25, ink, 8u64)
+            c.line(ui.canvas.Pt.new(5.2, 6.2), ui.canvas.Pt.new(7.3, 4.8), st)
+            c.line(ui.canvas.Pt.new(7.3, 4.8), ui.canvas.Pt.new(9.2, 6.3), st)
+            c.line(ui.canvas.Pt.new(9.2, 6.3), ui.canvas.Pt.new(10.8, 6.6), st)
+            c.line(ui.canvas.Pt.new(7.4, 5.1), ui.canvas.Pt.new(6.6, 8.5), st)
+            c.line(ui.canvas.Pt.new(6.6, 8.5), ui.canvas.Pt.new(4.4, 11.6), st)
+            c.line(ui.canvas.Pt.new(6.8, 8.1), ui.canvas.Pt.new(9.0, 9.4), st)
+            c.line(ui.canvas.Pt.new(9.0, 9.4), ui.canvas.Pt.new(9.8, 11.6), st)
+        }
+        3u8 => {
+            // Focus: 4 viewfinder corner brackets + centered target ring.
+            c.arc(ui.canvas.Pt.new(7.0, 7.0), 2.4, 0.0, pi * 2.0, st)
+            c.line(ui.canvas.Pt.new(2.0, 4.6), ui.canvas.Pt.new(2.0, 2.2), st)
+            c.line(ui.canvas.Pt.new(2.0, 2.2), ui.canvas.Pt.new(4.6, 2.2), st)
+            c.line(ui.canvas.Pt.new(9.4, 2.2), ui.canvas.Pt.new(12.0, 2.2), st)
+            c.line(ui.canvas.Pt.new(12.0, 2.2), ui.canvas.Pt.new(12.0, 4.6), st)
+            c.line(ui.canvas.Pt.new(2.0, 9.4), ui.canvas.Pt.new(2.0, 11.8), st)
+            c.line(ui.canvas.Pt.new(2.0, 11.8), ui.canvas.Pt.new(4.6, 11.8), st)
+            c.line(ui.canvas.Pt.new(9.4, 11.8), ui.canvas.Pt.new(12.0, 11.8), st)
+            c.line(ui.canvas.Pt.new(12.0, 11.8), ui.canvas.Pt.new(12.0, 9.4), st)
+        }
+        4u8 => {
+            // Gaming: pill gamepad body + left D-pad + right action buttons.
+            stroke_rounded_rect(mut c, 1.4, 3.8, 11.2, 6.4, 3.0, st)
+            c.line(ui.canvas.Pt.new(3.8, 7.0), ui.canvas.Pt.new(6.2, 7.0), thin)
+            c.line(ui.canvas.Pt.new(5.0, 5.8), ui.canvas.Pt.new(5.0, 8.2), thin)
+            fill_disc(mut c, 9.0, 7.7, 0.85, ink, 6u64)
+            fill_disc(mut c, 10.4, 6.3, 0.85, ink, 6u64)
         }
         _ => {
-            c.line(ui.canvas.Pt.new(6.5, 1.8), ui.canvas.Pt.new(11.2, 6.5), st)
-            c.line(ui.canvas.Pt.new(11.2, 6.5), ui.canvas.Pt.new(6.5, 11.2), st)
-            c.line(ui.canvas.Pt.new(6.5, 11.2), ui.canvas.Pt.new(1.8, 6.5), st)
-            c.line(ui.canvas.Pt.new(1.8, 6.5), ui.canvas.Pt.new(6.5, 1.8), st)
+            // Night: clean crescent moon + 4-point star sparkle.
+            c.arc(ui.canvas.Pt.new(6.6, 7.4), 4.2, 0.45, 4.85, st)
+            c.arc(ui.canvas.Pt.new(8.6, 5.8), 3.3, 1.15, 4.25, st)
+            c.line(ui.canvas.Pt.new(10.8, 2.0), ui.canvas.Pt.new(10.8, 4.8), thin)
+            c.line(ui.canvas.Pt.new(9.4, 3.4), ui.canvas.Pt.new(12.2, 3.4), thin)
         }
     }
 }
 
-/// Crisp vector glyph for dome top-right controls (0=moon, 1=sun, 2=drop, 3=gear, 4=close, 5=power).
+/// Crisp centered 14x14 vector glyphs for dome & footer controls (0=moon, 1=sun, 2=drop, 3=gear, 4=close, 5=power).
 pub fn paint_control_icon(mut c: ui.canvas.Ctx, kind: u8, ink: ui.Color) {
     let st = ui.canvas.StrokeStyle { width: 1.35, ink: ink }
+    let thin = ui.canvas.StrokeStyle { width: 1.2, ink: ink }
+    let pi = std.f64.PI.to_f32()
     match kind {
         0u8 => {
-            c.arc(ui.canvas.Pt.new(6.5, 6.0), 4.2, 0.5, 5.2, st)
-            c.arc(ui.canvas.Pt.new(8.2, 5.2), 3.4, 1.3, 4.4, st)
+            // Dark theme: clean crescent moon.
+            c.arc(ui.canvas.Pt.new(7.2, 7.0), 4.4, 0.45, 4.9, st)
+            c.arc(ui.canvas.Pt.new(9.2, 5.5), 3.5, 1.15, 4.25, st)
         }
         1u8 => {
-            fill_disc(mut c, 6.0, 6.0, 2.4, ink, 10u64)
-            c.line(ui.canvas.Pt.new(6.0, 1.2), ui.canvas.Pt.new(6.0, 2.7), st)
-            c.line(ui.canvas.Pt.new(6.0, 9.3), ui.canvas.Pt.new(6.0, 10.8), st)
-            c.line(ui.canvas.Pt.new(1.2, 6.0), ui.canvas.Pt.new(2.7, 6.0), st)
-            c.line(ui.canvas.Pt.new(9.3, 6.0), ui.canvas.Pt.new(10.8, 6.0), st)
+            // Light theme: 8-ray sun with crisp center ring.
+            c.arc(ui.canvas.Pt.new(7.0, 7.0), 2.4, 0.0, pi * 2.0, st)
+            c.line(ui.canvas.Pt.new(7.0, 1.5), ui.canvas.Pt.new(7.0, 3.0), st)
+            c.line(ui.canvas.Pt.new(7.0, 11.0), ui.canvas.Pt.new(7.0, 12.5), st)
+            c.line(ui.canvas.Pt.new(1.5, 7.0), ui.canvas.Pt.new(3.0, 7.0), st)
+            c.line(ui.canvas.Pt.new(11.0, 7.0), ui.canvas.Pt.new(12.5, 7.0), st)
+            c.line(ui.canvas.Pt.new(3.1, 3.1), ui.canvas.Pt.new(4.1, 4.1), thin)
+            c.line(ui.canvas.Pt.new(9.9, 9.9), ui.canvas.Pt.new(10.9, 10.9), thin)
+            c.line(ui.canvas.Pt.new(10.9, 3.1), ui.canvas.Pt.new(9.9, 4.1), thin)
+            c.line(ui.canvas.Pt.new(4.1, 9.9), ui.canvas.Pt.new(3.1, 10.9), thin)
         }
         2u8 => {
-            c.tri_solid(ui.canvas.Pt.new(6.0, 1.5), ui.canvas.Pt.new(9.2, 7.2), ui.canvas.Pt.new(2.8, 7.2), ink, 0u32)
-            fill_disc(mut c, 6.0, 7.5, 3.2, ink, 10u64)
+            // Blood Moon theme: smooth teardrop with subtle white specular highlight.
+            c.tri_solid(ui.canvas.Pt.new(7.0, 1.8), ui.canvas.Pt.new(10.5, 7.9), ui.canvas.Pt.new(3.5, 7.9), ink, 0u32)
+            fill_disc(mut c, 7.0, 8.6, 3.6, ink, 12u64)
+            let hi = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(0xFFFFFFu32, 0.62) }
+            c.arc(ui.canvas.Pt.new(7.0, 8.6), 2.0, 2.2, 3.1, hi)
         }
         3u8 => {
-            c.arc(ui.canvas.Pt.new(6.0, 6.0), 3.2, 0.0, (2.0 * std.f64.PI).to_f32(), st)
-            c.line(ui.canvas.Pt.new(6.0, 1.0), ui.canvas.Pt.new(6.0, 2.6), st)
-            c.line(ui.canvas.Pt.new(6.0, 9.4), ui.canvas.Pt.new(6.0, 11.0), st)
-            c.line(ui.canvas.Pt.new(1.0, 6.0), ui.canvas.Pt.new(2.6, 6.0), st)
-            c.line(ui.canvas.Pt.new(9.4, 6.0), ui.canvas.Pt.new(11.0, 6.0), st)
+            // Settings: 8-tooth precision gear with inner hub ring.
+            c.arc(ui.canvas.Pt.new(7.0, 7.0), 1.85, 0.0, pi * 2.0, thin)
+            c.arc(ui.canvas.Pt.new(7.0, 7.0), 3.8, 0.0, pi * 2.0, st)
+            c.line(ui.canvas.Pt.new(7.0, 1.6), ui.canvas.Pt.new(7.0, 2.9), st)
+            c.line(ui.canvas.Pt.new(7.0, 11.1), ui.canvas.Pt.new(7.0, 12.4), st)
+            c.line(ui.canvas.Pt.new(1.6, 7.0), ui.canvas.Pt.new(2.9, 7.0), st)
+            c.line(ui.canvas.Pt.new(11.1, 7.0), ui.canvas.Pt.new(12.4, 7.0), st)
+            c.line(ui.canvas.Pt.new(3.2, 3.2), ui.canvas.Pt.new(4.1, 4.1), st)
+            c.line(ui.canvas.Pt.new(9.9, 9.9), ui.canvas.Pt.new(10.8, 10.8), st)
+            c.line(ui.canvas.Pt.new(10.8, 3.2), ui.canvas.Pt.new(9.9, 4.1), st)
+            c.line(ui.canvas.Pt.new(4.1, 9.9), ui.canvas.Pt.new(3.2, 10.8), st)
         }
         4u8 => {
-            c.line(ui.canvas.Pt.new(3.0, 3.0), ui.canvas.Pt.new(9.0, 9.0), st)
-            c.line(ui.canvas.Pt.new(9.0, 3.0), ui.canvas.Pt.new(3.0, 9.0), st)
+            // Close: balanced dismiss X.
+            c.line(ui.canvas.Pt.new(3.7, 3.7), ui.canvas.Pt.new(10.3, 10.3), st)
+            c.line(ui.canvas.Pt.new(10.3, 3.7), ui.canvas.Pt.new(3.7, 10.3), st)
         }
         _ => {
-            c.arc(ui.canvas.Pt.new(6.0, 6.6), 4.0, -0.8, 3.94, st)
-            c.line(ui.canvas.Pt.new(6.0, 1.5), ui.canvas.Pt.new(6.0, 5.8), st)
+            // Quit: crisp power ring with clean top gap and vertical stem.
+            c.arc(ui.canvas.Pt.new(7.0, 7.4), 4.3, -0.82, 3.96, st)
+            c.line(ui.canvas.Pt.new(7.0, 2.0), ui.canvas.Pt.new(7.0, 6.7), st)
         }
     }
 }

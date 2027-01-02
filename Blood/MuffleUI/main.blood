@@ -50,6 +50,7 @@ fn sync_from_host(mut s: muffle_uikit.AppState) -> bool needs { MuffleHost } {
         }
     }
 
+    muffle_uikit.reconcile_ambient_drag_epoch(mut s, hdr)
     if hdr.control_epoch != prev_epoch {
         muffle_uikit.invalidate_stale_gestures(mut s, hdr.control_epoch)
     }

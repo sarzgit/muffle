@@ -190,6 +190,104 @@ test "eq drag binds control_epoch, rejects stale release, and ambient cancel que
     assert s.pending_actions.len() == 1u64
     assert s.pending_actions[0u64].kind == ACT_SET_NOISE
     assert s.pending_actions[0u64].epoch == 9u32
+
+    // Live Ambient drag streams level changes on Move, preserves drag across self-induced +1 epoch,
+    // and still cancels cleanly on any external change (mode switch, voice change, or different level).
+    s.pending_actions.clear()
+    s.header.ambient_level = 10u8
+    s.header.control_epoch = 20u32
+    update_state(mut s, Msg.AmbientDragStart { x: 95.0, width: 190.0 }, mut cmds)
+    assert s.pending_actions.is_empty()
+    update_state(mut s, Msg.AmbientDragMove { x: 150.0, width: 190.0 }, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_SET_NOISE
+    assert s.pending_actions[0u64].arg1 == 16
+    assert s.ambient_drag_self_sent_level == 16
+    s.pending_actions.clear()
+
+    // Simulated host sync from our own live write (+1 epoch, matching ambient_level 16) keeps drag alive.
+    let hdr_self = s.header
+    hdr_self.control_epoch = 21u32
+    hdr_self.ambient_level = 16u8
+    reconcile_ambient_drag_epoch(mut s, hdr_self)
+    invalidate_stale_gestures(mut s, hdr_self.control_epoch)
+    s.header = hdr_self
+    assert s.ambient_drag_level == 16
+    assert s.ambient_gesture_epoch == 21u32
+    assert s.ambient_drag_self_sent_level == -1
+
+    // Continuing drag down to level 6 sends a live update immediately at the new epoch 21.
+    update_state(mut s, Msg.AmbientDragMove { x: 50.0, width: 190.0 }, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].arg1 == 6
+    assert s.pending_actions[0u64].epoch == 21u32
+    s.pending_actions.clear()
+
+    // External change (different ambient level 19 from phone/headset) MUST cancel the drag immediately.
+    let hdr_ext = s.header
+    hdr_ext.control_epoch = 22u32
+    hdr_ext.ambient_level = 19u8
+    reconcile_ambient_drag_epoch(mut s, hdr_ext)
+    invalidate_stale_gestures(mut s, hdr_ext.control_epoch)
+    assert s.ambient_drag_level == -1
+    assert s.ambient_gesture_epoch == 0u32
+    assert s.ambient_drag_self_sent_level == -1
+
+    // N-UI-02: Releasing AmbientDragEnd at the already-synced live level emits ZERO duplicate Bluetooth writes.
+    s.pending_actions.clear()
+    s.header.ambient_level = 10u8
+    s.header.control_epoch = 30u32
+    update_state(mut s, Msg.AmbientDragStart { x: 95.0, width: 190.0 }, mut cmds)
+    update_state(mut s, Msg.AmbientDragMove { x: 150.0, width: 190.0 }, mut cmds)
+    assert s.pending_actions.len() == 1u64
+    s.pending_actions.clear()
+    let hdr_synced = s.header
+    hdr_synced.control_epoch = 31u32
+    hdr_synced.ambient_level = 16u8
+    reconcile_ambient_drag_epoch(mut s, hdr_synced)
+    invalidate_stale_gestures(mut s, hdr_synced.control_epoch)
+    s.header = hdr_synced
+    update_state(mut s, Msg.AmbientDragEnd { x: 150.0, width: 190.0 }, mut cmds)
+    assert s.pending_actions.is_empty()
+    assert s.ambient_drag_level == -1
+
+    // N-UI-01: Same-epoch host sync (e.g. rejected write) clears ambient_drag_self_sent_level so a later
+    // external +1 epoch arriving with that same level still cancels the drag.
+    s.pending_actions.clear()
+    s.header.ambient_level = 10u8
+    s.header.control_epoch = 40u32
+    update_state(mut s, Msg.AmbientDragStart { x: 95.0, width: 190.0 }, mut cmds)
+    update_state(mut s, Msg.AmbientDragMove { x: 140.0, width: 190.0 }, mut cmds)
+    assert s.ambient_drag_self_sent_level == 15
+    s.pending_actions.clear()
+    let hdr_same = s.header
+    hdr_same.control_epoch = 40u32
+    hdr_same.ambient_level = 10u8
+    reconcile_ambient_drag_epoch(mut s, hdr_same)
+    assert s.ambient_drag_self_sent_level == -1
+    let hdr_later_ext = hdr_same
+    hdr_later_ext.control_epoch = 41u32
+    hdr_later_ext.ambient_level = 15u8
+    reconcile_ambient_drag_epoch(mut s, hdr_later_ext)
+    invalidate_stale_gestures(mut s, hdr_later_ext.control_epoch)
+    assert s.ambient_drag_level == -1
+    assert s.ambient_gesture_epoch == 0u32
+
+    // N-UI-04: u32 epoch wraparound (0xFFFF_FFFF -> 1) preserves self-induced live drag.
+    s.pending_actions.clear()
+    s.header.ambient_level = 10u8
+    s.header.control_epoch = 0xFFFF_FFFFu32
+    update_state(mut s, Msg.AmbientDragStart { x: 95.0, width: 190.0 }, mut cmds)
+    update_state(mut s, Msg.AmbientDragMove { x: 150.0, width: 190.0 }, mut cmds)
+    s.pending_actions.clear()
+    let hdr_wrap = s.header
+    hdr_wrap.control_epoch = 1u32
+    hdr_wrap.ambient_level = 16u8
+    reconcile_ambient_drag_epoch(mut s, hdr_wrap)
+    invalidate_stale_gestures(mut s, hdr_wrap.control_epoch)
+    assert s.ambient_drag_level == 16
+    assert s.ambient_gesture_epoch == 1u32
+    assert s.ambient_drag_self_sent_level == -1
 }
 
 test "fifo action queue preserves non-conflicting actions and exposes 9 presets + paginated 70+ scenes (A-S5-04, A-S5-07)" {
@@ -376,9 +474,37 @@ test "all Metal canvases emit zero dropped strokes or triangles" {
     paint_eq_terrain_nodes(mut c_nodes, 208.0, 76.0, gains.view_of(), 6.0, 2, pal)
     assert c_nodes.dropped() == 0u64
 
-    let c_drips = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 398.0, 320.0), 0u64)
-    paint_blood_moon_drips(mut c_drips, 398.0, 320.0, 12.0)
-    assert c_drips.dropped() == 0u64
+    // Sweep the full Blood Moon drip timeline (growth, top drops falling, ledge spread, spill rivulets,
+    // runoff beads, rising channels, bottom pools, and settled) to guarantee zero dropped primitives.
+    let drip_times: [f64; 14] = [0.0, 0.1, 0.35, 0.7, 1.05, 1.25, 1.5, 1.9, 2.2, 3.0, 6.0, 12.0, 35.0, 65.0]
+    for i in 0u64..14u64 {
+        let c_drips = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 398.0, 320.0), 0u64)
+        paint_blood_moon_drips(mut c_drips, 398.0, 320.0, drip_times[i])
+        assert c_drips.dropped() == 0u64
+    }
+
+    // Verify all 16 vector icons (3 noise modes, 6 scenes, 6 controls, battery states) emit zero dropped primitives.
+    let ink = rgb(pal.text)
+    for m in 0u8..3u8 {
+        let c_ic = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 16.0, 16.0), 0u64)
+        paint_noise_icon(mut c_ic, m, ink)
+        assert c_ic.dropped() == 0u64
+    }
+    for g in 0u8..6u8 {
+        let c_ic = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 14.0, 14.0), 0u64)
+        paint_scene_icon(mut c_ic, g, ink)
+        assert c_ic.dropped() == 0u64
+    }
+    for k in 0u8..6u8 {
+        let c_ic = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 14.0, 14.0), 0u64)
+        paint_control_icon(mut c_ic, k, ink)
+        assert c_ic.dropped() == 0u64
+    }
+    for b in 0u8..6u8 {
+        let c_ic = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 20.0, 12.0), 0u64)
+        paint_battery_icon(mut c_ic, b, ink)
+        assert c_ic.dropped() == 0u64
+    }
 }
 
 test "real ui.Scene pointer routing delivers 3D stationary tap and rejects invalidated Ambient drag (A-S5-03, A-S5-10)" {
@@ -1271,7 +1397,7 @@ test "real ui.Scene Ambient and EQ silent drag capture loss clears previews with
     let w = ui.Scene.open<Msg>(512u64, 398.0, panel_height(s))
     let _ = w.step_outline_with(s, mut sh, text, draw_panel)
 
-    // 1. Ambient drag from committed 13 -> preview 19 -> Space on focused slider clears drag silently.
+    // 1. Ambient drag from committed 13 -> live Move to >= 18 streams ACT_SET_NOISE -> Space on focused slider clears drag silently.
     let amb_id = ambient_slider_id()
     let .Some(ar) = w.rect_of(amb_id) else { assert false; return }
     let ay = ar.y + ar.h * 0.5
@@ -1282,7 +1408,12 @@ test "real ui.Scene Ambient and EQ silent drag capture loss clears previews with
     w.input_with(mut s, ui.Input.Move { x: ax_hi, y: ay }, draw_panel, route_test_msg)
     assert s.ambient_drag_level >= 18
     assert w.is_dragging() && w.drag_id() == amb_id
-    assert s.pending_actions.is_empty()
+    assert s.pending_actions.len() == 1u64
+    assert s.pending_actions[0u64].kind == ACT_SET_NOISE
+    let live_lvl = s.ambient_drag_level
+    assert s.pending_actions[0u64].arg1 == live_lvl
+    assert s.header.ambient_level == live_lvl.to_u8()
+    s.pending_actions.clear()
 
     // Space activates the focused Ambient slider's Msg.Noop and silently clears drag capture.
     let _ = w.step_outline_with(s, mut sh, text, draw_panel)
@@ -1291,19 +1422,19 @@ test "real ui.Scene Ambient and EQ silent drag capture loss clears previews with
     assert reconcile_active_captures(mut s, w)
     assert s.ambient_drag_level == -1
     assert s.ambient_gesture_epoch == 0u32
-    assert s.header.ambient_level == 13u8
+    assert s.ambient_drag_self_sent_level == -1
     assert s.pending_actions.is_empty()
 
-    // Subsequent Up commits nothing; Right arrow steps strictly from committed 13 to 14 (never 20).
+    // Subsequent Up commits nothing; Left arrow steps strictly from committed live_lvl to live_lvl - 1.
     w.invalidate()
     let _ = w.step_outline_with(s, mut sh, text, draw_panel)
     w.input_with(mut s, ui.Input.Up { x: ax_hi, y: ay }, draw_panel, route_test_msg)
     assert s.pending_actions.is_empty()
-    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Right }, draw_panel, route_test_msg)
+    w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Left }, draw_panel, route_test_msg)
     assert s.pending_actions.len() == 1u64
     assert s.pending_actions[0u64].kind == ACT_SET_NOISE
-    assert s.pending_actions[0u64].arg1 == 14
-    assert s.header.ambient_level == 14u8
+    assert s.pending_actions[0u64].arg1 == live_lvl - 1
+    assert s.header.ambient_level == (live_lvl - 1).to_u8()
 
     // 2. EQ band 3 (committed +4) drag to preview -6 -> Space clears drag silently -> reconcile clears preview
     // without committing, re-enables preset selector, Up is a no-op, and Up arrow steps +4 -> +5.
